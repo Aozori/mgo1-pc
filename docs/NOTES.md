@@ -1,0 +1,421 @@
+# Reverse-engineering notes
+
+Source disc: *Metal Gear Solid 3 – Subsistence (USA) (En,Es) (Disc 2) (Persistence)*, 2,999,189,504 bytes.
+
+## Disc layout (Disc 2)
+
+- `SYSTEM.CNF` boots `cdrom0:\SLUS_212.43;1` (VER 1.00, NTSC).
+- `SLUS_212.43` (356 KB packed): the Persistence menu/loader. It references `cdrom0:\MGS\NET\MGS3_N.ELF;1`, so it chain-loads the online executable.
+- `MGS/NET/`: **the Metal Gear Online executable and data**
+  - `MGS3_N.ELF` (570 KB packed, 1,542,688 bytes unpacked)
+  - `STAGE_N.DAT` (155 MB), `SLOT_N.DAT` (161 MB): online-specific archives
+- `MGS/`: shared archives (`BGM_2`, `VOX_2`, `CODEC_2`, `DEMO_2`, `MOVIE_2`, `SLOT`, `STAGE_2`). MGO probably also reads some of these (strings reference `%s` under `cdrom0:\MGS\`).
+- `MODULES/`: IOP modules. `DEV9.IRX` + `SMAP.IRX` (network adapter), `DNAS300.IMG` (DNAS auth), `IOPRP300.IMG` (IOP replacement image), `MODULE.IPK` / `MODNCD.IPK` (packed module bundles, format TBD), `PLD.IRX`.
+- `NTCNF/`: Sony's network configuration utility (`MAIN.ELF`). This is not game code, so ignore it.
+- `LICENSE/LIBEENET.TXT`: the game uses Sony's **libeenet** EE-side TCP/IP stack.
+
+## Executable packing
+
+Both `SLUS_212.43` and `MGS3_N.ELF`:
+- Are stripped: no `.symtab`, and `.mdebug.eabi64` is empty. The `eabi64` naming points to an EE GCC toolchain.
+- Have one PT_LOAD at `0x00800000`. `.text` = `u32 uncompressed_size` + **zlib stream** + two pointer words + an ~12 KB unpacker stub (zlib's inflate plus a driver). The ELF entry point is inside the stub.
+
+### Unpacker stub (identical code in both files; only the addresses differ)
+
+Disassembled from the MGS3_N entry `0x00886D58`:
+
+1. `sp = 0x01D00000`, then call the driver.
+2. Build a `z_stream` on the stack: `next_in = 0x00800004`, `avail_in = stream length`, `next_out = *(u32*)0x00885BF4`, `avail_out = 0x10000000`. The zalloc heap is at `0x00A00000`.
+3. Loop `inflate(strm, Z_NO_FLUSH)` until `Z_STREAM_END` or the input runs out, then call `inflateEnd`.
+4. **Anti-tamper:** add up all u32 words of the stub (`0x00886D50`–`0x00889D78`) and **XOR the sum into word 1 of the unpacked image.** Patching the stub therefore corrupts that word.
+5. Call `*(u32*)0x00885BF8`, the real entry point.
+
+| | MGS3_N.ELF | SLUS_212.43 |
+|---|---|---|
+| Unpacked size | 1,542,688 | 1,081,044 |
+| **Load address** | **`0x00100000`** | **`0x00100000`** |
+| **Real entry** | **`0x00100024`** | **`0x00100024`** |
+| Checksum range | `0x00886D50`–`0x00889D78` | `0x00852A60`–`0x00855A88` |
+| Checksum | `0x25CBF968` | `0x259FD249` |
+
+`tools/unpack_elf.py` reads all of these from the stub's own instructions (and checks the patterns), applies the XOR fix, and with `--elf` writes a minimal ELF at the right address for Ghidra (`disc/*.unpacked.elf`).
+
+**Verified:** the code at `0x00100024` is the standard EE startup routine. It zeroes every GPR with `padduw`, then HI/LO, HI1/LO1, SA (`mtsah`) and the FPRs. `tools/mipsdis.py` doesn't decode MMI ops, so it shows them as `.word`.
+
+The unpacked image starts with an 8-byte header before the code: word 0 is `0x438EF160` (MGS3_N) or `0x438EF15D` (SLUS), and word 1 after the XOR fix is `0x1E8FA73B` or `0x1E8FA734`. The two files' values are almost identical, so this is probably a build ID or timestamp. Zeros follow up to the entry point.
+
+### Open questions
+- [x] ~~Load address of the unpacked image~~: `0x00100000`, entry `0x00100024`.
+- [x] ~~What the 8-byte image header means~~: word 0 is a **Unix build timestamp**. MGS3_N `0x438EF160` = 2005-12-01 12:49:36 UTC; SLUS `0x438EF15D` = 3 s earlier. `STAGE_N.DAT` (`0x438EF924`, 13:22:44) and `SLOT_N.DAT` (`0x438E1483`, 2005-11-30 21:07:15) start the same way. Word 1 is unknown (it gets the unpacker's checksum XOR).
+- [x] ~~Find the `.bss` range and `_gp` value~~: see "Startup code" below.
+
+### Startup code (MGS3_N, Sony's standard EE startup routine, read by hand from `0x00100024`)
+
+| Item | Value | Source |
+|---|---|---|
+| **`_gp`** | **`0x002809F0`** | `a0` of `SetupThread` (syscall `0x3C`), copied to `gp` |
+| `.bss` | `0x00278A80`–`0x002D6650` | zero-fill loop at `0x00100138` |
+| Stack | top `0x01FFF000`, size `0xFF0` requested | `SetupThread` a1/a2 |
+| `argc`/`argv` block | `0x0027CB40` | `SetupThread` a3 |
+| Thread exit handler | `0x00100270` | `SetupThread` t0 |
+| Heap | start `0x002D6650` (bss end), arg `0x4000` | `SetupHeap` (syscall `0x3D`) |
+| SDK init | `0x001FEA10` (probably `_InitSys`), then `0x001F5920(0)` (`FlushCache`) | |
+| Constructors | `0x00201B08` (`_init`), `0x001ED620(0x00201B2C)` (probably atexit registration) | |
+| **`main(argc, argv)`** | **`0x00100608`** | `jal` at `0x00100254` |
+| `exit` | `0x001ED708` | tail jump at `0x0010025C` |
+
+In Ghidra, set `gp = 0x002809F0` across the whole image before auto-analysis, and add a zero-filled `.bss` block at `0x00278A80`, size `0x5DBD0`.
+- [ ] `.DAT` archive format (STAGE/SLOT/etc.) and the `.IPK` module packages.
+
+## Strings of interest (MGS3_N unpacked)
+
+- Network: PPPoE handling (`pppoe: unknown version/type packet`), `ipversion: %d`, a `version 1.1.33` string (probably the net library version), and the DNAS module path.
+- `libdbc.a` / `dbcman.irx` version check (Sony's controller/device library).
+- `host0:./%s` and `host0:./modules/%s`: leftover development paths for loading from a devkit host. Useful later: the runtime can map `host0:` to a local folder.
+- About 990 strings of 6 or more characters in total, compared with 298 in the loader.
+
+## Ghidra project (first pass)
+
+Run `ghidra\analyze.cmd` to re-import from scratch. It sets up memory and `gp`, applies `ghidra/symbols.txt` and writes the string report. Use `ghidra\run_script.cmd ApplySymbols.java` after editing names, and `ghidra\decompile.cmd <addr>...` to dump C to `ghidra/out/decomp/`.
+
+Auto-analysis takes about 28 seconds. It finds **3,794 functions** and 2,610 strings (849 referenced from code).
+
+### Code layout
+
+| Range | Contents |
+|---|---|
+| `0x00100000`–`0x0017FFFF` | **Game code.** MGS-engine naming: `GM_` (game), `GV_` (core/actors/memory), `New…` actor constructors, source names `dmapack.c`, `bound.c`. |
+| `0x00180000`–`0x0020FFFF` | **Sony SDK:** DMA debug, kernel/libc, **libeenet** (BSD-derived TCP/IP, DHCP, PPPoE, routing, SMAP Ethernet driver), libdbc, TLB setup. A port replaces this layer; don't reverse it. |
+
+The naming matches the MGS1 PSX decompilation community's conventions (`GV_`, `GM_`, `DG_`, actor `act`/`die` callbacks), so their structure is a useful guide.
+
+### Boot flow
+
+`main` (`0x00100608`) starts **`GameThread` (`0x00100498`)** and then only waits for a power-off request.
+
+`GameThread` runs:
+1. SDK init
+2. `Dnas_RebootIop` (`0x00100688`): reboots the IOP with `DNAS300.IMG`, so DNAS is a whole IOP environment
+3. `Net_LoadModules_Cdrom(0xF00000)` (`0x001007B0`): `DEV9.IRX`, then `MODNCD.IPK` loaded by `PLD.IRX`
+4. Timer setup (`RCNT1`)
+5. **`g_FileNameVariant = 2`** (MGO selects the `net/*_n.dat` archive names)
+6. About 15 subsystem inits
+7. **`GV_FrameTick_maybe` (`0x00122768`) in a loop**: the per-frame engine tick
+
+### File system (key to the port)
+
+`FileTable_OpenAll` (`0x00100950`) walks `g_FileTable` (`0x00229B10`). Each entry is 24 bytes: `name[4]` (variants such as `stage.dat` / `stage_2.dat` / `net/stage_n.dat` / `stage_3.dat`), `fd`, `u8 device`, `u8 disc`.
+
+The device byte picks the source:
+
+| Device | Path format | Meaning |
+|---|---|---|
+| 0 | `cdrom0:\MGS\%s;1` (uppercased; the disc digit is patched in) | DVD |
+| 1 | `pfs0:/mgs/%s` | **PS2 hard drive install** |
+| 2 | `host0:./%s` | **dev-kit host PC** |
+
+**Port strategy:** force device 2 and map `host0:` to a local folder that holds the user's extracted `.dat` files. Every archive then loads from disk, with no disc emulation needed.
+
+### Other identified pieces
+- `Sys_ExecWithArgs_maybe` (`0x00103D48`) builds an argument block at `0x01F80000`, turns off DEV9 (`sceDevctl("dev9x:", 0x4402)`), and launches another ELF. This is how the game returns to the menu or opens the network-settings utility.
+- `PowerOffHandler` (`0x001003D8`): unmounts the HDD, turns off DEV9, powers off the CD drive, then halts.
+- **Actor system:** `GV_NewActor_maybe` (`0x00122540`, size + flags), `GV_InitActor_maybe` (`0x001222E8`, act/die callbacks), `GV_DestroyActor_maybe` (`0x001224A0`). The current actor's name and function are kept in `0x0023A5F0`/`0x0023A5F4` for debugging.
+- `NewMapConnect` (`0x00109178`) is a **map actor**, not networking (an earlier guess, now corrected).
+
+## Network
+
+The network layer has **two separate channels** on top of Sony's libeenet (version 1.1.33, a BSD-derived stack).
+
+### libeenet socket API (identified from the BSD implementation shapes)
+
+Every public entry point takes `eenet_api_enter` (`0x001BCAA0`, the `SceEENetThreadInfoSema` lock):
+
+| Address | Function |
+|---|---|
+| `0x001BCF50` | `socket` |
+| `0x001BD020` | `bind` |
+| `0x001BD590` | `send` |
+| `0x001BD640` | `sendto` |
+| `0x001BD9D8` | `recv` |
+| `0x001BDA88` | `recvfrom` |
+| `0x001BDFA0` | `setsockopt` |
+| `0x001BE648` | `select` |
+| `0x001BF2E0` | `close` |
+| `0x001A0DA8` / `0x0019D6E0` | `htons` |
+| `0x001C05D8` | `sceEENetGetIfinfo` |
+
+`ghidra/scripts/ReportNetApiUsage.java` checks every reference to all 35 API functions, including function-pointer references. **Game code uses only `socket`, `bind`, `setsockopt`, `sendto`, `recvfrom` and `close`.** All TCP use goes through the KMsg library below.
+
+### Channel 1: in-match traffic, peer-to-peer UDP (game code `0x0016C000`–`0x0017FFFF`)
+
+- `Net_UdpOpen` (`0x0016DF68`): `socket(AF_INET, SOCK_DGRAM)` bound to the local IP, **default port `0x2BAD` = 11181**. Socket option `SOL_SOCKET`/`0x1009` = 1 (probably non-blocking). Optionally records a **server IP and port** (`g_NetServerIp`/`g_NetServerPort`). State goes from 5 to 6.
+- **Peer table** `g_NetPeers` (`0x0023BFA8`): **16 slots × 0xA0 bytes**. Slot offsets: `+0x00` state (more than 1 = active), `+0x10` flags (bit `0x4` = port learned), `+0x12` port, `+0x14` IPv4.
+- `Net_UdpSendFrame` (`0x0016E208`): each frame, builds each active peer's packet (`NetPeer_BuildPacket_maybe`, 16 KB scratch buffer) and `sendto`s it. It keeps send/receive bytes-per-second stats, counting 46 bytes of header overhead per packet.
+- `Net_UdpRecvFrame` (`0x0016E440`): drains `recvfrom(..., MSG_DONTWAIT=0x80)` into a 1,400-byte buffer.
+  - It matches the sender IP to a peer. **It learns the peer's source port from the first packet**, which is how it copes with NAT; after that, a port mismatch is dropped.
+  - Matched packets go to `NetPeer_ParsePacket_maybe`.
+  - **Slot 15 is the accept slot:** a valid handshake from an unknown IP creates a peer (`NetPeer_Create_maybe`) and calls `g_NetOnNewPeer`.
+- `Net_ServerHeartbeat` (`0x0016ED00`): every 25 seconds or more, sends a **20-byte UDP packet to the server**: `htons(1)`, `htons(0)`, two 64-bit timestamps, with bytes mixed with `g_NetHeartbeatKey6`/`Key4`. Probably keeps the NAT mapping alive or lets the server see the player's public address.
+- `Net_WaitLinkEvent` (`0x0016CD50`): waits for network control events. It returns `0x1000` on timeout (counted in 60ths of a second), `0x2000` on a pad cancel, and `0x4000` if the cable is unplugged (`smap0` link status via `sceEENetGetIfinfo` code 6).
+
+### Channel 2: server and lobby, TCP message protocol ("KMsg", SDK-side library `0x0018F000`–`0x0019A000`)
+
+No strings, but the structure is clear:
+
+- `KMsg_PollConnections` (`0x0018F190`): `select()` over **up to 3 TCP connections**, then reads the ready ones.
+- `KMsg_Recv` (`0x001999B8`): non-blocking `recv` of a **24-byte header**, **XORed with the repeating key `5A 70 85 AF`** (`g_KMsgXorKey`, `0x00278A18`):
+
+  | Offset | Size | Field |
+  |---|---|---|
+  | 0 | u16 BE | command |
+  | 2 | u16 BE | payload length |
+  | 4 | u32 BE | sequence |
+  | 8 | 16 bytes | hash (MD5-sized, probably a checksum) |
+
+  Then a payload of up to **0x400 bytes**. Each message/connection struct is 0x480 bytes, with a state halfword at `+0x458` (5/6 = reading header/body).
+- **Sending:** `KMsg_Init` → `KMsg_SetCommand` (e.g. command `0x4340` in `0x001959B0`) → `KMsg_PutU32` (big-endian, …) → `KMsg_Finalize` (sets length) → `KMsg_Send` (stamps the connection's next sequence number) → **`KMsg_SerializeSend` (`0x00199CF0`)**, which builds the packet:
+  1. Write header bytes 0–7 big-endian: command, length, sequence.
+  2. **`hdr[8..24] = MD5(hdr[0..8] ‖ payload)`.** Confirmed MD5: `MD5_Init` at `0x0019ABF0` loads `67452301 EFCDAB89 98BADCFE 10325476`.
+  3. **XOR the whole packet** (header and payload) with the repeating key `5A 70 85 AF`.
+  4. Call `KMsg_SendAll`.
+
+  Receive (`KMsg_Recv`) reverses this: XOR the header, parse it, then read the payload.
+
+#### KMsg wire format (complete for sending)
+
+```
+offset size  field (all big-endian, before XOR)
+0      2     command
+2      2     payload length (<= 0x400)
+4      4     sequence (per connection, incremented by KMsg_Send)
+8      16    MD5(bytes 0..7 || payload)
+24     len   payload
+then: every byte i of the packet ^= {5A,70,85,AF}[i % 4]
+```
+
+#### Connecting
+- `KMsg_ConnectBlocking` (`0x0018ECD0`, `(host, port, ctx)`): opens a `SOCK_STREAM` socket. It parses `host` as dotted IPv4 (`inet_pton`); otherwise it resolves it with **`gethostbyname`**, unless `ctx` already holds a hostent. Then it calls **`connect` (`0x001BD420`)** and stores the socket in `ctx[0]`.
+- `KMsg_ConnectAsync` (`0x0018EF58`, `(host, port, ctx, max_polls)`): the first call spawns `KMsg_ConnectThread` (16 KB stack, semaphore) and returns `-0x66` (pending). Later calls check the semaphore and return the connect result, or cancel after `max_polls`.
+- Two entry points lead into it:
+  - `KMsg_ConnectExplicit` (`0x001917C8`, `(ctx, host, port, polls)`), on connection slot 0.
+  - `KMsg_ConnectListed` (`0x00190A38`, `(ctx, kind 0..2, …)`), which uses a **server list in the context**: count at `+0x1374`; 0x30-byte entries holding a slot index at `+0x137C`, a **17-byte host string** at `+0x1391` (sized for a dotted IPv4 address) and a port at `+0x13A2`. Probably filled from server responses. Wrappers: `_Kind1` (`0x00192618`), `_Kind2` (`0x00197670`).
+- **Solved with PCSX2 savestates (see "Runtime code" below).** The callers are in runtime-loaded code: `0x00354FD4` → `KMsg_ConnectExplicit`, `0x003555A4` → `_Kind1`, `0x003567B0` → `_Kind2`. The first server is **`mgs3sgate02.konamionline.com`, TCP port 5731** (the gateway).
+- *(Earlier finding, kept for the record:)* none of these entry points is referenced anywhere in `MGS3_N.ELF`. Checked: Ghidra references, raw `jal`/`j` words, stored pointers, and `lui`+`addiu`/`ori` address construction. The game only uses KMsg's polling, request and close functions (e.g. `KMsg_CloseKind2_maybe` from `Lobby_Leave_maybe`).
+- **Working hypothesis:** the connect calls live in **runtime-loaded code**, probably an online-menu or login overlay inside `STAGE_N.DAT`. That archive has entropy 8.00 throughout (encrypted or compressed), so a byte scan for `jal` words can't see into it (`tools/scan_jal.py` found only one unaligned false hit). `SLOT_N.DAT` is partly plain (entropy ~1.7–6.3) and had no hits.
+- **To confirm:** dump EE RAM from PCSX2 (savestate or debugger) while the online menu is open. Look for code outside `0x00100000`–`0x00278A20` calling `0x001917C8`/`0x00192618`/`0x00197670`, then read the host string passed in. The emulator plugin's `PCSX2SaveStateImporter.java` script can load a savestate straight into Ghidra.
+- **One wrapper per request:** many small functions spaced 0x18 bytes apart at `0x001982B0`–`0x00198EC0` each call `KMsg_SendSimple_maybe(conn, cmd)`. For example, `0x00198B68` sends command `0x21`. Game functions `0x00175B60`–`0x001773A8` call them, most of all `Lobby_Update_maybe` (`0x001768B0`).
+
+This 24-byte header layout (command/length/sequence/16-byte hash, XORed with a 4-byte key) is worth comparing with what the revival community has documented for Konami's MGO servers.
+
+### Servers (from RAM at the lobby screen)
+
+| Host | Port | Protocol | Purpose |
+|---|---|---|---|
+| `mgs3sgate02.konamionline.com` | **5731** | TCP (KMsg) | gateway, the first connection |
+| `mgs3sstun.konamionline.com` | **3478** | UDP | **STUN** (NAT and public-address discovery: the "Checking UDP port..." screen) |
+| from the gateway's server list | ? | TCP (KMsg) | `_Kind1` / `_Kind2` connections (lobby/game?) |
+
+- Both hosts are resolved with `gethostbyname`, so the revival setup works by redirecting these Konami DNS names. **A PC port can keep the original hostnames and ports** and works with whatever DNS the revival community uses.
+- After the UDP check, `g_NetUdpState = 6` and `g_NetServerIp`/`g_NetServerPort` = the STUN host's resolved IP and port 3478. **`Net_ServerHeartbeat` is therefore STUN-style traffic**, not a game-server heartbeat.
+- The host names come from a **tag-length-value config record**: `07 1D "mgs3sgate02…"`, `07 1B "mgs3sstun…"`. Each length counts the terminator. A URL path fragment (`…/us/mgs3/`) comes before them, and the surrounding bytes look encoded. There are two copies in RAM (`0x0130BB44`, `0x01AF65CC`). The working config struct is at `*(0x002DA768)` = `0x01322260`, with the gateway host at `+0x1F3` and its port at `+0x274`.
+- A `savemgo.com` string is also in RAM at the lobby, probably text sent by the revival server.
+
+### Not found yet
+- The P2P packet format (`NetPeer_BuildPacket_maybe` / `NetPeer_ParsePacket_maybe`).
+- The KMsg command table (request wrappers plus the receive-side dispatcher).
+
+## Runtime code (overlay)
+
+**Most of the game isn't in `MGS3_N.ELF`.** At the Online Mode screens, EE RAM holds about **2.8 MB of code at `0x0031A000`–`0x005DC000`**, plus about 196 KB at `0x005E0000`–`0x00611000`, above the executable's `.bss`. It's already resident at the DNAS license screen. The main executable (1.5 MB) is the engine core, the SDK and the network libraries; the online menus (connect, lobby selection) live in this runtime-loaded code.
+
+- **Source:** probably `MGS/NET/STAGE_N.DAT` (entropy 8.00, encrypted or compressed). Not confirmed yet; we haven't found the loader.
+- **Evidence:** PCSX2 v2.8.2 savestates in `savestates/` (git-ignored):
+  - `before` = DNAS EULA
+  - `during` = "Connect to Network: Checking UDP port..."
+  - `after` = "Select Lobby" (a live revival server listing `SNAKE` with 4 players and `DEV` with 0)
+
+  The executable's code in RAM matches the unpacked image apart from about 700–800 changed data words.
+- **Tools:** `tools/p2s_extract.py` unpacks `.p2s` (a ZIP whose entries use method 93 = Zstandard; needs Python 3.14 stdlib `compression.zstd`) into `eeMemory.bin` etc. under `disc/savestates/`. Runtime symbols are kept in `ghidra/symbols_ram.txt`.
+### Ghidra RAM program (`ram_after.bin`)
+
+`ghidra\analyze_ram.cmd disc\savestates\after\ram_after.bin symbols_ram.txt` imports the lobby snapshot's EE RAM `0x00100000`–`0x00620000` raw at its real address:
+- `SetupRamImage.java` sets `gp` and seeds functions at every `jal` target: 9,539 targets, 9,537 seeded.
+- Analysis takes about 56 seconds and finds **12,582 functions** (3,794 of them belong to the executable) and 3,286 strings.
+- Both symbol files are applied.
+
+Use `set MGO_PROG=ram_after.bin` with `decompile.cmd` / `run_script.cmd`. Reports go to `ghidra/out/ram_after/`.
+
+### Online-mode module (OLM)
+
+Actor constructors reference their own name strings (data around `0x00611D00`–`0x00616000`), which gives the screen flow:
+
+`NewOLMLoad` → `NewOLMStartMenu` → `NewOLMNetMenu` → `NewNetConfLoad`/`NewNetConfCheck` (memory-card network settings, `BASLUS-21359`) → `NewDnasEULA` → `NewOLMDnasCheck` → `NewOLMAgreement` (`text/policy_us_en.txt` …) → `NewOLMAccount` → `NewOLMNetConnect` → `NewOLMPortCheck` → `NewOLMConnectServer` → `NewOLMLobbyMenu` → `NewOLMQuickJoin` / `NewOLMJoinGame` / `NewOLMCreateGame(2)` → `NewHostJoin`
+
+Side screens: `NewOLMPersonalData`, `NewOLMPlayerData`, `NewOLMFriend`, `NewOLMRankingList`, `NewOLMGameOption`, `NewOLMWall`, `NewOLMSave`, `NewSoftwareKeyboard(_EU)`. Addresses are in `ghidra/symbols_ram.txt`.
+
+The gateway connect (`Online_ConnectGateway`, `0x00354F90`) lies inside `NewOLMAccount`'s code range, so **the gateway session starts at account login**.
+
+### Channel 3: HTTP (web services)
+
+These endpoints are appended to the configured **web base URL**, with form-encoded parameters:
+
+| Path | Parameters | Purpose |
+|---|---|---|
+| `reguser/reguser.html` | `name`, `passwd`, `pname` | register account |
+| `reguser/deluser.html` | `name`, `passwd` | delete account |
+| `reguser/chgpswd.html` | `name`, `passwd`, `pswdnew` | change password |
+| `rank/mg3getrank.html` | `term`, `rule`, `skey`, `from`, `records`, `pid` | rankings |
+| (`HTTP_GetdocStart`) | | documents |
+
+- **SSL:** a VeriSign certificate chain is in RAM, so the HTTP client supports SSL. The original production base URL is HTTPS.
+- **Sockets:** the runtime code has **its own thin wrapper table over libeenet** at `0x006056A8`–`0x00605860` (`RtSock_*`). It covers `socket`, `bind`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, `setsockopt` and shutdown/close, plus API functions not yet named (`0x001BD0E0`, `0x001BD170`, `0x001BE0B0`, `0x001BE2E0`, `0x001BE3E8`).
+- **A second direct socket user** at `0x00601088`–`0x00602558` mixes UDP and TCP, and SOAP envelope templates sit near `0x00640000`. That fits **UPnP** (`mrdUPnP` 0.0.1.00 DEBUG, 2005-10-18, `portcheck.c`): SSDP discovery over UDP, then SOAP over HTTP to the router.
+
+### Config environments (TLV record in RAM, original game data)
+
+The record uses entries of the form `… 07 <len> <string>`, each length counting the terminator. Two copies sit at `0x0130B9xx` and `0x01AF65xx`. It holds several environments:
+- Konami internal hosts: `http://mania.konami/olc_1015us/`, `http://abjure.konami/mgs3/`
+- Development server: `http://<dev-server-ip-1>/mgs32/`, with IPs `<dev-server-ip-1>` and `<dev-server-ip-2>`
+- **Production:** web `https://mgs3sweb.konamionline.com/us/mgs3/`, gateway `mgs3sgate02.konamionline.com`, STUN `mgs3sstun.konamionline.com`
+
+**Revival cheat file** (PCSX2 pnach `SLUS-21243_D46FD7EB.pnach`, in the user's PCSX2 `cheats` folder). Every patch is conditional on `*(u16*)0x01322414 == 0x7474`, i.e. the online config is loaded:
+- **disable-dnas:** `0x0036B1E8` becomes `li v0,0; jr ra` (`Dnas_Check_maybe` always succeeds).
+- **disable-crypto:** `0x00199F38` becomes `jr ra`. That's **`KMsg_BlowfishPayload`**, so payloads go unencrypted. The XOR and MD5 header steps still apply.
+- **url-rewrite:** writes `ttp://savemgo.com/us/mgs3/` at `0x01322414` (the working config's web base), which explains the URL below.
+- The gateway and STUN hosts aren't patched, so they must be redirected some other way (DNS). Unconfirmed.
+
+**For the port:** build these three behaviors in as options. DNAS skipped always; KMsg crypto on/off; web/gateway/STUN hosts configurable.
+
+**In the revival session, the working config** (`*(0x002DA768)` = `0x01322260`) holds **web base `http://savemgo.com/us/mgs3/` at `+0x1B3`**: plain HTTP on the revival domain. The gateway and STUN names stay Konami's, presumably redirected by DNS. Something in the revival setup overrides the web URL at runtime; we haven't identified what. For the port, the web base, gateway and STUN hosts should become **user-configurable settings**.
+
+- **For the port:** a static recompiler has to cover this code too. Either find the loader and decryption, so the code can be extracted from the disc like the executable, or (as a stopgap) take it from a RAM dump. That needs care, since overlays may differ per screen.
+
+## Archives and overlays (solved)
+
+**The runtime code is section `0x7F010000` of the active stage, copied verbatim to `0x002DA680` (`g_OverlayBase`).**
+
+Verified byte for byte against the savestates:
+
+| Section | Snapshot | Identical words at `0x002DA680` |
+|---|---|---|
+| `ntmenu2` | menu (`after`) | **100.0%** |
+| `n012a` | `in-game` (own room) | **99.7%** (the rest is runtime data) |
+| `n032a` | `room-joined` | **99.8%** |
+
+The online menus are stage `ntmenu2` (3,584,000 bytes of code and data); each match map is an `n0xxa` stage (about 2.6 MB).
+
+### Load path (all in `MGS3_N.ELF`)
+- `GameThread` → `ParseLaunchArgs_maybe` → **`Archive_LoadToc`** reads and decrypts each open archive's TOC.
+- **`GM_StartLoader(name)`** (actor) → `StageLoader_Init` → **`Stage_BeginLoad(name)`**:
+  1. `Archive_FindFile(name)` gives the absolute sector
+  2. `Stage_NameHash(name)` gives the stage key
+  3. a streaming read with `Stage_ReadCallback`
+- `Stage_ScheduleSections` lists the stage's `0x7Fxxxxxx` sections. `Stage_LoadSectionAt` sends **`0x7F010000` to `0x002DA680`**.
+- **`STGDEC`** is a worker thread (`Stage_IoThread`, created by `Stage_InitWorker`, driven by a semaphore). Mode 1 = `Stage_InflateSection`, mode 2 = `Stage_RawSection`.
+- `g_CurrentArchiveSlot` (`0x00229BF0`; formerly `g_CurrentDisc_maybe`) selects which of the two open archive TOCs to search.
+
+### Format (STAGE*.DAT)
+
+All three cipher layers use the same LCG-XOR (`Archive_DecryptWords`): for each 4-byte LE word, `w ^= s; s = s*0x02E90EDD + c`. A trailing partial word is XORed as if it were a full word.
+
+1. **Archive TOC** (sector 0): `u32 K` (plain; it's the build timestamp, e.g. `0x438EF924`). The keystream starts at `s = K`, `c = K ^ 0xF0F0`. It decrypts 12 header bytes (`w1 >> 16` = TOC sectors, `w2 & 0xFFFF` = count), then `count` × {`char name[16]`, `u32 sector offset`}.
+2. **Stage header:** `h = Stage_NameHash(name)` (24-bit: `h = ((h<<5 | h>>19) + ch) & 0xFFFFFF`, 0 → 1); `c = h*0x81 + 0x7A88FB59`; `s = h*0x81 + K − 0x5876DA27`. Decrypted: `u32 count` · `count` × {`u32 id`, `u32 value`}.
+   - `id 0x7Fxxxxxx` (except the `0x7F000000` marker) = **section**, value = uncompressed size
+   - a following `0x7Exxxxxx` = compressed, low 24 bits = compressed size
+   - `0x01`/`0x03…` + 24-bit name hash = **files**, value = offset inside the decompressed section (the stage's own name hash appears as a type `0x01` entry)
+3. **Section data:** follows the header (rounded up to a sector), back to back, each taking `ceil(size/0x800)` sectors. **Compressed sections:**
+   - key from their own first u16: `k = u16 ^ 0x9385`, `s = k | (k ^ 0x6576) << 16`, `c = k*0x116`
+   - decrypt, then **first u16 += 0x8F3** (restores the `78 9C` zlib header)
+   - **zlib 1.1.3 inflate**
+   - Verified: `r_menu_n` section `0x7F000003` inflates to exactly the announced 6,239,600 bytes.
+
+Sections seen:
+- `0x7F010000`: the code overlay (4 KB in `r_*` stages; MBs in `ntmenu2`/`n0xxa`/`init_n`)
+- `0x7F000003`: large resource blocks (`r_*`, 6–8 MB)
+- `0x7F000002`: resources
+- `0x7F000010`: raw (about 1 MB, not compressed)
+
+`SLOT*.DAT` uses a **different format** (its header doesn't decode this way); not analyzed yet.
+
+### Tools
+- `tools/dat_toc.py <iso> MGS/NET/STAGE_N.DAT` lists an archive's TOC.
+- `tools/stage_extract.py <iso> MGS/NET/STAGE_N.DAT [stage…] --out disc/stages/STAGE_N` writes every section. Output is git-ignored and large: all of `STAGE_N.DAT` is several hundred MB.
+
+### Overlay header (first 0x18 bytes of every `0x7F010000` section)
+
+| Offset | Meaning | `ntmenu2` | `n012a` |
+|---|---|---|---|
+| `+0x00` | load address | `0x002DA680` | `0x002DA680` |
+| `+0x04` | end of loaded image | `0x006452C0` | `0x00557F40` |
+| `+0x08` | **end of zero-filled area** (`Overlay_Activate` clears `+0x04`..`+0x08`) | `0x007011DC` | `0x00562D1C` ✓ (= last differing byte in `in-game` vs menu) |
+| `+0x0C` | → **command table** (`0x002DA698`) | 21 entries | 132 entries |
+| `+0x10` | entry function (also listed in the table) | `0x00347F70` | `0x002FBC00` |
+| `+0x14` | another code pointer | `0x00610F90` | `0x00534840` |
+
+- **Command table:** `{u32 id, u32 handler}` pairs, terminated by handler = 0 (`Overlay_CountCmds_maybe`). The IDs are unique 24-bit name hashes (same function as `Stage_NameHash`): `assert` and `rand` resolve. So this is most likely the **stage's script command table**. Handlers can be in the overlay or in the executable (4 of `ntmenu2`'s 21; e.g. `0x0017A180`). `NewVoxManager_Gcl` is one of `ntmenu2`'s handlers.
+- `Overlay_Activate` (`0x00104AE0`) clears the zero-fill area and sets `g_OverlayCmdTable` (`0x002C52C8`). `Overlay_CopyFrom_maybe` (`0x00104A38`) copies an overlay that's already in memory to `0x002DA680`.
+
+### Disc-only Ghidra programs (no savestates needed)
+
+```bash
+python tools/build_stage_image.py "<iso>" MGS/NET/STAGE_N.DAT ntmenu2 disc/stage_ntmenu2.bin
+ghidra\analyze_ram.cmd disc\stage_ntmenu2.bin symbols_ram.txt      # menu overlay: apply menu names too
+ghidra\analyze_ram.cmd disc\stage_n012a.bin                         # match stage: executable names only
+set MGO_PROG=stage_ntmenu2.bin & ghidra\run_script.cmd ApplyOverlayHeader.java
+```
+
+| Program | Functions | Notes |
+|---|---|---|
+| `stage_ntmenu2.bin` | 12,586 | same as the savestate-based `ram_after.bin`; code region 100% identical; all 67 menu names apply |
+| `stage_n012a.bin` | 9,753 | a match map |
+
+`ApplyOverlayHeader.java` labels the header, `Ovl_Entry` and every table handler (`Ovl_Ctor_<id>` unless already named), and writes `ghidra/out/<program>/overlay_header.txt`.
+
+### What this means for the port
+- **All runtime code can be extracted statically from the disc.** The recompiler input is `MGS3_N.ELF` plus each stage's `0x7F010000` overlay at `0x002DA680`. Overlays are mutually exclusive (one stage at a time), so they can be recompiled as separate modules that share the same address range, switched by `Stage_LoadSectionAt`.
+
+### What this means for the port
+- **libeenet goes away.** Map the six UDP calls and the KMsg library's `send`/`recv`/`select` straight onto OS sockets. A port doesn't need DHCP, PPPoE, routing, the SMAP driver or DNAS.
+- **The protocol code stays:** `Net_*`, `NetPeer_*`, `KMsg_*` and the lobby logic. Port it as-is so it stays wire-compatible with revival servers and with PS2 players.
+
+## Next steps
+
+1. ~~Disassemble the unpacker stub and confirm the load address.~~ Done.
+2. ~~Create the Ghidra project and set `gp`.~~ Done (`ghidra\analyze.cmd`).
+3. ~~Find the game's own network code.~~ First pass done (see Network).
+4. ~~Find the TCP `connect`, its caller and the server address.~~ Done: gateway `mgs3sgate02.konamionline.com:5731`, STUN `mgs3sstun.konamionline.com:3478`, called from runtime code.
+4a. ~~Load the `after` RAM dump into Ghidra.~~ Done (`ram_after.bin`, 12,582 functions; OLM screen flow, HTTP channel and config environments identified).
+4c. ~~KMsg command table; what rewrites the web URL.~~ Done: **[KMSG_COMMANDS.md](KMSG_COMMANDS.md)** (3 slots, 43 request functions, 58 handlers, Blowfish on a few messages). The URL is rewritten by the revival pnach.
+4d. ~~Decode the gateway payloads.~~ Done and checked against the lobby snapshot: `0x2005` = **server list** (types 0 gate, 1 account, 2 lobby; with player counts), `0x2008` = **news**. See KMSG_COMMANDS.md. **Slot 1 = account server, slot 2 = lobby server.** The gateway has no login message; authentication must happen on the account server (`0x3001`–`0x3004`, `0x3003` encrypted).
+4e. ~~Decode the account server login.~~ Done and checked against the snapshot: hello → 16-byte challenge → login = username + `MD5(user ‖ challenge ‖ pass)` → result + 16-byte session token → player ID + persona name. The lobby login sends player ID + token. The Blowfish key is static (56 bytes in the executable). See KMSG_COMMANDS.md "Login".
+4f. ~~Decode the lobby server's `0x41xx`–`0x47xx`.~~ Layouts extracted for all 33 requests and 40 handlers. Game list, create game, my game's details (incl. password) and game details by ID were checked against the `lobby-menu`/`in-game` savestates. See KMSG_COMMANDS.md "Lobby payload layouts".
+4g. ~~Confirm game list, join reply, hand-off.~~ Done with the `join-menu`, `host-info`, `player-list` and `room-joined` savestates:
+   - game list entry layout with rule/map/player-count fields
+   - rule and map ID tables
+   - player records with play time in seconds
+   - `0x4321` = host WAN + LAN address/port
+   - HostJoin picks LAN when the host's WAN IP equals our STUN public IP, then `NetPeer_Create` with a 5-byte hello `{2|3, playerId}`
+   - the menu module is unloaded during matches
+
+   See KMSG_COMMANDS.md.
+4h. ~~Decode the P2P match protocol.~~ Transport, packet layout, scrambling, 10-byte MD5 MAC, shuffle, message framing, reliable/ack scheme, handshake and key exchange are done and checked against `room-joined`/`in-game` peer slots. See **[P2P_PROTOCOL.md](P2P_PROTOCOL.md)**.
+4i. Remaining protocol work: the P2P compression algorithm and the in-match **message types** (needs a capture: e.g. dump `Net_UdpRecvFrame` buffers across a few savestates mid-match), and the unexplained game-list fields.
+4j. ~~Overlay loader~~ (step 4b): **solved**. Three-layer STAGE*.DAT format decoded; runtime code = stage section `0x7F010000` at `0x002DA680`, verified 100% / 99.7% / 99.8% against the savestates. See "Archives and overlays".
+4k. ~~Import overlays from the disc.~~ Done: `tools/build_stage_image.py` + `analyze_ram.cmd` give disc-only programs (`stage_ntmenu2.bin`, `stage_n012a.bin`). The overlay header and command table are decoded, and `ApplyOverlayHeader.java` labels them.
+4k2. Still open: `SLOT*.DAT` format; the file entries inside sections (type `0x03` = name hash + offset); the meaning of header `+0x14`; resolving the command-table IDs (needs the script interpreter's name list, or script data that references them).
+4l. ~~Stand up a minimal runtime.~~ **Started: `runtime/` (`mgo1-run`, see runtime/README.md).** An EE interpreter + HLE kernel built with the project-local toolchain (`toolchain/`). It boots `_start` → `_InitSys` (SDK kernel patching works against an HLE syscall table) → `main` → **`GameThread`**. It stops at the first VU0 macro instruction (`CFC2` at `0x00185DD8`).
+
+## Port roadmap (from the runtime's first stop)
+
+1. **VU0 macro mode:** COP2 control registers (`CFC2`/`CTC2`), `QMFC2`/`QMTC2`, `LQC2`/`SQC2`, and the VU0 float ops the SDK and game use.
+2. **IOP / SIF HLE:** `Dnas_RebootIop` (IOP reset with `DNAS300.IMG`), `sceSifInitRpc`, module loads (`DEV9`, `MODNCD.IPK`). On the PC, these become no-ops or emulated RPC servers. File I/O comes first: `cdrom0:` reads mapped onto the ISO or extracted files.
+3. **Interrupts and timing:** VBlank, timers, alarms, SIF DMA completion. These unblock threads that wait on semaphores.
+4. **Stage loading:** `GM_StartLoader("ntmenu2")` works once file I/O and the STGDEC worker run, because the archive/stage format is already understood.
+5. **Graphics (GS/VIF/VU1), sound (SPU2), pad, network** (libeenet → OS sockets; see the Network sections).
+6. **Static recompiler:** translate `MGS3_N.ELF` + the stage overlays to C against this runtime, verified against the interpreter.
+4b. **Find the overlay loader** (who writes `0x0031A000`+, and from which archive) and its decryption or decompression. Without it, the port can't get this code from the disc.
+5. Decode the P2P packet format (`NetPeer_BuildPacket_maybe` / `ParsePacket`) and the KMsg command table (the request wrappers plus the receive dispatcher).
+6. Contact the Save MGO / revival community: compare the KMsg header and command IDs with their server before going further.
+7. Decompile `GV_FrameTick_maybe` and the actor list, to name the frame loop's pieces (input, actors, rendering, sound).
+8. Find where `g_FileTable` device bytes are set (the HDD/host selection) and confirm the host-redirect plan.
+9. Apply Sony SDK function signatures (FunctionID / BSim) to bulk-name the `0x00180000`+ range.

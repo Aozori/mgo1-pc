@@ -1,0 +1,92 @@
+# Runtime-loaded code/data (NOT in MGS3_N.ELF), from PCSX2 v2.8.2 savestates
+# (savestates/before|during|after.p2s: DNAS EULA, "Checking UDP port...", "Select Lobby").
+# Applied to the Ghidra program ram_after.bin (raw EE RAM 0x00100000-0x00620000).
+# Code-like regions: 0x0031A000-0x005DC000 (~2.8 MB), 0x005E0000-0x00611000 (~196 KB);
+# online-module string/data section around 0x00611D00-0x00616000.
+# Addresses identical in all three snapshots.
+# OLM = online mode. "New..." functions reference their own name string (same
+# pattern as NewMapConnect in the executable), so they are the actor constructors.
+
+# --- config
+0034A8A0 OnlineCfg_Get f                   # returns *(u32*)0x002DA768
+002DA768 g_OnlineCfgPtr l                  # -> 0x01322260: +0x1B3 web base URL, +0x1F3 gateway host, +0x274 gateway port, +0x288 own public IP (STUN)
+
+# --- online-mode actor constructors (screen flow)
+0034C830 NewOLMLoad f
+0034D488 NewOLMStartMenu f
+0034E1E8 NewOLMNetMenu f
+00371F80 NewNetConfLoad f                  # network settings from memory card (BASLUS-21359)
+00371970 NewNetConfCheck f
+0034E738 NewDnasEULA f
+00350DE0 NewOLMDnasCheck f
+00350F80 OLM_LoadPolicyText_maybe f        # text/policy_us_en.txt, _us_sp.txt, policy.txt
+00351A00 NewOLMAgreement f
+00354810 NewOLMAccount f                   # account/login; gateway connect lives in this range
+0034FF58 NewOLMNetConnect f
+0036D860 NewOLMPortCheck f                 # "Checking UDP port..." (STUN, UPnP)
+00357BC8 NewOLMConnectServer f
+00358E70 NewOLMLobbyMenu f
+00359D68 NewOLMQuickJoin f
+0035EB20 NewOLMJoinGame f
+00360378 NewOLMCreateGame f
+003623C8 NewOLMCreateGame2 f
+0036E2F8 NewHostJoin f
+003659E8 NewOLMPersonalData f
+00366CE0 NewOLMPlayerData f
+003678B0 NewOLMFriend f
+00369048 NewOLMRankingList f
+0036A298 NewOLMGameOption f
+0036AE30 NewOLMWall f
+0037D978 NewOLMSave f
+00380908 NewSoftwareKeyboard_EU f
+00383D58 NewSoftwareKeyboard f
+00349240 NewVoxManager_Gcl f
+
+# --- gateway / server connects (KMsg)
+00354F90 Online_ConnectGateway f           # KMsg_ConnectExplicit(ctx=*(this+0x40), host=cfg+0x1F3, port=*(u16*)(cfg+0x274), polls=10); state 1 on success
+00355548 Online_ConnectAccountServer f       # checks list via 0x00192600, then KMsg_ConnectListed_Kind1(ctx, 0, 2, 0); state 7 on success
+00356750 Online_ConnectLobbyServer f         # copies a 32-byte arg block, KMsg_ConnectListed_Kind2(ctx, port=*(u16*)(this+0x6E), ...)
+
+# --- HTTP (web base URL + path, form-encoded)
+0036B708 HTTP_AccountRegister_maybe f      # reguser/reguser.html  name=&passwd=&pname=
+0036B810 HTTP_AccountDelete_maybe f        # reguser/deluser.html  name=&passwd=
+0036B8F8 HTTP_AccountChangePassword_maybe f # reguser/chgpswd.html name=&passwd=&pswdnew=
+0036BA00 HTTP_AccountStartRegisterWithFlag f
+0036BB40 HTTP_AccountStartDeleteWithFlag f
+0036BC70 HTTP_AccountStartChangePasswordWithFlag f
+0036C398 HTTP_GetRank_maybe f              # rank/mg3getrank.html term=&rule=&skey=&from=&records=&pid=
+0036C588 HTTP_GetrankStart f
+00371030 HTTP_GetdocStart f
+
+# --- port check / UPnP (mrdUPnP 0.0.1.00 DEBUG, 2005-10-18, portcheck.c)
+0036C9A8 UPnP_StartThread_maybe f
+0036CB28 PortCheck_Resolve_maybe f         # calls libeenet resolver 0x001C3438 / 0x001C3E18 ("pcdns")
+0036D4E8 PortCheck_StepClose_maybe f
+0036D5A8 PortCheck_Step_maybe f            # Step_Start / Step_DNS / Step_Wait / Step_StopStart
+
+# --- runtime socket wrapper table (one thin wrapper per libeenet call)
+00605608 RtSock_Resolve_maybe f            # -> 0x001C3E18
+006056A8 RtSock_W_001BD170 f
+006056C8 RtSock_bind f
+006056E8 RtSock_connect f
+00605708 RtSock_W_001BE3E8 f
+00605728 RtSock_W_001BE2E0 f
+00605748 RtSock_W_001BE0B0 f
+00605768 RtSock_W_001BD0E0 f
+00605788 RtSock_recv f
+006057A8 RtSock_recvfrom f
+006057C8 RtSock_send f
+006057E8 RtSock_sendto f
+00605808 RtSock_setsockopt f
+00605828 RtSock_shutdown_close_maybe f     # -> 0x001BDF10 then eenet_close
+00605860 RtSock_socket f
+# second direct socket user (UDP+TCP; probably UPnP SSDP + SOAP): 0x00601088-0x00602558
+00601088 RtNet_Open_maybe f
+00601684 RtNet_Connect_maybe f
+
+# --- revival pnach patch targets (C:\Users\...\PCSX2\cheats\SLUS-21243_D46FD7EB.pnach)
+0036B1E8 Dnas_Check_maybe f                 # pnach "disable-dnas" makes it return 0
+
+# --- HostJoin screen: join game and connect to the host (menu module; unloaded during a match)
+0036DBA0 HostJoin_SendJoin f               # KMsg_Req_4320_JoinGame(ctx, gameId=this+0x58, password=this+0x4C)
+0036D9F0 HostJoin_ConnectToHost f          # WAN addr/port, or LAN addr/port if host WAN IP == own public IP (cfg+0x288); NetPeer_Create(ip, port, 4, {type 2|3, u32 playerId}, 5)

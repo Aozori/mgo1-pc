@@ -1,0 +1,50 @@
+#include "memory.h"
+
+#include <cstring>
+#include <string>
+
+uint8_t* Memory::ptr(uint32_t addr) {
+    if (addr >= SPR_BASE && addr < SPR_BASE + SPR_SIZE) return &spr[addr - SPR_BASE];
+    uint32_t p = ee_phys(addr);
+    if (p < 0x10000000u) return &ram[p & (RAM_SIZE - 1)];   // RAM (mirrored)
+    return nullptr;
+}
+
+uint64_t Memory::hw_read(uint32_t phys, int size) {
+    hw_reads++;
+    hw_read_count[phys]++;
+    auto it = hwreg.find(phys);
+    uint64_t v = it == hwreg.end() ? 0 : it->second;
+    if (trace_hw) std::printf("  [hw] read%d  0x%08X -> 0x%llX\n", size * 8, phys, (unsigned long long)v);
+    return v;
+}
+
+void Memory::hw_write(uint32_t phys, uint64_t v, int size) {
+    hw_writes++;
+    hwreg[phys] = v;
+    if (trace_hw) std::printf("  [hw] write%d 0x%08X <- 0x%llX\n", size * 8, phys, (unsigned long long)v);
+}
+
+#define RW(bits, T)                                                              \
+    T Memory::read##bits(uint32_t a) {                                           \
+        if (uint8_t* p = ptr(a)) { T v; std::memcpy(&v, p, sizeof v); return v; } \
+        return (T)hw_read(ee_phys(a), sizeof(T));                                \
+    }                                                                            \
+    void Memory::write##bits(uint32_t a, T v) {                                  \
+        if (uint8_t* p = ptr(a)) { std::memcpy(p, &v, sizeof v); return; }       \
+        hw_write(ee_phys(a), v, sizeof(T));                                      \
+    }
+RW(8, uint8_t)
+RW(16, uint16_t)
+RW(32, uint32_t)
+RW(64, uint64_t)
+
+std::string Memory::str(uint32_t a, size_t max) {
+    std::string s;
+    for (size_t i = 0; i < max; i++) {
+        uint8_t* p = ptr(a + (uint32_t)i);
+        if (!p || !*p) break;
+        s += (char)*p;
+    }
+    return s;
+}

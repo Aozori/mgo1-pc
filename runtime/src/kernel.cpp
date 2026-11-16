@@ -1,0 +1,455 @@
+#include "kernel.h"
+
+#include <cstdio>
+#include <sstream>
+
+std::string syscall_name(int n) {
+    switch (n) {
+        case 0x02: return "SetGsCrt";
+        case 0x04: return "Exit";
+        case 0x06: return "LoadExecPS2";
+        case 0x07: return "ExecPS2";
+        case 0x10: return "AddIntcHandler";
+        case 0x11: return "RemoveIntcHandler";
+        case 0x12: return "AddDmacHandler";
+        case 0x13: return "RemoveDmacHandler";
+        case 0x14: return "_EnableIntc";
+        case 0x15: return "_DisableIntc";
+        case 0x16: return "_EnableDmac";
+        case 0x17: return "_DisableDmac";
+        case 0x18: return "SetAlarm";
+        case 0x19: return "ReleaseAlarm";
+        case -0x1A: return "_iEnableIntc";
+        case -0x1B: return "_iDisableIntc";
+        case -0x1C: return "_iEnableDmac";
+        case -0x1D: return "_iDisableDmac";
+        case 0x20: return "CreateThread";
+        case 0x21: return "DeleteThread";
+        case 0x22: return "StartThread";
+        case 0x23: return "ExitThread";
+        case 0x24: return "ExitDeleteThread";
+        case 0x25: return "TerminateThread";
+        case 0x29: return "ChangeThreadPriority";
+        case -0x2A: return "iChangeThreadPriority";
+        case 0x2B: return "RotateThreadReadyQueue";
+        case 0x2F: return "GetThreadId";
+        case 0x30: return "ReferThreadStatus";
+        case 0x32: return "SleepThread";
+        case 0x33: return "WakeupThread";
+        case -0x34: return "iWakeupThread";
+        case 0x35: return "CancelWakeupThread";
+        case 0x37: return "SuspendThread";
+        case 0x39: return "ResumeThread";
+        case 0x3C: return "SetupThread";
+        case 0x3D: return "SetupHeap";
+        case 0x3E: return "EndOfHeap";
+        case 0x40: return "CreateSema";
+        case 0x41: return "DeleteSema";
+        case 0x42: return "SignalSema";
+        case -0x43: return "iSignalSema";
+        case 0x44: return "WaitSema";
+        case 0x45: return "PollSema";
+        case -0x46: return "iPollSema";
+        case 0x47: return "ReferSemaStatus";
+        case 0x4A: return "SetOsdConfigParam";
+        case 0x4B: return "GetOsdConfigParam";
+        case 0x4C: return "GetGsHParam";
+        case 0x4D: return "GetGsVParam";
+        case 0x4E: return "SetGsHParam";
+        case 0x4F: return "SetGsVParam";
+        case 0x64: return "FlushCache";
+        case -0x68: return "iFlushCache";
+        case 0x70: return "GsGetIMR";
+        case 0x71: return "GsPutIMR";
+        case 0x74: return "SetSyscall";
+        case 0x76: return "SifDmaStat";
+        case 0x77: return "SifSetDma";
+        case 0x78: return "SifSetDChain";
+        case 0x79: return "SifSetReg";
+        case 0x7A: return "SifGetReg";
+        case 0x7F: return "GetMemorySize";
+        default: return "?";
+    }
+}
+
+Kernel::Kernel(Emu& e) : emu(e) {
+    threads.resize(2);
+    // Fake kernel syscall table + trampolines in kernel RAM (unused by the game).
+    for (int n = 0; n < KERNEL_SYSCALL_COUNT; n++) {
+        uint32_t tramp = KERNEL_TRAMPOLINES + (uint32_t)n * 16;
+        emu.mem.write32(tramp + 0, 0x24030000u | (uint32_t)n);   // addiu v1, zero, n
+        emu.mem.write32(tramp + 4, 0x0000000Cu);                  // syscall
+        emu.mem.write32(tramp + 8, 0x03E00008u);                  // jr ra
+        emu.mem.write32(tramp + 12, 0x00000000u);                 // nop
+        emu.mem.write32(KERNEL_SYSCALL_TABLE + (uint32_t)n * 4, tramp);
+    }
+}
+
+uint32_t Kernel::arg(int i) const { return emu.cpu.r32(4 + i); }
+void Kernel::ret(uint32_t v) { emu.cpu.set32s(2, v); }
+
+void Kernel::note(int num, const std::string& name, const std::string& detail) {
+    uint64_t c = ++syscall_counts[num];
+    if (c == 1) {
+        std::string line = name + "(" + detail + ")";
+        log.push_back(line);
+        if (emu.trace_syscalls)
+            std::printf("[syscall] %-22s %s  (pc 0x%08X, thread %d)\n", name.c_str(), detail.c_str(),
+                        emu.cpu.pc - 4, current);
+    }
+}
+
+void Kernel::boot_main_thread(uint32_t entry) {
+    Thread& t = threads[1];
+    t.id = 1;
+    t.priority = 1;
+    t.state = ThreadState::Running;
+    current = 1;
+    emu.cpu.pc = entry;
+    emu.cpu.cop0[12] = USER_STATUS;
+}
+
+static std::string hex(uint32_t v) {
+    char b[16];
+    std::snprintf(b, sizeof b, "0x%X", v);
+    return b;
+}
+
+void Kernel::syscall() {
+    Cpu& c = emu.cpu;
+    int num = (int)(int32_t)c.r32(3);
+    std::string name = syscall_name(num);
+    std::ostringstream d;
+
+    // A syscall number installed by the program itself (SetSyscall): run the
+    // handler on the kernel stack like the real kernel does, then restore the
+    // caller's registers (except v0) and resume after the syscall.
+    if (auto it = user_syscalls.find(num); it != user_syscalls.end()) {
+        d << "-> handler " << hex(it->second) << " a0=" << hex(arg(0)) << " a1=" << hex(arg(1)) << " a2=" << hex(arg(2));
+        note(num, "user syscall " + hex((uint32_t)num), d.str());
+        syscall_frames.push_back(c);                 // c.pc already points after the syscall
+        c.set32s(31, SYSCALL_RETURN_MAGIC);
+        c.set32s(29, KERNEL_STACK_TOP - 0x100 * (uint32_t)syscall_frames.size());
+        c.branch_pending = false;
+        c.pc = it->second;
+        return;
+    }
+
+    switch (num) {
+        case 0x74: {  // SetSyscall(num, handler)
+            int n = (int)arg(0);
+            user_syscalls[n] = arg(1);
+            if (n >= 0 && n < KERNEL_SYSCALL_COUNT)
+                emu.mem.write32(KERNEL_SYSCALL_TABLE + (uint32_t)n * 4, arg(1));
+            d << "num=" << hex((uint32_t)n) << " handler=" << hex(arg(1));
+            ret(0);
+            // Log every installation, not just the first SetSyscall call.
+            if (emu.trace_syscalls) std::printf("[syscall] SetSyscall             %s\n", d.str().c_str());
+            syscall_counts[num]++;
+            return;
+        }
+        case 0x3C: {  // SetupThread(gp, stack, stack_size, args, root)
+            uint32_t gp = arg(0), stack = arg(1), size = arg(2), args = arg(3);
+            if (stack == 0xFFFFFFFFu) stack = RAM_SIZE - size;
+            uint32_t sp = (stack + size - 0x40) & ~0xFu;
+            Thread& t = threads[current];
+            t.stack = stack; t.stack_size = size; t.gp = gp;
+            // argv: argc = 1, argv[0] = this executable's path
+            const char* argv0 = "cdrom0:\\MGS\\NET\\MGS3_N.ELF;1";
+            uint32_t strs = args + 0x10;
+            emu.mem.write32(args, 1);
+            emu.mem.write32(args + 4, strs);
+            emu.mem.write32(args + 8, 0);
+            for (uint32_t i = 0;; i++) { emu.mem.write8(strs + i, (uint8_t)argv0[i]); if (!argv0[i]) break; }
+            d << "gp=" << hex(gp) << " stack=" << hex(stack) << " size=" << hex(size) << " args=" << hex(args)
+              << " -> sp " << hex(sp);
+            ret(sp);
+            break;
+        }
+        case 0x3D: {  // SetupHeap(start, size)
+            heap_start = arg(0);
+            uint32_t size = arg(1);
+            heap_end = (size == 0xFFFFFFFFu) ? threads[current].stack : heap_start + size;
+            d << "start=" << hex(heap_start) << " size=" << hex(size) << " -> end " << hex(heap_end);
+            ret(heap_start);
+            break;
+        }
+        case 0x3E: ret(heap_end); break;
+        case 0x64: case -0x68: d << "mode=" << arg(0); ret(0); break;
+        case 0x2F: ret(current); break;
+        case 0x7F: ret(RAM_SIZE); break;
+        case 0x02: case 0x70: case 0x71: ret(0); break;
+
+        case 0x10: case 0x12:  // Add{Intc,Dmac}Handler(cause, handler, next, arg)
+            d << "cause=" << arg(0) << " handler=" << hex(arg(1));
+            ret(1);
+            break;
+        case 0x11: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
+        case -0x1A: case -0x1B: case -0x1C: case -0x1D:
+            d << "a0=" << arg(0);
+            ret(1);
+            break;
+        case 0x18: d << "ticks=" << arg(0) << " cb=" << hex(arg(1)); ret(1); break;   // SetAlarm (never fires yet)
+        case 0x19: ret(0); break;
+        case 0x76: case 0x78: case 0x79: case 0x7A: d << "a0=" << hex(arg(0)); ret(0); break;
+        case 0x77: d << "desc=" << hex(arg(0)) << " n=" << arg(1); ret(1); break;    // SifSetDma -> nonzero id
+
+        case 0x20: {  // CreateThread(ee_thread_t*)
+            uint32_t p = arg(0);
+            Thread t;
+            t.id = (int)threads.size();
+            t.entry = emu.mem.read32(p + 4);
+            t.stack = emu.mem.read32(p + 8);
+            t.stack_size = emu.mem.read32(p + 0xC);
+            t.gp = emu.mem.read32(p + 0x10);
+            t.priority = (int)emu.mem.read32(p + 0x14);
+            t.state = ThreadState::Dormant;
+            threads.push_back(t);
+            d << "entry=" << hex(t.entry) << " stack=" << hex(t.stack) << "+" << hex(t.stack_size)
+              << " prio=" << t.priority << " -> id " << t.id;
+            ret(t.id);
+            break;
+        }
+        case 0x22: {  // StartThread(tid, arg)
+            int tid = (int)arg(0);
+            if (tid <= 0 || tid >= (int)threads.size()) { ret_s(-1); break; }
+            Thread& t = threads[tid];
+            t.ctx = Cpu{};
+            t.ctx.pc = t.entry;
+            t.ctx.cop0[12] = USER_STATUS;
+            t.ctx.set32s(4, arg(1));
+            t.ctx.set32s(28, t.gp);
+            // Like the real kernel, leave room for the 0x2A0-byte context frame the
+            // SDK's StartThread wrapper builds at the top of the stack.
+            t.ctx.set32s(29, (t.stack + t.stack_size - 0x2A0) & ~0xFu);
+            t.ctx.set32s(31, THREAD_EXIT_MAGIC);
+            t.state = ThreadState::Ready;
+            d << "id=" << tid << " arg=" << hex(arg(1)) << " entry=" << hex(t.entry);
+            ret(0);
+            note(num, name, d.str());
+            reschedule();
+            return;
+        }
+        case 0x23: case 0x24: case 0x25: {  // Exit/ExitDelete/TerminateThread
+            int tid = (num == 0x25) ? (int)arg(0) : current;
+            if (tid > 0 && tid < (int)threads.size()) threads[tid].state = ThreadState::Dead;
+            d << "id=" << tid;
+            ret(0);
+            note(num, name, d.str());
+            reschedule();
+            return;
+        }
+        case 0x21: ret(0); break;
+        case 0x29: case -0x2A: {  // ChangeThreadPriority(tid, prio)
+            int tid = (int)arg(0) == 0 ? current : (int)arg(0);
+            if (tid > 0 && tid < (int)threads.size()) {
+                ret(threads[tid].priority);
+                threads[tid].priority = (int)arg(1);
+            }
+            d << "id=" << tid << " prio=" << arg(1);
+            note(num, name, d.str());
+            if (num > 0) reschedule();
+            return;
+        }
+        case 0x2B: ret(0); break;
+        case 0x30: {  // ReferThreadStatus(tid, ee_thread_status_t*)
+            int tid = (int)arg(0) == 0 ? current : (int)arg(0);
+            if (tid <= 0 || tid >= (int)threads.size()) { ret_s(-1); break; }
+            const Thread& t = threads[tid];
+            uint32_t st = 0x10, wait_type = 0, wait_id = 0;     // THS_DORMANT
+            switch (t.state) {
+                case ThreadState::Running: st = 0x01; break;
+                case ThreadState::Ready: st = 0x02; break;
+                case ThreadState::Sleeping: st = 0x04; wait_type = 1; break;
+                case ThreadState::WaitSema: st = 0x04; wait_type = 2; wait_id = (uint32_t)t.wait_sema; break;
+                case ThreadState::Dormant: case ThreadState::Dead: st = 0x10; break;
+            }
+            uint32_t p = arg(1);
+            if (p) {
+                emu.mem.write32(p + 0x00, st);
+                emu.mem.write32(p + 0x04, t.entry);
+                emu.mem.write32(p + 0x08, t.stack);
+                emu.mem.write32(p + 0x0C, t.stack_size);
+                emu.mem.write32(p + 0x10, t.gp);
+                emu.mem.write32(p + 0x14, (uint32_t)t.priority);
+                emu.mem.write32(p + 0x18, (uint32_t)t.priority);
+                emu.mem.write32(p + 0x1C, 0);
+                emu.mem.write32(p + 0x20, 0);
+                emu.mem.write32(p + 0x24, wait_type);
+                emu.mem.write32(p + 0x28, wait_id);
+                emu.mem.write32(p + 0x2C, (uint32_t)t.wakeup_count);
+            }
+            d << "id=" << tid << " -> status " << hex(st);
+            ret(st);
+            break;
+        }
+        case 0x32: {  // SleepThread
+            Thread& t = threads[current];
+            ret(0);
+            note(num, name, "");
+            if (t.wakeup_count > 0) { t.wakeup_count--; return; }
+            t.state = ThreadState::Sleeping;
+            reschedule();
+            return;
+        }
+        case 0x33: case -0x34: {  // WakeupThread(tid)
+            int tid = (int)arg(0);
+            d << "id=" << tid;
+            ret(0);
+            note(num, name, d.str());
+            if (tid > 0 && tid < (int)threads.size()) {
+                Thread& t = threads[tid];
+                if (t.state == ThreadState::Sleeping) t.state = ThreadState::Ready;
+                else t.wakeup_count++;
+            }
+            if (num > 0) reschedule();
+            return;
+        }
+        case 0x35: ret(0); break;
+        case 0x37: case 0x39: ret(0); break;
+
+        case 0x40: {  // CreateSema(ee_sema_t*)
+            uint32_t p = arg(0);
+            Semaphore s;
+            s.id = next_sema++;
+            s.max_count = (int)emu.mem.read32(p + 4);
+            s.count = (int)emu.mem.read32(p + 8);
+            semas[s.id] = s;
+            d << "init=" << s.count << " max=" << s.max_count << " -> id " << s.id;
+            ret(s.id);
+            break;
+        }
+        case 0x41: semas[(int)arg(0)].deleted = true; ret(arg(0)); break;
+        case 0x42: case -0x43: {  // SignalSema(id)
+            int id = (int)arg(0);
+            ret(id);
+            note(num, name, "id=" + std::to_string(id));
+            auto it = semas.find(id);
+            if (it == semas.end()) { ret_s(-1); return; }
+            int best = 0;
+            for (auto& t : threads)
+                if (t.state == ThreadState::WaitSema && t.wait_sema == id && (!best || t.priority < threads[best].priority))
+                    best = t.id;
+            if (best) { threads[best].state = ThreadState::Ready; threads[best].wait_sema = -1; }
+            else it->second.count++;
+            if (num > 0) reschedule();
+            return;
+        }
+        case 0x44: {  // WaitSema(id)
+            int id = (int)arg(0);
+            ret(id);
+            note(num, name, "id=" + std::to_string(id));
+            auto it = semas.find(id);
+            if (it == semas.end()) { ret_s(-1); return; }
+            if (it->second.count > 0) { it->second.count--; return; }
+            threads[current].state = ThreadState::WaitSema;
+            threads[current].wait_sema = id;
+            reschedule();
+            return;
+        }
+        case 0x45: case -0x46: {  // PollSema(id)
+            int id = (int)arg(0);
+            auto it = semas.find(id);
+            if (it != semas.end() && it->second.count > 0) { it->second.count--; ret(id); }
+            else ret_s(-1);
+            d << "id=" << id;
+            break;
+        }
+        case 0x47: {  // ReferSemaStatus(id, ee_sema_t*)
+            int id = (int)arg(0);
+            auto it = semas.find(id);
+            if (it == semas.end()) { ret_s(-1); break; }
+            emu.mem.write32(arg(1) + 0, (uint32_t)it->second.count);
+            emu.mem.write32(arg(1) + 4, (uint32_t)it->second.max_count);
+            ret(id);
+            break;
+        }
+
+        case 0x4B: {  // GetOsdConfigParam(ConfigParam*): packed u32 of system settings
+            // spdif 0, screen 4:3 (0), video RGB (0), japLanguage 1 (non-Japanese),
+            // ps1drv 0, version 1 (bits 13-15), language 1 = English (bits 16-20), timezone 0
+            uint32_t cfg = (1u << 4) | (1u << 13) | (1u << 16);
+            emu.mem.write32(arg(0), cfg);
+            d << "-> " << hex(cfg) << " (English, 4:3)";
+            ret(0);
+            break;
+        }
+        case 0x4A: case 0x4E: case 0x4F: ret(0); break;
+        case 0x4C: case 0x4D: emu.mem.write32(arg(0), 0); emu.mem.write32(arg(1), 0); ret(0); break;
+
+        case 0x04: case 0x06: case 0x07:
+            d << "a0=" << hex(arg(0)) << " \"" << emu.mem.str(arg(0)) << "\"";
+            note(num, name, d.str());
+            emu.halt("program requested " + name + " " + d.str());
+            return;
+
+        default:
+            d << "a0=" << hex(arg(0)) << " a1=" << hex(arg(1)) << " a2=" << hex(arg(2)) << " a3=" << hex(arg(3));
+            note(num, name, d.str());
+            {
+                char b[96];
+                std::snprintf(b, sizeof b, "unimplemented syscall %d (0x%X, %s)", num, (unsigned)num, name.c_str());
+                emu.halt(b);
+            }
+            return;
+    }
+    note(num, name, d.str());
+}
+
+void Kernel::user_syscall_return() {
+    if (syscall_frames.empty()) { emu.halt("returned to SYSCALL_RETURN_MAGIC with no syscall frame"); return; }
+    uint64_t v0 = emu.cpu.gpr[2].lo;
+    emu.cpu = syscall_frames.back();
+    syscall_frames.pop_back();
+    emu.cpu.gpr[2].lo = v0;
+}
+
+void Kernel::thread_exit_trap() {
+    if (emu.trace_syscalls) std::printf("[kernel] thread %d returned from its entry function\n", current);
+    threads[current].state = ThreadState::Dead;
+    reschedule();
+}
+
+void Kernel::switch_to(int tid) {
+    if (tid == current) return;
+    Thread& cur = threads[current];
+    cur.ctx = emu.cpu;
+    if (cur.state == ThreadState::Running) cur.state = ThreadState::Ready;
+    Thread& nt = threads[tid];
+    emu.cpu = nt.ctx;
+    nt.state = ThreadState::Running;
+    if (emu.trace_syscalls) std::printf("[kernel] switch thread %d -> %d (pc 0x%08X)\n", current, tid, emu.cpu.pc);
+    current = tid;
+}
+
+void Kernel::reschedule() {
+    int best = 0;
+    for (auto& t : threads) {
+        if (t.id == 0) continue;
+        bool runnable = t.state == ThreadState::Ready || t.state == ThreadState::Running;
+        if (!runnable) continue;
+        // Prefer the current thread on ties (no time slicing).
+        if (!best || t.priority < threads[best].priority ||
+            (t.priority == threads[best].priority && t.id == current))
+            best = t.id;
+    }
+    if (!best) {
+        emu.halt("all threads are blocked (interrupts/alarms/IOP not emulated yet)\n" + describe_threads());
+        return;
+    }
+    switch_to(best);
+}
+
+std::string Kernel::describe_threads() const {
+    static const char* st[] = {"dormant", "ready", "running", "sleeping", "wait-sema", "dead"};
+    std::ostringstream o;
+    for (auto& t : threads) {
+        if (t.id == 0) continue;
+        o << "  thread " << t.id << ": prio " << t.priority << ", " << st[(int)t.state];
+        if (t.state == ThreadState::WaitSema) o << " (sema " << t.wait_sema << ")";
+        char b[32];
+        std::snprintf(b, sizeof b, ", pc 0x%08X", t.id == current ? emu.cpu.pc : t.ctx.pc);
+        o << b << "\n";
+    }
+    return o.str();
+}

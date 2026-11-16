@@ -1,0 +1,19 @@
+cmake_minimum_required(VERSION 3.20)
+project(mgo1_runtime CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+add_executable(mgo1-run
+  src/main.cpp
+  src/memory.cpp
+  src/interp.cpp
+  src/kernel.cpp
+)
+target_include_directories(mgo1-run PRIVATE src)
+target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)
+# Static runtime so the exe runs without the toolchain's DLLs on PATH.
+target_link_options(mgo1-run PRIVATE -static)

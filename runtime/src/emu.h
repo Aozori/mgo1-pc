@@ -1,0 +1,45 @@
+// Top-level emulator state shared by the interpreter and the HLE kernel.
+#pragma once
+#include <cstdint>
+#include <string>
+
+#include "cpu.h"
+#include "memory.h"
+
+struct Kernel;
+
+// Returning to this address from a thread's entry function exits the thread.
+constexpr uint32_t THREAD_EXIT_MAGIC = 0x1FC0F000u;
+// A user-installed syscall handler (SetSyscall) returns here; the kernel then
+// restores the caller's registers except v0 and resumes after the syscall.
+constexpr uint32_t SYSCALL_RETURN_MAGIC = 0x1FC0F010u;
+// Stack used while running user-installed syscall handlers (unused kernel RAM).
+constexpr uint32_t KERNEL_STACK_TOP = 0x000FFF00u;
+// Fake kernel syscall table (kseg0 address; physical 0x2000), one u32 per
+// syscall number. The PS2SDK's _InitSys locates the real table by searching
+// kernel RAM 0x80000000-0x80080000 for handlers it installed with SetSyscall.
+constexpr uint32_t KERNEL_SYSCALL_TABLE = 0x80002000u;
+// Per-syscall trampolines ("v1 = n; syscall; jr ra"), 16 bytes each, that the
+// table's default entries point to, so calling a "kernel function" read from the
+// table lands in the HLE syscall.
+constexpr uint32_t KERNEL_TRAMPOLINES = 0x80004000u;
+constexpr int KERNEL_SYSCALL_COUNT = 256;
+
+struct Emu {
+    Cpu cpu;
+    Memory mem;
+    Kernel* kernel = nullptr;
+
+    uint64_t steps = 0;
+    bool halted = false;
+    std::string halt_reason;
+    bool trace = false;          // print every instruction's pc
+    bool trace_syscalls = true;
+
+    void halt(const std::string& why) {
+        if (!halted) { halted = true; halt_reason = why; }
+    }
+};
+
+// interp.cpp: execute one instruction at cpu.pc (handles delay slots).
+void ee_step(Emu& emu);

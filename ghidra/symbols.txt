@@ -1,0 +1,352 @@
+# MGS3_N.ELF (MGO, NTSC-U Disc 2) symbol names, applied by ghidra/scripts/ApplySymbols.java
+# Format: <hex address> <name> <f=function | l=label>
+# Suffix _maybe = educated guess, not yet confirmed. Our names only; no game data.
+
+# --- startup (docs/NOTES.md "Startup code")
+00100000 image_header l
+00100024 _start f
+00100270 _thread_exit_handler f
+00100608 main f
+001ED708 exit f
+001ED620 atexit_maybe f
+001F5920 FlushCache f
+001FEA10 _InitSys_maybe f
+0027CB40 _args l
+002809F0 _gp l
+
+# --- system / threads
+00100498 GameThread f                      # started by main (prio 0x12, 16 KB stack); boot sequence + frame loop
+00122768 GV_FrameTick_maybe f              # called forever by GameThread until power-off: engine/actor tick
+00100AB8 ParseLaunchArgs_maybe f           # called with argv[1]
+001003B0 Iop_PostReboot_maybe f            # runs right after Dnas_RebootIop
+0017CFB8 Thread_CreateStart_maybe f        # (name, entry, prio, stack, stack_size, arg)
+001003D8 PowerOffHandler f
+00229B0C g_PowerOffRequest l
+
+# --- file system
+00100950 FileTable_OpenAll f               # opens each archive by device: 0=cdrom0 1=pfs0 2=host0
+001008E0 Path_ToUpper_maybe f
+0017DB48 File_Open_maybe f
+00229B10 g_FileTable l                     # 24-byte entries: name[4], fd, u8 device, u8 disc
+00229BF0 g_CurrentDisc_maybe l
+002C5DD8 g_FileNameVariant l               # index into name[] (clamped to 3)
+
+# --- IOP / modules / network bring-up
+00100688 Dnas_RebootIop f                  # reboots IOP with DNAS300.IMG
+001007B0 Net_LoadModules_Cdrom f           # DEV9.IRX, then MODNCD.IPK via PLD.IRX
+00100858 Net_LoadModules_Host f            # host0: dev-kit variant
+001006F8 Ipk_Load_maybe f
+00103D48 Sys_ExecWithArgs_maybe f          # builds argv at 0x01F80000, DEV9 off, launches ELF
+0016E0A0 Hdd_IsMounted_maybe f
+0016DC08 Hdd_Unmount_maybe f
+
+# --- game network module: P2P UDP (0x0016C000-0x0017FFFF)
+0016D8F0 Net_StackInit f                   # registers SMAP + PPP drivers, eenetctl, libeenet 1.1.33
+0016CD50 Net_WaitLinkEvent f               # (mask, timeout_60ths, cancelable, ifindex) -> 0x1000 timeout / 0x2000 cancel / 0x4000 cable
+0016DF68 Net_UdpOpen f                     # (port=0x2BAD default, server_ip*, server_port); state 5->6
+0016E180 Net_UdpClose f                    # state 6->5
+0016E208 Net_UdpSendFrame f                # per-frame: build + sendto for each of 16 peers; bandwidth stats
+0016E440 Net_UdpRecvFrame f                # per-frame: drain recvfrom(MSG_DONTWAIT), match peer by IP, learn port
+0016ED00 Net_ServerHeartbeat f             # every >24 s: 20-byte packet to server, key-mixed
+0016E1E0 Net_GetLocalAddr_maybe f
+0016E7F0 NetPeer_Create f                 # (ip*, port, state, hello*, hello_len): HostJoin passes state 4 and a 5-byte hello {u8 2=WAN|3=LAN, u32 playerId}
+0016F420 NetPeer_BuildPacket f               # (peer, buf) -> len: seq + messages + scramble + 10-byte MAC + shuffle (docs/P2P_PROTOCOL.md)
+0016FD58 NetPeer_ParsePacket f               # (peer, buf, len): unshuffle, verify MAC, descramble, 32-packet window, messages
+0023BF68 g_NetUdpState l                   # 5 = closed, 6 = open
+0023BF6C g_NetHeartbeatKey6 l
+0023BF7C g_NetHeartbeatKey4 l
+0023BF80 g_NetUdpSocket l
+0023BFA8 g_NetPeers l                      # -> 16 x 0xA0 slots; +0x10 flags, +0x12 port, +0x14 ip; slot 15 = accept
+0023BFC8 g_NetServerIp l
+0023BFCC g_NetServerPort l
+0023BFE0 g_NetOnNewPeer l                  # callback when slot-15 handshake creates a peer
+
+# --- server/lobby TCP message client (SDK-side library, 0x0018F000-0x0019A000)
+0018F190 KMsg_PollConnections f            # select() over up to 3 connections, reads ready ones
+001999B8 KMsg_Recv f                       # 24-byte header XOR g_KMsgXorKey: cmd u16 BE, len u16 BE, seq u32 BE, 16-byte hash; body <= 0x400
+00199EB0 KMsg_SendAll f
+0019A0C8 KMsg_Init f                       # message struct 0x480 bytes
+0019A120 KMsg_SetCommand f                 # (msg, cmd): clears body, state 1
+0019A2E0 KMsg_PutU32 f                     # appends big-endian u32 to body (max 0x400)
+0019A168 KMsg_Finalize f                   # length = write cursor, state 2 (no hashing here)
+0018F8A8 KMsg_Send f                       # (conn, msg): ++conn seq, stamp msg, serialize+send
+00199CF0 KMsg_SerializeSend f              # header BE cmd/len/seq, MD5(hdr[0..8]+payload) -> hdr[8..24], XOR whole packet, send
+0019ABF0 MD5_Init f
+0019AC30 MD5_Update f
+0019AD30 MD5_Final f
+0018FCB8 KMsg_ReqDone f                    # (ctx, reqid 0..0x28): true (and reset) when request's state at ctx+0x1108 is 2 = reply arrived
+0018ECD0 KMsg_ConnectBlocking f            # (host, port, ctx): SOCK_STREAM, inet_pton or gethostbyname, connect
+00190918 KMsg_ConnectThread f              # thread body: KMsg_ConnectBlocking(g args), SignalSema, exit
+0018EF58 KMsg_ConnectAsync f               # (host, port, ctx, max_polls): 1st call spawns thread -> -0x66 pending; later calls poll
+0018FA30 KMsg_ConnectServerEntry f         # (ctx, index, polls): entry = ctx+0x1378+index*0x30 (gateway server list, see KMSG_COMMANDS.md)
+00190A38 KMsg_ConnectListed f              # (ctx, kind 0..2, ?, polls) -> picks a server-list entry; NO callers in main ELF
+00192618 KMsg_ConnectAccountServer f        # KMsg_ConnectListed(kind 1 = server-list type 1 "account-server"); called from runtime code
+00197670 KMsg_ConnectLobbyServer f          # KMsg_ConnectListed(kind 2 = server-list type 2, lobby servers); called from runtime code
+001917C8 KMsg_ConnectExplicit f            # (ctx, host, port, polls) on slot 0; unreferenced in main ELF (overlay?)
+00197690 KMsg_CloseKind2_maybe f           # -> 0x00190AF0(ctx, 2); called by game when leaving lobby/room
+00190AF0 KMsg_CloseKind_maybe f
+00172D90 Lobby_Leave_maybe f
+001BD420 connect f
+001C3F50 inet_pton f
+001C3408 gethostbyname f
+0017D220 Net_DebugPrintf_maybe f
+00278A18 g_KMsgXorKey l                    # 5A 70 85 AF
+001768B0 Lobby_Update_maybe f              # heaviest caller of the KMsg request wrappers
+
+# --- actor system (MGS engine)
+00122540 GV_NewActor_maybe f               # (size, flags)
+001222E8 GV_InitActor_maybe f              # (actor, flags, act, die)
+001224A0 GV_DestroyActor_maybe f
+0023A5F0 g_CurrentActorName l
+0023A5F4 g_CurrentActorFunc l
+00109178 NewMapConnect f
+00108FC0 MapConnect_Act f
+00109028 MapConnect_Die f
+00109038 MapConnect_Init f
+
+# --- Sony SDK / libc (identified from call sites)
+001EF278 sprintf f
+001EF788 strcpy f
+001EF89C strlen f
+001F8150 scePrintf f
+001F6718 DelayThread_maybe f
+001FD098 sceDevctl f
+001FE138 sceSifLoadModule f
+001FE648 sceSifRebootIop_maybe f
+001FE5F8 sceSifSyncIop_maybe f
+001886D0 sceCdPowerOff_maybe f
+001FF900 GetTimerTicks_maybe f
+00200190 TicksToSecUsec_maybe f
+
+# --- libeenet public API (BSD sockets; every entry goes through eenet_api_enter)
+001BCAA0 eenet_api_enter f
+001BCF50 socket f
+001BD020 bind f
+001BD590 send f
+001BD640 sendto f
+001BD9D8 recv f
+001BDA88 recvfrom f
+001BDFA0 setsockopt f
+001BE648 select f
+001BF2E0 eenet_close f
+001A0DA8 htons f
+0019D6E0 htons_2 f
+001C05D8 sceEENetGetIfinfo f
+
+# --- KMsg command table (generated; see docs/KMSG_COMMANDS.md)
+00191020 KMsg_Dispatch_Slot0 f              # gateway: switch on received cmd
+00191C98 KMsg_Dispatch_Slot1 f              # listed server kind 1
+00192AA8 KMsg_Dispatch_Slot2 f              # listed server kind 2 (40 cmds)
+00190958 KMsg_GetSlotMsg_maybe f            # (ctx, slot) -> received message
+00199F38 KMsg_BlowfishPayload f             # (bf_ctx, msg, mode 0=enc 1=dec), 8-byte blocks; NOPed by revival pnach 'disable-crypto'
+0019CAC8 BF_Encrypt f
+0019D0B8 BF_Decrypt f
+0026FDE8 BF_InitTables l                    # P-array (pi digits); S-boxes from 0x0026FE30
+0018F6F0 KMsg_Req_0003_a f
+0018F998 KMsg_Req_0003_b f
+0018FAF0 KMsg_Req_0003_c f
+00190C00 KMsg_Req_3001_Hello f
+00190E00 KMsg_Req_0005 f
+001918B8 KMsg_Req_2005_GetServerList f
+00191A08 KMsg_Req_2006 f
+00191AD8 KMsg_Req_2008_GetNews f
+00191E08 KMsg_Req_3003_AccountLogin f                # payload Blowfish-encrypted
+001926E0 KMsg_Req_3040_GetPlayerInfo f
+00192800 KMsg_Req_3042_GetMessages f
+00192990 KMsg_Req_3046 f
+00194C40 KMsg_Req_4310_CreateGame f                # payload Blowfish-encrypted
+001956B0 KMsg_Req_4320_JoinGame f                # payload Blowfish-encrypted
+001959B0 KMsg_Req_4340 f
+00195BA0 KMsg_Req_4342 f
+00195D90 KMsg_Req_4344 f
+00195F90 KMsg_Req_4346 f
+00196220 KMsg_Req_4390 f
+00196588 KMsg_Req_4394 f
+00197708 KMsg_Req_3003_LobbyLogin f                # payload Blowfish-encrypted
+00197840 KMsg_Req_4100_GetMyProfile f
+001978F8 KMsg_Req_4102_GetPlayerProfile f
+001979E0 KMsg_Req_4110 f
+00197AD8 KMsg_Req_4112 f
+00197BD0 KMsg_Req_4210 f
+00197D38 KMsg_Req_4300_GetGameList f
+00197EA8 KMsg_Req_4304_GetMyGameDetails f
+00197FA8 KMsg_Req_4312_GetGameDetails f
+00198090 KMsg_Req_4316 f
+001981E0 KMsg_Req_4322 f
+001984D0 KMsg_Req_4380 f
+001985D0 KMsg_Req_4392 f
+001986F8 KMsg_Req_4398 f
+00198838 KMsg_Req_4500_a f
+00198960 KMsg_Req_4510_a f
+00198A88 KMsg_Req_4500_b f
+00198B98 KMsg_Req_4510_b f
+00198CA8 KMsg_Req_4500_c f
+00198DC0 KMsg_Req_4510_c f
+00198ED8 KMsg_Req_4580 f
+00199604 KMsg_Req_4600 f
+00199820 KMsg_Req_4700 f
+00191160 KMsg_On_S0_0004 f
+001917B0 KMsg_On_S0_0005 f
+00191178 KMsg_On_S0_2002 f
+00191200 KMsg_On_S0_2003_ServerRecords f
+00191388 KMsg_On_S0_2004 f
+00191408 KMsg_On_S0_2007 f
+001914A0 KMsg_On_S0_2009 f
+00191580 KMsg_On_S0_200A_NewsRecords f
+00191700 KMsg_On_S0_200B f
+00191DD8 KMsg_On_S1_0004 f
+001925E8 KMsg_On_S1_0005 f
+00191DF0 KMsg_On_S1_3002 f
+00192040 KMsg_On_S1_3004_LoginResult f
+00192138 KMsg_On_S1_3041_PlayerInfo f
+00192228 KMsg_On_S1_3043 f
+00192308 KMsg_On_S1_3044_MessageRecords f
+00192498 KMsg_On_S1_3045 f
+00192548 KMsg_On_S1_3047 f
+00192F60 KMsg_On_S2_0004 f
+00197640 KMsg_On_S2_0005 f
+00192F78 KMsg_On_S2_3002 f
+00192F90 KMsg_On_S2_3004_LobbyLoginResult f
+00193040 KMsg_On_S2_4101_MyProfile f
+00193818 KMsg_On_S2_4103 f
+001932C0 KMsg_On_S2_4104 f
+00193AC0 KMsg_On_S2_4105 f
+00194048 KMsg_On_S2_4111 f
+001940E8 KMsg_On_S2_4113 f
+00194188 KMsg_On_S2_4211 f
+00194268 KMsg_On_S2_4212 f
+001943A0 KMsg_On_S2_4213 f
+00194450 KMsg_On_S2_4301 f
+00194530 KMsg_On_S2_4302_GameListRecords f
+00194778 KMsg_On_S2_4303 f
+00194838 KMsg_On_S2_4305_MyGameDetails f              # payload Blowfish-decrypted
+00194FE0 KMsg_On_S2_4311 f
+00195080 KMsg_On_S2_4313_GameDetails f
+00195610 KMsg_On_S2_4317 f
+001957F8 KMsg_On_S2_4321_JoinResult f
+00195910 KMsg_On_S2_4323 f
+00195AB0 KMsg_On_S2_4341 f
+00195CA0 KMsg_On_S2_4343 f
+00195EA0 KMsg_On_S2_4345 f
+00196090 KMsg_On_S2_4347 f
+00196180 KMsg_On_S2_4381 f
+00196448 KMsg_On_S2_4391 f
+001964E8 KMsg_On_S2_4393 f
+001967F8 KMsg_On_S2_4395 f
+00196898 KMsg_On_S2_4399 f
+00196938 KMsg_On_S2_4502 f
+00196B98 KMsg_On_S2_4512 f
+00196E00 KMsg_On_S2_4581 f
+00196F38 KMsg_On_S2_4582 f
+001970D8 KMsg_On_S2_4583 f
+00197268 KMsg_On_S2_4601 f
+00197350 KMsg_On_S2_4602 f
+001974E0 KMsg_On_S2_4603 f
+001975A0 KMsg_On_S2_4701 f
+
+# --- KMsg payload helpers and request state (all big-endian; cursor at msg+0x454, length at msg+4)
+0019A180 KMsg_BeginRead f                    # cursor 0, state 8
+0019A190 KMsg_EndRead f                      # state 9
+0019A1A0 KMsg_PutU8 f
+0019A4F0 KMsg_GetU8 f
+0019A560 KMsg_GetU16_A f                     # identical to KMsg_GetU16 (signed/unsigned twins?)
+0019A5A0 KMsg_GetU16 f
+0019A5E0 KMsg_GetU32 f
+0019A648 KMsg_GetU32_B f                     # identical to KMsg_GetU32
+0019A780 KMsg_GetFixedStr f                  # (msg, dst, n): copy n bytes, dst[n] = 0
+0019A800 KMsg_GetCStr f                      # (msg, dst, endch): copy until endch or NUL, consume it
+0019A8A8 KMsg_HasMore f                      # cursor if cursor < length, else -1
+0018F5F8 KMsg_SetReqState f                  # (ctx, reqid, 0 idle / 1 pending / 2 done) at ctx+0x1108
+0018F620 KMsg_SetReqResult f                 # (ctx, reqid, code) at ctx+0x11AC (default -128)
+00190988 KMsg_GetSlotSocket_maybe f          # (ctx, slot)
+00190B20 KMsg_IsSlotConnected_maybe f        # (ctx, slot)
+00190B50 KMsg_OnCtl_0004 f                   # (ctx, slot): u32 result -> req 0 done
+00190EA8 KMsg_OnCtl_0005 f                   # (ctx, slot): no payload -> req 7+slot done (disconnect ack)
+
+# --- login / session (see docs/KMSG_COMMANDS.md "Login")
+00190CA8 KMsg_OnCtl_3002_Challenge f       # (ctx, slot): str[16] challenge -> ctx+0x10C6+slot*0x10; req 1+slot done
+0018FC28 KMsg_IsValidName f                # rejects bytes 0x01-0x1F and 0x80-0x9F
+0019A410 KMsg_PutFixed f                   # (msg, src, n): copy n bytes
+00192128 KMsg_GetSessionToken f            # -> ctx+0x10F6 (16 bytes, from 0x3004)
+00193808 KMsg_GetPlayerInfo f              # -> ctx+0x6840: +0 u32 player ID, +4 name[16] (from 0x3041)
+001927B0 KMsg_GetPlayerId f                # *(u32*)(ctx+0x6840)
+00176808 Net_CreateKMsgCtx f               # allocates ctx (0x1ED70 bytes), stores g_KMsgCtx, sets Blowfish key
+0018EE50 KMsg_CtxInit_maybe f
+0018F8E0 KMsg_InitCipher f                 # copies the static 56-byte key and calls KMsg_SetBlowfishKey
+0019A8C8 KMsg_SetBlowfishKey f             # BF_SetKey(ctx+4, key, len)
+0019BDB0 BF_SetKey f                       # standard Blowfish key schedule from BF_InitTables
+0028C580 g_KMsgCtx l
+0026FDB0 g_KMsgBlowfishKey l               # 56 bytes (0x0026FDB0-0x0026FDE7), static game data: read from the disc, don't copy into the repo
+
+# --- lobby server helpers / storage
+0019A1D0 KMsg_PutU8_B f                    # identical to KMsg_PutU8
+0019A240 KMsg_PutU16 f                     # big-endian
+0019A528 KMsg_GetU8_B f                    # identical to KMsg_GetU8
+00194C30 KMsg_GetMyGameDetails f           # -> ctx+0x6F50 (0x2B4 bytes; from 0x4305, includes password)
+001955F8 KMsg_GetGameDetails f             # -> ctx+0xE658 (from 0x4313)
+00194038 KMsg_GetOtherProfile f            # -> ctx+0x7208 (from 0x4103/0x4105)
+00190068 KMsg_GetIndexedList_maybe f       # (ctx, idx 0..1, which) -> ctx+0x1CED0 / 0x1D760 + idx*0x448 (0x458x lists)
+
+# --- join game -> P2P hand-off (library side)
+0018FD00 KMsg_GetReqResult f               # (ctx, reqid) -> result code
+00198160 KMsg_JoinGame_Done f              # KMsg_ReqDone(ctx, 0x1A)
+00198178 KMsg_JoinGame_Result f            # KMsg_GetReqResult(ctx, 0x1A)
+00198190 KMsg_GetJoinWanAddr f             # -> ctx+0x6F28 (str, host public IP from 0x4321)
+001981A0 KMsg_GetJoinWanPort f             # *(u16*)(ctx+0x6F3A)
+001981B8 KMsg_GetJoinLanAddr f             # -> ctx+0x6F3C (str, host LAN IP)
+001981C8 KMsg_GetJoinLanPort f             # *(u16*)(ctx+0x6F4E)
+001C42F0 inet_aton_maybe f                 # (str, out) -> nonzero on success
+001EF644 strcmp f
+
+# --- P2P match protocol (docs/P2P_PROTOCOL.md)
+0016F9E8 NetPeer_Init f                    # (peer, ip*, port, kind, hello*, len): kind 2 = listen slot (state 3), 4 = connect to host (state 4)
+00170B48 NetPeer_SetRemoteRandom f         # peer+4 = r_remote, peer+8 = r_remote ^ 0x48B5ED69
+0016F310 NetPeer_SendHello f               # handshake stream: u32 r_local (peer+0xC) + hello bytes (<= 16)
+00170D20 NetPeer_ReadHello f               # host side: u32 r_remote, u8 flags (1 -> 0x100, 2 -> 0x200), up to 16 bytes
+00170B60 NetPeer_HandshakeStep f           # advances peer state 2/3/4 -> ... -> 8; sets 6 on failure
+00171170 P2P_WriteMsg f                    # u16 hdr (type 0-11 | 0x1000 reliable | 0x4000 | 0x2000 long len | 0x8000) + len + [seq] + payload
+0016EF00 P2P_Scramble f                    # rolling-XOR over 4-byte words after the u16 seq; key ^= (seq&0x7FFF)*0x5D588B65+1
+0016F050 P2P_Mac10 f                       # MD5(seed||pkt) -> MD5(seed||d) -> 10 bytes (d[0..9] ^ d[10..15] folded)
+0016F170 P2P_Shuffle f                     # LCG(len): XOR the 2 seq bytes with packet bytes, then 2 swaps
+0016F218 P2P_Unshuffle f
+0016EE70 P2P_Compress_maybe f              # used when peer flag 0x200; packet seq bit 15 marks compressed
+0016E928 P2P_OpenStream_maybe f            # reliable byte stream used for the handshake (peer+0x30)
+00171A58 P2P_StreamWrite f
+00171E10 P2P_StreamRead f                  # (stream, dst, n) -> bytes read
+00171D20 P2P_StreamAvail_maybe f
+0016EC00 P2P_AllocBuf_maybe f
+0016EC80 P2P_FreeBuf_maybe f
+
+# --- archives and stage loading (docs/NOTES.md "Archives and overlays")
+00100CA0 Archive_DecryptWords f            # LCG XOR: w ^= s; s = s*0x02E90EDD + (K ^ 0xF0F0)  (state 0x0027CCE4, inc 0x0027CCE8)
+001012F0 Archive_TocHeaderCallback f       # sector 0: K = word0, decrypt 12 header bytes; TOC size = w1>>16 sectors
+001013B8 Archive_LoadToc f                 # (which): read + decrypt TOC (count*0x14: name[16], u32 sector offset)
+00101588 Archive_FindFile f                # (name) -> absolute sector; falls back to the other archive slot
+00106B28 GM_StartLoader f                  # actor: load stage by name
+00106AE0 StageLoader_Init f
+00101B28 Stage_BeginLoad f                 # (name): alloc buffers, find sector, key = hash(name), stream read with Stage_ReadCallback
+00101810 Stage_ReadCallback f              # per-0x800-chunk callback of the stage stream
+00123150 Stage_NameHash_maybe f
+0023BBA0 g_RandState l                     # game RNG (multiplier 0x5D588B65)
+00113930 Sound_PickRandomVariant_maybe f
+001010A0 Stage_IoThread f                  # worker started by 0x00101268; waits on work+0x40018, mode 1 = decompress, 2 = raw
+00101268 Stage_InitWorker f
+001011C0 Stage_QueueDecompress f
+00101218 Stage_QueueRawRead f
+00101F58 Stage_ScheduleSections f
+00101740 Stage_NextSection f
+00100D80 Stage_InflateSection f            # STGDEC mode 1: 128 KB chunks, section key from its first u16, first u16 += 0x8F3, zlib 1.1.3 inflate
+00100C68 Stage_SectionKey f                # k = u16 ^ 0x9385; s = k | (k ^ 0x6576) << 16; c = k * 0x116
+00100FB8 Stage_RawSection f                # STGDEC mode 2: raw copy
+00101A98 Stage_LoadSectionAt f             # section 0x7F010000 -> fixed address 0x002DA680 (code overlay)
+001016C0 Stage_WantSection_maybe f         # (section id) -> load it?
+0017E468 inflateInit__maybe f              # (strm, "1.1.3", 0x2C)
+0017E488 inflate_maybe f
+0017E328 inflateEnd_maybe f
+002DA680 g_OverlayBase l                   # stage section 0x7F010000 (code + data) is loaded here verbatim
+00104AE0 Overlay_Activate f                # zero-fill hdr+0x04..hdr+0x08, g_OverlayCmdTable = hdr+0x0C, count via Overlay_CountCmds
+00104A38 Overlay_CopyFrom_maybe f          # memcpy(0x002DA680, src, src[+8] - src[0]) (overlay already in memory)
+00104A70 Overlay_ResetTable_maybe f
+00104AA8 Overlay_CountCmds_maybe f         # walks {u32 id, u32 func} pairs until func == 0
+002C52C8 g_OverlayCmdTable l               # active stage command table (id = 24-bit name hash -> handler); 'assert', 'rand' resolve
+00229C98 g_OverlayCmdCount_maybe l

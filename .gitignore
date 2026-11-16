@@ -1,0 +1,38 @@
+# Konami game data must never be committed or distributed.
+# Everything extracted from the user's own disc lives in disc/.
+disc/
+*.iso
+*.bin
+*.ELF
+*.elf
+*.DAT
+*.dat
+*.IRX
+*.IPK
+*.IMG
+
+# Ghidra project files and reports (contain disassembled game code)
+ghidra/*.gpr
+ghidra/*.rep/
+ghidra/*.lock*
+ghidra/out/
+
+# Third-party tools (downloaded, not ours to commit)
+jdk/
+_downloads/
+ghidra_12.2_PUBLIC/
+ghidra-emotionengine-reloaded/
+
+__pycache__/
+build/
+
+# Ghidra settings/cache/temp kept inside the project (see launch.properties)
+ghidra/.home/
+
+# PCSX2 savestates (contain game memory)
+savestates/
+*.p2s
+
+# Portable native toolchain (llvm-mingw, CMake, Ninja) and build output
+toolchain/
+runtime/build/
