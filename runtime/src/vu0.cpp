@@ -1,0 +1,360 @@
+// VU0 macro mode (COP2) for the EE interpreter.
+// Encoding (CO = 1): dest = bits 24..21 (x y z w), ft = 20..16, fs = 15..11,
+// fd = 10..6, funct = 5..0. funct 0x3C..0x3F selects the second table, indexed
+// by ((w >> 6) & 0x1F) << 2 | (w & 3).
+// Not modeled yet: MAC/status flag computation, PS2 float edge cases (no NaN/Inf),
+// microprograms (VCALLMS/VCALLMSR halt).
+#include "vu0.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "emu.h"
+
+namespace {
+
+constexpr float FLT_MAXV = 3.4028235e38f;
+
+inline uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+inline float bitsf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+
+struct Op {
+    uint32_t w;
+    uint32_t dest() const { return (w >> 21) & 15; }
+    bool comp(int k) const { return dest() & (8u >> k); }   // k: 0=x 1=y 2=z 3=w
+    uint32_t ft() const { return (w >> 16) & 31; }
+    uint32_t fs() const { return (w >> 11) & 31; }
+    uint32_t fd() const { return (w >> 6) & 31; }
+    uint32_t bc() const { return w & 3; }
+    uint32_t fsf() const { return (w >> 21) & 3; }
+    uint32_t ftf() const { return (w >> 23) & 3; }
+    uint32_t it() const { return (w >> 16) & 15; }
+    uint32_t is() const { return (w >> 11) & 15; }
+    uint32_t id() const { return (w >> 6) & 15; }
+};
+
+void halt_unimpl(Emu& e, uint32_t pc, uint32_t w, const char* what) {
+    char b[128];
+    std::snprintf(b, sizeof b, "unimplemented VU0 %s: word 0x%08X at pc 0x%08X", what, w, pc);
+    e.halt(b);
+}
+
+void write_vf(Vu0& v, uint32_t reg, const Op& o, const float r[4]) {
+    if (reg == 0) return;
+    for (int k = 0; k < 4; k++) if (o.comp(k)) v.vf[reg][k] = r[k];
+}
+
+void write_acc(Vu0& v, const Op& o, const float r[4]) {
+    for (int k = 0; k < 4; k++) if (o.comp(k)) v.acc[k] = r[k];
+}
+
+enum class Src { Ft, Bc, Q, I };
+enum class Fn { Add, Sub, Madd, Msub, Mul, Max, Min };
+
+// The common arithmetic shape: result = f(fs, b[, acc]) -> fd or ACC.
+void arith(Vu0& v, const Op& o, Src src, Fn fn, bool to_acc) {
+    float b[4];
+    for (int k = 0; k < 4; k++) {
+        switch (src) {
+            case Src::Ft: b[k] = v.vf[o.ft()][k]; break;
+            case Src::Bc: b[k] = v.vf[o.ft()][o.bc()]; break;
+            case Src::Q: b[k] = v.q; break;
+            case Src::I: b[k] = v.i; break;
+        }
+    }
+    const float* a = v.vf[o.fs()];
+    float r[4];
+    for (int k = 0; k < 4; k++) {
+        switch (fn) {
+            case Fn::Add: r[k] = a[k] + b[k]; break;
+            case Fn::Sub: r[k] = a[k] - b[k]; break;
+            case Fn::Madd: r[k] = v.acc[k] + a[k] * b[k]; break;
+            case Fn::Msub: r[k] = v.acc[k] - a[k] * b[k]; break;
+            case Fn::Mul: r[k] = a[k] * b[k]; break;
+            case Fn::Max: r[k] = a[k] > b[k] ? a[k] : b[k]; break;
+            case Fn::Min: r[k] = a[k] < b[k] ? a[k] : b[k]; break;
+        }
+    }
+    if (to_acc) write_acc(v, o, r);
+    else write_vf(v, o.fd(), o, r);
+}
+
+uint32_t vumem_addr(uint16_t vi) { return (uint32_t)(vi & 0xFF) * 16; }   // 4 KB = 256 quadwords
+
+void ftoi(Vu0& v, const Op& o, int shift) {
+    float r[4];
+    float scale = (float)(1u << shift);
+    for (int k = 0; k < 4; k++) {
+        double x = (double)v.vf[o.fs()][k] * scale;
+        int32_t n = x >= 2147483647.0 ? INT32_MAX : (x <= -2147483648.0 ? INT32_MIN : (int32_t)x);
+        r[k] = bitsf((uint32_t)n);
+    }
+    write_vf(v, o.ft(), o, r);
+}
+
+void itof(Vu0& v, const Op& o, int shift) {
+    float r[4];
+    float scale = 1.0f / (float)(1u << shift);
+    for (int k = 0; k < 4; k++) r[k] = (float)(int32_t)fbits(v.vf[o.fs()][k]) * scale;
+    write_vf(v, o.ft(), o, r);
+}
+
+float safe_div(float a, float b) {
+    if (b != 0.0f) return a / b;
+    return (std::signbit(a) != std::signbit(b)) ? -FLT_MAXV : FLT_MAXV;
+}
+
+void exec_special2(Emu& e, Vu0& v, const Op& o, uint32_t pc) {
+    uint32_t op2 = (((o.w >> 6) & 0x1F) << 2) | (o.w & 3);
+    switch (op2) {
+        case 0x00: case 0x01: case 0x02: case 0x03: arith(v, o, Src::Bc, Fn::Add, true); return;   // VADDAbc
+        case 0x04: case 0x05: case 0x06: case 0x07: arith(v, o, Src::Bc, Fn::Sub, true); return;   // VSUBAbc
+        case 0x08: case 0x09: case 0x0A: case 0x0B: arith(v, o, Src::Bc, Fn::Madd, true); return;  // VMADDAbc
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: arith(v, o, Src::Bc, Fn::Msub, true); return;  // VMSUBAbc
+        case 0x10: itof(v, o, 0); return;
+        case 0x11: itof(v, o, 4); return;
+        case 0x12: itof(v, o, 12); return;
+        case 0x13: itof(v, o, 15); return;
+        case 0x14: ftoi(v, o, 0); return;
+        case 0x15: ftoi(v, o, 4); return;
+        case 0x16: ftoi(v, o, 12); return;
+        case 0x17: ftoi(v, o, 15); return;
+        case 0x18: case 0x19: case 0x1A: case 0x1B: arith(v, o, Src::Bc, Fn::Mul, true); return;   // VMULAbc
+        case 0x1C: arith(v, o, Src::Q, Fn::Mul, true); return;    // VMULAq
+        case 0x1D: {  // VABS
+            float r[4];
+            for (int k = 0; k < 4; k++) r[k] = std::fabs(v.vf[o.fs()][k]);
+            write_vf(v, o.ft(), o, r);
+            return;
+        }
+        case 0x1E: arith(v, o, Src::I, Fn::Mul, true); return;    // VMULAi
+        case 0x1F: {  // VCLIPw
+            float w = std::fabs(v.vf[o.ft()][3]);
+            const float* s = v.vf[o.fs()];
+            uint32_t f = 0;
+            if (s[0] > w) f |= 0x01;
+            if (s[0] < -w) f |= 0x02;
+            if (s[1] > w) f |= 0x04;
+            if (s[1] < -w) f |= 0x08;
+            if (s[2] > w) f |= 0x10;
+            if (s[2] < -w) f |= 0x20;
+            v.clip = ((v.clip << 6) | f) & 0xFFFFFF;
+            return;
+        }
+        case 0x20: arith(v, o, Src::Q, Fn::Add, true); return;    // VADDAq
+        case 0x21: arith(v, o, Src::Q, Fn::Madd, true); return;   // VMADDAq
+        case 0x22: arith(v, o, Src::I, Fn::Add, true); return;    // VADDAi
+        case 0x23: arith(v, o, Src::I, Fn::Madd, true); return;   // VMADDAi
+        case 0x24: arith(v, o, Src::Q, Fn::Sub, true); return;    // VSUBAq
+        case 0x25: arith(v, o, Src::Q, Fn::Msub, true); return;   // VMSUBAq
+        case 0x26: arith(v, o, Src::I, Fn::Sub, true); return;    // VSUBAi
+        case 0x27: arith(v, o, Src::I, Fn::Msub, true); return;   // VMSUBAi
+        case 0x28: arith(v, o, Src::Ft, Fn::Add, true); return;   // VADDA
+        case 0x29: arith(v, o, Src::Ft, Fn::Madd, true); return;  // VMADDA
+        case 0x2A: arith(v, o, Src::Ft, Fn::Mul, true); return;   // VMULA
+        case 0x2C: arith(v, o, Src::Ft, Fn::Sub, true); return;   // VSUBA
+        case 0x2D: arith(v, o, Src::Ft, Fn::Msub, true); return;  // VMSUBA
+        case 0x2E: {  // VOPMULA: ACC.xyz = fs.yzx * ft.zxy
+            const float* s = v.vf[o.fs()];
+            const float* t = v.vf[o.ft()];
+            float r[4] = {s[1] * t[2], s[2] * t[0], s[0] * t[1], v.acc[3]};
+            write_acc(v, o, r);
+            return;
+        }
+        case 0x2F: return;   // VNOP
+        case 0x30: { float r[4]; std::memcpy(r, v.vf[o.fs()], sizeof r); write_vf(v, o.ft(), o, r); return; }   // VMOVE
+        case 0x31: {  // VMR32: rotate fs right by one component into ft
+            const float* s = v.vf[o.fs()];
+            float r[4] = {s[1], s[2], s[3], s[0]};
+            write_vf(v, o.ft(), o, r);
+            return;
+        }
+        case 0x34: case 0x36: {  // VLQI / VLQD
+            uint32_t is = o.is();
+            if (op2 == 0x36 && is) v.vi[is]--;
+            float r[4];
+            std::memcpy(r, &v.mem[vumem_addr(v.vi[is])], 16);
+            write_vf(v, o.ft(), o, r);
+            if (op2 == 0x34 && is) v.vi[is]++;
+            return;
+        }
+        case 0x35: case 0x37: {  // VSQI / VSQD: store fs at vi[it]
+            uint32_t it = o.it();
+            if (op2 == 0x37 && it) v.vi[it]--;
+            float* m = reinterpret_cast<float*>(&v.mem[vumem_addr(v.vi[it])]);
+            for (int k = 0; k < 4; k++) if (o.comp(k)) std::memcpy(&m[k], &v.vf[o.fs()][k], 4);
+            if (op2 == 0x35 && it) v.vi[it]++;
+            return;
+        }
+        case 0x38: v.q = safe_div(v.vf[o.fs()][o.fsf()], v.vf[o.ft()][o.ftf()]); return;              // VDIV
+        case 0x39: v.q = std::sqrt(std::fabs(v.vf[o.ft()][o.ftf()])); return;                          // VSQRT
+        case 0x3A: v.q = safe_div(v.vf[o.fs()][o.fsf()], std::sqrt(std::fabs(v.vf[o.ft()][o.ftf()]))); return;  // VRSQRT
+        case 0x3B: return;   // VWAITQ
+        case 0x3C: if (o.it()) v.vi[o.it()] = (uint16_t)fbits(v.vf[o.fs()][o.fsf()]); return;   // VMTIR
+        case 0x3D: {  // VMFIR
+            float r[4];
+            float val = bitsf((uint32_t)(int32_t)(int16_t)v.vi[o.is()]);
+            for (int k = 0; k < 4; k++) r[k] = val;
+            write_vf(v, o.ft(), o, r);
+            return;
+        }
+        case 0x3E: case 0x3F: {  // VILWR / VISWR (first enabled component)
+            int k = 0;
+            while (k < 3 && !o.comp(k)) k++;
+            uint8_t* p = &v.mem[vumem_addr(v.vi[o.is()]) + (uint32_t)k * 4];
+            if (op2 == 0x3E) { if (o.it()) { uint32_t x; std::memcpy(&x, p, 4); v.vi[o.it()] = (uint16_t)x; } }
+            else { uint32_t x = v.vi[o.it()]; std::memcpy(p, &x, 4); }
+            return;
+        }
+        case 0x40: case 0x41: {  // VRNEXT / VRGET
+            if (op2 == 0x40) {
+                uint32_t x = fbits(v.r) & 0x7FFFFF;
+                uint32_t bit = ((x >> 4) ^ (x >> 22)) & 1;
+                x = ((x << 1) | bit) & 0x7FFFFF;
+                v.r = bitsf(0x3F800000u | x);
+            }
+            float r[4] = {v.r, v.r, v.r, v.r};
+            write_vf(v, o.ft(), o, r);
+            return;
+        }
+        case 0x42: v.r = bitsf(0x3F800000u | (fbits(v.vf[o.fs()][o.fsf()]) & 0x7FFFFF)); return;              // VRINIT
+        case 0x43: v.r = bitsf(0x3F800000u | ((fbits(v.r) ^ fbits(v.vf[o.fs()][o.fsf()])) & 0x7FFFFF)); return;  // VRXOR
+        default: halt_unimpl(e, pc, o.w, "special2"); return;
+    }
+}
+
+}  // namespace
+
+uint32_t Vu0::ctrl_read(int reg) const {
+    if (reg < 16) return reg == 0 ? 0 : vi[reg];
+    switch (reg) {
+        case 16: return status;
+        case 17: return mac;
+        case 18: return clip;
+        case 20: return fbits(r) & 0x7FFFFF;
+        case 21: return fbits(i);
+        case 22: return fbits(q);
+        case 27: return cmsar0;
+        case 28: return fbrst;
+        case 29: return 0;      // VPU-STAT: VU0/VU1 idle
+        default: return 0;
+    }
+}
+
+void Vu0::ctrl_write(int reg, uint32_t value) {
+    if (reg < 16) { if (reg) vi[reg] = (uint16_t)value; return; }
+    switch (reg) {
+        case 16: status = value; break;
+        case 18: clip = value & 0xFFFFFF; break;
+        case 20: r = bitsf(0x3F800000u | (value & 0x7FFFFF)); break;
+        case 21: i = bitsf(value); break;
+        case 22: q = bitsf(value); break;
+        case 27: cmsar0 = value; break;
+        case 28: fbrst = value & 0x0C0C; break;   // reset bits act immediately; nothing to reset yet
+        default: break;
+    }
+}
+
+void exec_cop2(Emu& e, uint32_t w, uint32_t pc) {
+    Cpu& c = e.cpu;
+    Vu0& v = e.vu0;
+    Op o{w};
+    uint32_t rs = (w >> 21) & 31, rt = (w >> 16) & 31, rd = (w >> 11) & 31;
+
+    if (!(w & (1u << 25))) {   // register transfers and branches
+        switch (rs) {
+            case 0x01: {  // QMFC2 rt, vf[rd]
+                uint32_t x[4];
+                std::memcpy(x, v.vf[rd], 16);
+                c.gpr[rt].lo = (uint64_t)x[0] | ((uint64_t)x[1] << 32);
+                c.gpr[rt].hi = (uint64_t)x[2] | ((uint64_t)x[3] << 32);
+                return;
+            }
+            case 0x02: c.gpr[rt].lo = (uint64_t)(int64_t)(int32_t)v.ctrl_read((int)rd); return;   // CFC2
+            case 0x05: {  // QMTC2 rt, vf[rd]
+                if (rd == 0) return;
+                uint32_t x[4] = {(uint32_t)c.gpr[rt].lo, (uint32_t)(c.gpr[rt].lo >> 32),
+                                 (uint32_t)c.gpr[rt].hi, (uint32_t)(c.gpr[rt].hi >> 32)};
+                std::memcpy(v.vf[rd], x, 16);
+                return;
+            }
+            case 0x06: v.ctrl_write((int)rd, (uint32_t)c.gpr[rt].lo); return;   // CTC2
+            case 0x08: {  // BC2F/BC2T/BC2FL/BC2TL: condition = VU0 busy (never)
+                bool cond = false;
+                bool want = rt & 1, likely = rt & 2;
+                if (cond == want) {
+                    c.branch_pending = true;
+                    c.branch_target = pc + 4 + (uint32_t)((int64_t)(int16_t)(w & 0xFFFF) << 2);
+                } else if (likely) {
+                    c.pc = pc + 8;
+                }
+                return;
+            }
+            default: halt_unimpl(e, pc, w, "COP2 transfer"); return;
+        }
+    }
+
+    uint32_t fn = w & 63;
+    switch (fn) {
+        case 0x00: case 0x01: case 0x02: case 0x03: arith(v, o, Src::Bc, Fn::Add, false); return;   // VADDbc
+        case 0x04: case 0x05: case 0x06: case 0x07: arith(v, o, Src::Bc, Fn::Sub, false); return;   // VSUBbc
+        case 0x08: case 0x09: case 0x0A: case 0x0B: arith(v, o, Src::Bc, Fn::Madd, false); return;  // VMADDbc
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: arith(v, o, Src::Bc, Fn::Msub, false); return;  // VMSUBbc
+        case 0x10: case 0x11: case 0x12: case 0x13: arith(v, o, Src::Bc, Fn::Max, false); return;   // VMAXbc
+        case 0x14: case 0x15: case 0x16: case 0x17: arith(v, o, Src::Bc, Fn::Min, false); return;   // VMINIbc
+        case 0x18: case 0x19: case 0x1A: case 0x1B: arith(v, o, Src::Bc, Fn::Mul, false); return;   // VMULbc
+        case 0x1C: arith(v, o, Src::Q, Fn::Mul, false); return;    // VMULq
+        case 0x1D: arith(v, o, Src::I, Fn::Max, false); return;    // VMAXi
+        case 0x1E: arith(v, o, Src::I, Fn::Mul, false); return;    // VMULi
+        case 0x1F: arith(v, o, Src::I, Fn::Min, false); return;    // VMINIi
+        case 0x20: arith(v, o, Src::Q, Fn::Add, false); return;    // VADDq
+        case 0x21: arith(v, o, Src::Q, Fn::Madd, false); return;   // VMADDq
+        case 0x22: arith(v, o, Src::I, Fn::Add, false); return;    // VADDi
+        case 0x23: arith(v, o, Src::I, Fn::Madd, false); return;   // VMADDi
+        case 0x24: arith(v, o, Src::Q, Fn::Sub, false); return;    // VSUBq
+        case 0x25: arith(v, o, Src::Q, Fn::Msub, false); return;   // VMSUBq
+        case 0x26: arith(v, o, Src::I, Fn::Sub, false); return;    // VSUBi
+        case 0x27: arith(v, o, Src::I, Fn::Msub, false); return;   // VMSUBi
+        case 0x28: arith(v, o, Src::Ft, Fn::Add, false); return;   // VADD
+        case 0x29: arith(v, o, Src::Ft, Fn::Madd, false); return;  // VMADD
+        case 0x2A: arith(v, o, Src::Ft, Fn::Mul, false); return;   // VMUL
+        case 0x2B: arith(v, o, Src::Ft, Fn::Max, false); return;   // VMAX
+        case 0x2C: arith(v, o, Src::Ft, Fn::Sub, false); return;   // VSUB
+        case 0x2D: arith(v, o, Src::Ft, Fn::Msub, false); return;  // VMSUB
+        case 0x2E: {  // VOPMSUB: fd.xyz = ACC.xyz - fs.yzx * ft.zxy
+            const float* s = v.vf[o.fs()];
+            const float* t = v.vf[o.ft()];
+            float r[4] = {v.acc[0] - s[1] * t[2], v.acc[1] - s[2] * t[0], v.acc[2] - s[0] * t[1], 0.0f};
+            write_vf(v, o.fd(), o, r);
+            return;
+        }
+        case 0x2F: arith(v, o, Src::Ft, Fn::Min, false); return;   // VMINI
+        case 0x30: if (o.id()) v.vi[o.id()] = (uint16_t)(v.vi[o.is()] + v.vi[o.it()]); return;   // VIADD
+        case 0x31: if (o.id()) v.vi[o.id()] = (uint16_t)(v.vi[o.is()] - v.vi[o.it()]); return;   // VISUB
+        case 0x32: {  // VIADDI it = is + imm5
+            int32_t imm = (int32_t)((w >> 6) & 31);
+            if (imm & 16) imm -= 32;
+            if (o.it()) v.vi[o.it()] = (uint16_t)(v.vi[o.is()] + imm);
+            return;
+        }
+        case 0x34: if (o.id()) v.vi[o.id()] = v.vi[o.is()] & v.vi[o.it()]; return;   // VIAND
+        case 0x35: if (o.id()) v.vi[o.id()] = v.vi[o.is()] | v.vi[o.it()]; return;   // VIOR
+        case 0x38: case 0x39: halt_unimpl(e, pc, w, "microprogram call (VCALLMS/VCALLMSR)"); return;
+        case 0x3C: case 0x3D: case 0x3E: case 0x3F: exec_special2(e, v, o, pc); return;
+        default: halt_unimpl(e, pc, w, "special1"); return;
+    }
+}
+
+void exec_lqc2(Emu& e, uint32_t w, uint32_t pc) {
+    uint32_t base = (w >> 21) & 31, ft = (w >> 16) & 31;
+    uint32_t a = (uint32_t)(e.cpu.gpr[base].lo + (uint64_t)(int64_t)(int16_t)(w & 0xFFFF)) & ~15u;
+    if (ft == 0) return;
+    for (int k = 0; k < 4; k++) e.vu0.vf[ft][k] = bitsf(e.mem.read32(a + (uint32_t)k * 4));
+}
+
+void exec_sqc2(Emu& e, uint32_t w, uint32_t pc) {
+    uint32_t base = (w >> 21) & 31, ft = (w >> 16) & 31;
+    uint32_t a = (uint32_t)(e.cpu.gpr[base].lo + (uint64_t)(int64_t)(int16_t)(w & 0xFFFF)) & ~15u;
+    for (int k = 0; k < 4; k++) e.mem.write32(a + (uint32_t)k * 4, fbits(e.vu0.vf[ft][k]));
+}

@@ -12,6 +12,7 @@ add_executable(mgo1-run
   src/memory.cpp
   src/interp.cpp
   src/kernel.cpp
+  src/vu0.cpp
 )
 target_include_directories(mgo1-run PRIVATE src)
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)

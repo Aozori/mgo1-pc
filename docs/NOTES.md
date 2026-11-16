@@ -407,8 +407,8 @@ set MGO_PROG=stage_ntmenu2.bin & ghidra\run_script.cmd ApplyOverlayHeader.java
 
 ## Port roadmap (from the runtime's first stop)
 
-1. **VU0 macro mode:** COP2 control registers (`CFC2`/`CTC2`), `QMFC2`/`QMTC2`, `LQC2`/`SQC2`, and the VU0 float ops the SDK and game use.
-2. **IOP / SIF HLE:** `Dnas_RebootIop` (IOP reset with `DNAS300.IMG`), `sceSifInitRpc`, module loads (`DEV9`, `MODNCD.IPK`). On the PC, these become no-ops or emulated RPC servers. File I/O comes first: `cdrom0:` reads mapped onto the ISO or extracted files.
+1. ~~**VU0 macro mode**~~: done (`runtime/src/vu0.*`). The boot gets past `GameThread`'s VU0 init and into SIF setup.
+2. **IOP / SIF HLE (current blocker):** `GameThread` polls `SifGetReg(0x80000000)` (IOP command buffer address) forever. That needs an HLE IOP that answers the SIF init handshake (system registers, SIF0/SIF1 DMA, the RPC "bind" protocol). Then come the IOP-side calls the game makes: `Dnas_RebootIop` (IOP reset with `DNAS300.IMG`), `sceSifInitRpc`, module loads (`DEV9`, `MODNCD.IPK`). On the PC, these become no-ops or emulated RPC servers. File I/O comes first: `cdrom0:` reads mapped onto the ISO or extracted files.
 3. **Interrupts and timing:** VBlank, timers, alarms, SIF DMA completion. These unblock threads that wait on semaphores.
 4. **Stage loading:** `GM_StartLoader("ntmenu2")` works once file I/O and the STGDEC worker run, because the archive/stage format is already understood.
 5. **Graphics (GS/VIF/VU1), sound (SPU2), pad, network** (libeenet → OS sockets; see the Network sections).

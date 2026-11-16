@@ -5,6 +5,7 @@
 
 #include "cpu.h"
 #include "memory.h"
+#include "vu0.h"
 
 struct Kernel;
 
@@ -28,6 +29,7 @@ constexpr int KERNEL_SYSCALL_COUNT = 256;
 struct Emu {
     Cpu cpu;
     Memory mem;
+    Vu0 vu0;     // shared by all threads (the EE kernel does not switch VU0 state)
     Kernel* kernel = nullptr;
 
     uint64_t steps = 0;

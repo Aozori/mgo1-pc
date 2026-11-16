@@ -514,8 +514,9 @@ void ee_step(Emu& e) {
         case 0x39: { uint32_t v; std::memcpy(&v, &c.fpr[rt], 4); m.write32(addr(), v); break; }  // SWC1
         case 0x37: g[rt].lo = m.read64(addr()); break;                                      // LD
         case 0x3F: m.write64(addr(), g[rt].lo); break;                                      // SD
-        case 0x12: unimpl(e, pc, i.w, "COP2 (VU0 macro mode)"); break;
-        case 0x36: case 0x3E: unimpl(e, pc, i.w, "LQC2/SQC2 (VU0)"); break;
+        case 0x12: exec_cop2(e, i.w, pc); break;    // VU0 macro mode
+        case 0x36: exec_lqc2(e, i.w, pc); break;    // LQC2
+        case 0x3E: exec_sqc2(e, i.w, pc); break;    // SQC2
         default: unimpl(e, pc, i.w, "opcode"); break;
     }
 
