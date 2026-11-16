@@ -294,6 +294,18 @@ void ee_step(Emu& e) {
     Memory& m = e.mem;
     if (c.pc == THREAD_EXIT_MAGIC) { e.kernel->thread_exit_trap(); return; }
     if (c.pc == SYSCALL_RETURN_MAGIC) { e.kernel->user_syscall_return(); return; }
+    if (c.pc == IRQ_RETURN_MAGIC) { e.kernel->irq_return(); return; }
+    // Deliver a pending IOP packet (SIF0 DMA interrupt) between instructions,
+    // unless a handler or a user syscall is already running.
+    if (!e.kernel->in_irq() && e.kernel->syscall_frames.empty() && e.kernel->irq_pending()) {
+        e.kernel->deliver_irq();
+        return;
+    }
+    if (!e.kernel->in_irq() && !e.kernel->current_runnable()) {
+        e.halt("all threads are blocked (no pending interrupt; VBlank/timers/alarms not emulated yet)\n" +
+               e.kernel->describe_threads());
+        return;
+    }
 
     uint32_t pc = c.pc;
     if (!m.ptr(pc) || (pc & 3)) {

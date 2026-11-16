@@ -36,6 +36,18 @@ struct Kernel {
     std::map<int, uint64_t> syscall_counts;
     std::map<int, uint32_t> user_syscalls;   // installed with SetSyscall(num, handler)
     std::vector<Cpu> syscall_frames;         // caller contexts while a user handler runs
+
+    struct Handler { uint32_t func = 0, arg = 0; };
+    std::map<int, std::vector<Handler>> dmac_handlers;   // AddDmacHandler, by channel
+    std::map<int, std::vector<Handler>> intc_handlers;   // AddIntcHandler, by cause
+    std::vector<Cpu> irq_frames;             // interrupted contexts while a handler runs
+    uint64_t irqs_delivered = 0;
+
+    bool in_irq() const { return !irq_frames.empty(); }
+    bool irq_pending() const;                // an IOP packet is waiting and a SIF0 handler exists
+    void deliver_irq();                      // run the SIF0 DMA handler for the next IOP packet
+    void irq_return();                       // pc reached IRQ_RETURN_MAGIC
+    bool current_runnable() const;
     std::vector<std::string> log;  // first occurrence of each syscall
 
     explicit Kernel(Emu& e);

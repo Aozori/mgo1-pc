@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "emu.h"
+#include "iop.h"
 #include "kernel.h"
 
 int main(int argc, char** argv) {
@@ -46,6 +47,9 @@ int main(int argc, char** argv) {
 
     Kernel kernel(emu);
     emu.kernel = &kernel;
+    Iop iop(emu);
+    emu.iop = &iop;
+    iop.trace = emu.trace_syscalls;
     kernel.boot_main_thread(entry);
 
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
@@ -62,6 +66,13 @@ int main(int argc, char** argv) {
     std::printf("syscalls (count):\n");
     for (auto& [num, cnt] : kernel.syscall_counts)
         std::printf("  %-22s %llu\n", syscall_name(num).c_str(), (unsigned long long)cnt);
+
+    std::printf("IOP: %llu SIF0 interrupts delivered, %zu packets still queued, %zu RPC servers bound\n",
+                (unsigned long long)kernel.irqs_delivered, iop.to_ee.size(), iop.servers.size());
+    for (auto& [sid, s] : iop.servers)
+        std::printf("  server 0x%08X: %llu calls\n", sid, (unsigned long long)s.calls);
+    std::printf("RPC calls (server:function count):\n");
+    for (auto& [key, cnt] : iop.rpc_log) std::printf("  %-14s %llu\n", key.c_str(), (unsigned long long)cnt);
 
     std::vector<std::pair<uint64_t, uint32_t>> top;
     for (auto& [pc, cnt] : hot) top.push_back({cnt, pc});

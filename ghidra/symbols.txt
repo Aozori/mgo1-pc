@@ -350,3 +350,24 @@
 00104AA8 Overlay_CountCmds_maybe f         # walks {u32 id, u32 func} pairs until func == 0
 002C52C8 g_OverlayCmdTable l               # active stage command table (id = 24-bit name hash -> handler); 'assert', 'rand' resolve
 00229C98 g_OverlayCmdCount_maybe l
+
+# --- PS2SDK SIF / IOP link (EE side), as used by the runtime's IOP HLE (runtime/src/iop.*)
+001F82C8 sceSifInitCmd f                   # receive buffer 0x002BE380, sys handler table 0x002BE480; waits SIF reg 4 & 0x20000; IOP buffer = reg 2
+001F8A28 sceSifInitRpc f                   # registers RPC end/bind/call/rdata handlers; INIT opt=1, waits sreg[0] != 0
+001F8678 sceSifSendCmd_impl f              # header: b0 psize, b1-3 extra size, w1 extra dest, w2 cid, w3 opt; DMA {src,dest,size,attr}
+001F87B0 sceSifSendCmd f
+001F8830 Sif0_DmacHandler f                # SIF0 DMA (channel 5) interrupt: copies packet, dispatches on cid (word 2)
+001F8250 SifCmd_SetSregHandler f           # sreg[pkt+0x10] = pkt+0x14 (sreg array 0x002BE600)
+001F8270 SifCmd_ChangeSaddrHandler f       # IOP buffer = pkt+0x10
+001F8280 sceSifGetSreg f
+001F8D28 SifRpc_EndHandler f               # RPC end: +0x1C client, +0x20 original cid; bind: client[9]=server, client[5]=buff
+001F91D0 sceSifBindRpc f                   # packet +0x20 = server id
+001F93B0 sceSifCallRpc f                   # packet +0x20 fn, +0x24 send size, +0x28 recv addr, +0x2C recv size, +0x30 rmode, +0x34 server
+001FD718 SifLoadFileInit f                 # binds LOADFILE 0x80000006, calls fn 255 (version)
+001FD818 SifLoadFile_VersionMismatch f     # result must be "3000" (or "....")
+001F6170 Cpu_InterruptsDisabled_maybe f    # returns !(Status & IE); SDK StartThread refuses when set
+001F67E0 sceStartThread_sdk f              # ReferThreadStatus must say DORMANT; builds a 0x2A0-byte frame, then StartThread
+001FE900 Kernel_FindSyscallTable f         # SetSyscall(0x83/0x5A) + search kernel RAM for the handlers -> table base 0x002433A8
+001EE110 memcmp f
+001EE1A4 memcpy_maybe f
+001EE358 memset_maybe f

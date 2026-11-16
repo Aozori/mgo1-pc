@@ -1,0 +1,71 @@
+// High-level emulation of the IOP side of SIF (EE <-> IOP link).
+//
+// What the EE SDK expects (from sceSifInitCmd 0x001F82C8, sceSifInitRpc 0x001F8A28,
+// sceSifSendCmd 0x001F8678, the SIF0 handler 0x001F8830 and the RPC end handler
+// 0x001F8D28):
+//   * SIF register 4 bit 0x20000 = IOP command system ready; register 2 = the IOP
+//     command buffer address; system registers 0x80000000/1/2 = IOP buffer, EE
+//     receive structure, "RPC initialized".
+//   * The EE sends commands with SifSetDma: an optional extra-data block, then a
+//     packet to the IOP command buffer. Packet header (16 bytes): byte 0 = packet
+//     size, bytes 1-3 = extra size, word 1 = extra destination, word 2 = command
+//     ID, word 3 = option.
+//   * The IOP answers by writing a packet into the EE receive buffer and raising
+//     the SIF0 DMA interrupt (channel 5); the EE handler dispatches on word 2.
+// RPC servers are stubs for now: binds succeed for any server ID and calls return
+// a zeroed result, all logged, so we can see what the game needs.
+#pragma once
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <string>
+#include <vector>
+
+struct Emu;
+
+constexpr uint32_t IOP_RAM_SIZE = 2u * 1024 * 1024;
+constexpr uint32_t IOP_CMD_BUFFER = 0x00001000u;        // where the EE sends command packets
+constexpr uint32_t IOP_SERVER_BUFFERS = 0x00080000u;    // per-server receive buffers
+constexpr uint32_t IOP_SERVER_BUFFER_SIZE = 0x10000u;
+
+struct RpcServer {
+    uint32_t sid = 0;
+    uint32_t handle = 0;     // fake IOP server pointer returned to the EE
+    uint32_t buffer = 0;     // IOP address the EE sends call data to
+    uint64_t calls = 0;
+};
+
+struct Iop {
+    Emu& emu;
+    std::vector<uint8_t> ram = std::vector<uint8_t>(IOP_RAM_SIZE, 0);
+    std::map<uint32_t, uint32_t> regs;      // SIF registers (incl. 0x8000000x system registers)
+    std::deque<std::vector<uint8_t>> to_ee; // packets waiting to be delivered to the EE
+    std::map<uint32_t, RpcServer> servers;  // by server ID
+    std::map<std::string, uint64_t> rpc_log; // "sid fn" -> count (first seen printed)
+    bool trace = true;
+    int resets = 0;                          // IOP reboots requested by the EE
+    bool rebooting = false;                  // reset received; ready bits return on the next status read
+    std::vector<std::string> modules_loaded; // paths passed to LOADFILE
+
+    explicit Iop(Emu& e);
+
+    uint32_t get_reg(uint32_t r);
+    void set_reg(uint32_t r, uint32_t v);
+
+    // One SifSetDma descriptor: copy EE memory to IOP memory, and process it as
+    // a command if it targets the IOP command buffer.
+    void dma_from_ee(uint32_t src, uint32_t dest, uint32_t size);
+
+    // EE address of the receive buffer for IOP -> EE packets (0 if not set up yet).
+    uint32_t ee_receive_buffer();
+
+  private:
+    void command(const std::vector<uint8_t>& pkt);
+    void send_to_ee(uint32_t cid, const std::vector<uint32_t>& payload_words);
+    void rpc_bind(const std::vector<uint8_t>& pkt);
+    void rpc_call(const std::vector<uint8_t>& pkt);
+    void rpc_rdata(const std::vector<uint8_t>& pkt);
+    // Per-server HLE: fill `out` (pre-zeroed, recv_size bytes) for server `sid`, function `fn`.
+    void hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_t>& out);
+    uint8_t* iop_ptr(uint32_t a, uint32_t size);
+};

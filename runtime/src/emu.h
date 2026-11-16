@@ -8,12 +8,16 @@
 #include "vu0.h"
 
 struct Kernel;
+struct Iop;
 
 // Returning to this address from a thread's entry function exits the thread.
 constexpr uint32_t THREAD_EXIT_MAGIC = 0x1FC0F000u;
 // A user-installed syscall handler (SetSyscall) returns here; the kernel then
 // restores the caller's registers except v0 and resumes after the syscall.
 constexpr uint32_t SYSCALL_RETURN_MAGIC = 0x1FC0F010u;
+// An interrupt/DMA handler returns here; the kernel restores the interrupted context.
+constexpr uint32_t IRQ_RETURN_MAGIC = 0x1FC0F020u;
+constexpr uint32_t IRQ_STACK_TOP = 0x000FE000u;
 // Stack used while running user-installed syscall handlers (unused kernel RAM).
 constexpr uint32_t KERNEL_STACK_TOP = 0x000FFF00u;
 // Fake kernel syscall table (kseg0 address; physical 0x2000), one u32 per
@@ -31,6 +35,7 @@ struct Emu {
     Memory mem;
     Vu0 vu0;     // shared by all threads (the EE kernel does not switch VU0 state)
     Kernel* kernel = nullptr;
+    Iop* iop = nullptr;
 
     uint64_t steps = 0;
     bool halted = false;

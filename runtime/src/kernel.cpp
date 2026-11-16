@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <sstream>
 
+#include "iop.h"
+
 std::string syscall_name(int n) {
     switch (n) {
         case 0x02: return "SetGsCrt";
@@ -59,6 +61,10 @@ std::string syscall_name(int n) {
         case 0x4F: return "SetGsVParam";
         case 0x64: return "FlushCache";
         case -0x68: return "iFlushCache";
+        case 0x6B: return "SifStopDma";
+        case -0x76: return "iSifDmaStat";
+        case -0x77: return "iSifSetDma";
+        case -0x78: return "iSifSetDChain";
         case 0x70: return "GsGetIMR";
         case 0x71: return "GsPutIMR";
         case 0x74: return "SetSyscall";
@@ -180,10 +186,14 @@ void Kernel::syscall() {
         case 0x7F: ret(RAM_SIZE); break;
         case 0x02: case 0x70: case 0x71: ret(0); break;
 
-        case 0x10: case 0x12:  // Add{Intc,Dmac}Handler(cause, handler, next, arg)
-            d << "cause=" << arg(0) << " handler=" << hex(arg(1));
-            ret(1);
+        case 0x10: case 0x12: {  // Add{Intc,Dmac}Handler(cause, handler, next, arg)
+            auto& table = num == 0x12 ? dmac_handlers : intc_handlers;
+            auto& list = table[(int)arg(0)];
+            list.push_back(Handler{arg(1), arg(3)});
+            d << "cause=" << arg(0) << " handler=" << hex(arg(1)) << " arg=" << hex(arg(3));
+            ret((uint32_t)list.size());
             break;
+        }
         case 0x11: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
         case -0x1A: case -0x1B: case -0x1C: case -0x1D:
             d << "a0=" << arg(0);
@@ -191,8 +201,21 @@ void Kernel::syscall() {
             break;
         case 0x18: d << "ticks=" << arg(0) << " cb=" << hex(arg(1)); ret(1); break;   // SetAlarm (never fires yet)
         case 0x19: ret(0); break;
-        case 0x76: case 0x78: case 0x79: case 0x7A: d << "a0=" << hex(arg(0)); ret(0); break;
-        case 0x77: d << "desc=" << hex(arg(0)) << " n=" << arg(1); ret(1); break;    // SifSetDma -> nonzero id
+        case 0x6B: ret(0); break;                                      // SifStopDma (before an IOP reset)
+        case 0x76: case -0x76: ret_s(-1); break;                       // SifDmaStat: transfer already complete
+        case 0x78: case -0x78: ret(0); break;                          // SifSetDChain
+        case 0x79: emu.iop->set_reg(arg(0), arg(1)); d << "reg=" << hex(arg(0)) << " val=" << hex(arg(1)); ret(0); break;
+        case 0x7A: d << "reg=" << hex(arg(0)); ret(emu.iop->get_reg(arg(0))); break;
+        case 0x77: case -0x77: {  // SifSetDma(SifDmaTransfer_t* desc, n): {src, dest, size, attr}
+            uint32_t desc = arg(0), n = num > 0 ? arg(1) : 1;
+            for (uint32_t k = 0; k < n; k++) {
+                uint32_t p = desc + k * 16;
+                emu.iop->dma_from_ee(emu.mem.read32(p), emu.mem.read32(p + 4), emu.mem.read32(p + 8));
+            }
+            d << "desc=" << hex(desc) << " n=" << n;
+            ret(1);
+            break;
+        }
 
         case 0x20: {  // CreateThread(ee_thread_t*)
             uint32_t p = arg(0);
@@ -434,10 +457,51 @@ void Kernel::reschedule() {
             best = t.id;
     }
     if (!best) {
-        emu.halt("all threads are blocked (interrupts/alarms/IOP not emulated yet)\n" + describe_threads());
+        // Stay on the blocked thread's context: a pending interrupt runs first
+        // (ee_step delivers it) and may wake someone.
+        if (irq_pending()) return;
+        emu.halt("all threads are blocked (no pending interrupt; VBlank/timers/alarms not emulated yet)\n" + describe_threads());
         return;
     }
     switch_to(best);
+}
+
+bool Kernel::current_runnable() const {
+    ThreadState s = threads[current].state;
+    return s == ThreadState::Running || s == ThreadState::Ready;
+}
+
+bool Kernel::irq_pending() const {
+    if (!emu.iop || emu.iop->to_ee.empty()) return false;
+    auto it = dmac_handlers.find(5);
+    return it != dmac_handlers.end() && !it->second.empty() && emu.iop->ee_receive_buffer() != 0;
+}
+
+void Kernel::deliver_irq() {
+    std::vector<uint8_t> pkt = std::move(emu.iop->to_ee.front());
+    emu.iop->to_ee.pop_front();
+    uint32_t buf = emu.iop->ee_receive_buffer();
+    for (size_t i = 0; i < pkt.size(); i++) emu.mem.write8(buf + (uint32_t)i, pkt[i]);
+
+    const Handler& h = dmac_handlers[5].front();
+    irq_frames.push_back(emu.cpu);
+    Cpu& c = emu.cpu;
+    c.set32s(4, 5);                 // channel
+    c.set32s(5, h.arg);
+    c.set32s(6, 0);
+    c.set32s(29, IRQ_STACK_TOP - 0x400 * (uint32_t)irq_frames.size());
+    c.set32s(31, IRQ_RETURN_MAGIC);
+    c.branch_pending = false;
+    c.pc = h.func;
+    irqs_delivered++;
+}
+
+void Kernel::irq_return() {
+    if (irq_frames.empty()) { emu.halt("returned to IRQ_RETURN_MAGIC with no interrupt frame"); return; }
+    emu.cpu = irq_frames.back();
+    irq_frames.pop_back();
+    // The handler may have woken a higher-priority thread (iSignalSema/iWakeupThread).
+    reschedule();
 }
 
 std::string Kernel::describe_threads() const {
