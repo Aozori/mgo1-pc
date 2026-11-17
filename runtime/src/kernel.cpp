@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <sstream>
 
+#include "devices.h"
 #include "iop.h"
 
 std::string syscall_name(int n) {
@@ -62,6 +63,7 @@ std::string syscall_name(int n) {
         case 0x64: return "FlushCache";
         case -0x68: return "iFlushCache";
         case 0x6B: return "SifStopDma";
+        case 0x7C: return "Deci2Call";
         case -0x76: return "iSifDmaStat";
         case -0x77: return "iSifSetDma";
         case -0x78: return "iSifSetDChain";
@@ -194,14 +196,37 @@ void Kernel::syscall() {
             ret((uint32_t)list.size());
             break;
         }
-        case 0x11: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
-        case -0x1A: case -0x1B: case -0x1C: case -0x1D:
+        case 0x14: case -0x1A:   // _EnableIntc(cause)
+            emu.dev->intc_mask |= 1u << (arg(0) & 31);
+            d << "cause=" << arg(0);
+            ret(1);
+            break;
+        case 0x15: case -0x1B:   // _DisableIntc(cause)
+            emu.dev->intc_mask &= ~(1u << (arg(0) & 31));
+            d << "cause=" << arg(0);
+            ret(1);
+            break;
+        case 0x11: case 0x13: case 0x16: case 0x17: case -0x1C: case -0x1D:
             d << "a0=" << arg(0);
             ret(1);
             break;
         case 0x18: d << "ticks=" << arg(0) << " cb=" << hex(arg(1)); ret(1); break;   // SetAlarm (never fires yet)
         case 0x19: ret(0); break;
         case 0x6B: ret(0); break;                                      // SifStopDma (before an IOP reset)
+        case 0x7C: {  // Deci2Call(op, u32* args): dev-kit debug channel. op 0x10 = kputs(args[0]).
+            int op = (int)arg(0);
+            if (op == 0x10) {
+                std::string s = emu.mem.str(emu.mem.read32(arg(1)), 1024);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                std::printf("[deci2] %s\n", s.c_str());
+                ret(0);
+                syscall_counts[num]++;
+                return;
+            }
+            d << "op=" << op;
+            ret_s(-1);    // no debug interface (retail hardware)
+            break;
+        }
         case 0x76: case -0x76: ret_s(-1); break;                       // SifDmaStat: transfer already complete
         case 0x78: case -0x78: ret(0); break;                          // SifSetDChain
         case 0x79: emu.iop->set_reg(arg(0), arg(1)); d << "reg=" << hex(arg(0)) << " val=" << hex(arg(1)); ret(0); break;
@@ -458,12 +483,32 @@ void Kernel::reschedule() {
     }
     if (!best) {
         // Stay on the blocked thread's context: a pending interrupt runs first
-        // (ee_step delivers it) and may wake someone.
-        if (irq_pending()) return;
-        emu.halt("all threads are blocked (no pending interrupt; VBlank/timers/alarms not emulated yet)\n" + describe_threads());
+        // (ee_step delivers it, or idles until a timer/VBlank raises one).
+        if (irq_pending() || emu.dev->cycles_to_next_irq() != UINT64_MAX) return;
+        emu.halt("all threads are blocked and no interrupt can wake them\n" + describe_threads());
         return;
     }
     switch_to(best);
+}
+
+bool Kernel::idle_skip() {
+    uint64_t c = emu.dev->cycles_to_next_irq();
+    if (c == UINT64_MAX) return false;
+    emu.dev->advance(c);
+    idle_skips++;
+    idle_cycles += c;
+    return true;
+}
+
+// Enabled + raised INTC causes that have a handler.
+static uint32_t deliverable_intc(const Kernel& k, const Devices& dev) {
+    uint32_t pend = dev.intc_stat & dev.intc_mask, out = 0;
+    for (int cause = 0; cause < 32; cause++) {
+        if (!(pend & (1u << cause))) continue;
+        auto it = k.intc_handlers.find(cause);
+        if (it != k.intc_handlers.end() && !it->second.empty()) out |= 1u << cause;
+    }
+    return out;
 }
 
 bool Kernel::current_runnable() const {
@@ -472,16 +517,38 @@ bool Kernel::current_runnable() const {
 }
 
 bool Kernel::irq_pending() const {
+    if (emu.dev && deliverable_intc(*this, *emu.dev)) return true;
     if (!emu.iop || emu.iop->to_ee.empty()) return false;
     auto it = dmac_handlers.find(5);
     return it != dmac_handlers.end() && !it->second.empty() && emu.iop->ee_receive_buffer() != 0;
 }
 
 void Kernel::deliver_irq() {
-    std::vector<uint8_t> pkt = std::move(emu.iop->to_ee.front());
+    // INTC causes first (lowest cause number), then IOP packets (SIF0 DMA).
+    if (uint32_t pend = emu.dev ? deliverable_intc(*this, *emu.dev) : 0) {
+        int cause = __builtin_ctz(pend);
+        emu.dev->intc_stat &= ~(1u << cause);      // the kernel acknowledges INTC_STAT
+        const Handler& h = intc_handlers[cause].front();
+        irq_frames.push_back(emu.cpu);
+        Cpu& c = emu.cpu;
+        c.set32s(4, (uint32_t)cause);
+        c.set32s(5, h.arg);
+        c.set32s(6, 0);
+        c.set32s(29, IRQ_STACK_TOP - 0x400 * (uint32_t)irq_frames.size());
+        c.set32s(31, IRQ_RETURN_MAGIC);
+        c.branch_pending = false;
+        c.pc = h.func;
+        intc_delivered[cause]++;
+        return;
+    }
+
+    EePacket ep = std::move(emu.iop->to_ee.front());
     emu.iop->to_ee.pop_front();
+    // Data the IOP writes into EE memory before signalling (e.g. a file I/O record).
+    for (size_t i = 0; ep.write_addr && i < ep.write_data.size(); i++)
+        emu.mem.write8(ep.write_addr + (uint32_t)i, ep.write_data[i]);
     uint32_t buf = emu.iop->ee_receive_buffer();
-    for (size_t i = 0; i < pkt.size(); i++) emu.mem.write8(buf + (uint32_t)i, pkt[i]);
+    for (size_t i = 0; i < ep.pkt.size(); i++) emu.mem.write8(buf + (uint32_t)i, ep.pkt[i]);
 
     const Handler& h = dmac_handlers[5].front();
     irq_frames.push_back(emu.cpu);

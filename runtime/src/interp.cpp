@@ -302,8 +302,9 @@ void ee_step(Emu& e) {
         return;
     }
     if (!e.kernel->in_irq() && !e.kernel->current_runnable()) {
-        e.halt("all threads are blocked (no pending interrupt; VBlank/timers/alarms not emulated yet)\n" +
-               e.kernel->describe_threads());
+        // Every thread waits: skip ahead to the next timer/VBlank interrupt.
+        if (e.kernel->idle_skip()) return;
+        e.halt("all threads are blocked and no interrupt can wake them\n" + e.kernel->describe_threads());
         return;
     }
 

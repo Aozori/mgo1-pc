@@ -8,6 +8,7 @@
 //   --trace          print every executed pc
 //   --trace-hw       print hardware register accesses
 //   --quiet          don't print syscalls as they happen
+//   --iso PATH       the disc image; serves cdrom0: to the game's file I/O
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "devices.h"
 #include "emu.h"
 #include "iop.h"
 #include "kernel.h"
@@ -28,6 +30,7 @@ int main(int argc, char** argv) {
     const char* image = argv[1];
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
+    std::string iso_path;
     Emu emu;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -36,6 +39,7 @@ int main(int argc, char** argv) {
         else if (a == "--trace") emu.trace = true;
         else if (a == "--trace-hw") emu.mem.trace_hw = true;
         else if (a == "--quiet") emu.trace_syscalls = false;
+        else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 1; }
     }
 
@@ -50,12 +54,22 @@ int main(int argc, char** argv) {
     Iop iop(emu);
     emu.iop = &iop;
     iop.trace = emu.trace_syscalls;
+    if (!iso_path.empty()) {
+        if (!iop.iso.open(iso_path)) { std::fprintf(stderr, "cannot open ISO %s\n", iso_path.c_str()); return 1; }
+        std::printf("disc image: %s\n", iso_path.c_str());
+    }
+    Devices dev(emu);
+    emu.dev = &dev;
+    emu.mem.devices = &dev;
     kernel.boot_main_thread(entry);
 
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
     while (!emu.halted && emu.steps < max_steps) {
         if ((emu.steps & 1023) == 0) hot[emu.cpu.pc]++;
+        uint64_t before = emu.steps;
         ee_step(emu);
+        // 1 EE cycle per executed instruction; advance devices in small batches.
+        if (emu.steps != before && (emu.steps & 15) == 0) dev.advance(16);
     }
 
     std::printf("\n=== stopped after %llu instructions ===\n", (unsigned long long)emu.steps);
@@ -67,8 +81,16 @@ int main(int argc, char** argv) {
     for (auto& [num, cnt] : kernel.syscall_counts)
         std::printf("  %-22s %llu\n", syscall_name(num).c_str(), (unsigned long long)cnt);
 
+    std::printf("time: %.3f s emulated (%llu EE cycles; %llu idle skips covering %llu cycles); %llu VBlanks, %llu timer events\n",
+                dev.cycles / 294912000.0, (unsigned long long)dev.cycles, (unsigned long long)kernel.idle_skips,
+                (unsigned long long)kernel.idle_cycles, (unsigned long long)dev.vblanks, (unsigned long long)dev.timer_irqs);
+    std::printf("INTC mask 0x%08X; interrupts delivered by cause:", dev.intc_mask);
+    for (auto& [cause, cnt] : kernel.intc_delivered) std::printf(" %d:%llu", cause, (unsigned long long)cnt);
+    std::printf("\n");
     std::printf("IOP: %llu SIF0 interrupts delivered, %zu packets still queued, %zu RPC servers bound\n",
                 (unsigned long long)kernel.irqs_delivered, iop.to_ee.size(), iop.servers.size());
+    std::printf("file I/O: %zu files open, %llu bytes read from the disc\n", iop.files.size(), (unsigned long long)iop.bytes_read);
+    for (auto& m : iop.modules_loaded) std::printf("  module loaded: %s\n", m.c_str());
     for (auto& [sid, s] : iop.servers)
         std::printf("  server 0x%08X: %llu calls\n", sid, (unsigned long long)s.calls);
     std::printf("RPC calls (server:function count):\n");

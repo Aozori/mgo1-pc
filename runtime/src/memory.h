@@ -9,7 +9,16 @@
 constexpr uint32_t RAM_SIZE = 32u * 1024 * 1024;
 constexpr uint32_t SPR_BASE = 0x70000000u, SPR_SIZE = 0x4000u;
 
+// A device that owns some hardware registers (timers, INTC, ...). Return true if
+// the access was handled.
+struct HwHandler {
+    virtual ~HwHandler() = default;
+    virtual bool hw_read(uint32_t phys, uint64_t& value) = 0;
+    virtual bool hw_write(uint32_t phys, uint64_t value) = 0;
+};
+
 struct Memory {
+    HwHandler* devices = nullptr;
     std::vector<uint8_t> ram = std::vector<uint8_t>(RAM_SIZE, 0);
     uint8_t spr[SPR_SIZE] = {};
     std::map<uint32_t, uint64_t> hwreg;     // hardware register values (by physical address)

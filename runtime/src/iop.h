@@ -21,7 +21,23 @@
 #include <string>
 #include <vector>
 
+#include "iso.h"
+
 struct Emu;
+
+// A packet for the EE, optionally preceded (at delivery time) by a write into EE
+// memory - e.g. the file I/O completion record the EE handler reads.
+struct EePacket {
+    std::vector<uint8_t> pkt;
+    uint32_t write_addr = 0;
+    std::vector<uint8_t> write_data;
+};
+
+struct OpenFile {
+    std::string path;
+    IsoEntry entry;
+    uint64_t pos = 0;
+};
 
 constexpr uint32_t IOP_RAM_SIZE = 2u * 1024 * 1024;
 constexpr uint32_t IOP_CMD_BUFFER = 0x00001000u;        // where the EE sends command packets
@@ -39,7 +55,12 @@ struct Iop {
     Emu& emu;
     std::vector<uint8_t> ram = std::vector<uint8_t>(IOP_RAM_SIZE, 0);
     std::map<uint32_t, uint32_t> regs;      // SIF registers (incl. 0x8000000x system registers)
-    std::deque<std::vector<uint8_t>> to_ee; // packets waiting to be delivered to the EE
+    std::deque<EePacket> to_ee;             // packets waiting to be delivered to the EE
+    Iso iso;                                // the user's disc image (--iso), serves cdrom0:
+    std::map<int, OpenFile> files;          // file I/O server: open files by IOP fd
+    int next_fd = 3;
+    uint32_t fio_buffers[2] = {0, 0};       // EE completion-record buffers (file I/O init fn 255)
+    uint64_t bytes_read = 0;
     std::map<uint32_t, RpcServer> servers;  // by server ID
     std::map<std::string, uint64_t> rpc_log; // "sid fn" -> count (first seen printed)
     bool trace = true;
@@ -67,5 +88,9 @@ struct Iop {
     void rpc_rdata(const std::vector<uint8_t>& pkt);
     // Per-server HLE: fill `out` (pre-zeroed, recv_size bytes) for server `sid`, function `fn`.
     void hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_t>& out);
+    // File I/O server (0x80000001); queues its completion into `deferred`.
+    void fileio(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_t>& out);
+    void fileio_complete(const uint8_t* in, uint32_t op, int32_t result);
+    std::vector<EePacket> deferred;          // sent after the current RPC's end packet
     uint8_t* iop_ptr(uint32_t a, uint32_t size);
 };

@@ -371,3 +371,24 @@
 001EE110 memcmp f
 001EE1A4 memcpy_maybe f
 001EE358 memset_maybe f
+
+# --- PS2SDK timer/alarm system (hardware timer 2, INTC cause 11) and file I/O ("Stdio")
+001FF068 Timer2_Init f                     # (clksel=2 -> bus/256): CUE|CMPE|OVFE, COUNT 0, COMP 0xFFFF; AddIntcHandler(11, Timer2_Handler)
+001FF608 Timer2_Handler f                  # on EQUF: now = (ovf<<16 | COUNT) << (clk*4) bus cycles; runs due alarms, reprograms COMP
+001FEFC8 Timer_WriteReg_maybe f            # writes a timer register via the ERL/ERET "privileged return" trick
+002003E8 SetAlarm_sdk f                    # (time, callback, arg)
+00200238 UsecToBusCycles f                 # (sec, usec) -> sec*147456000 + usec*147456000/1e6
+001F6718 DelayThread_sdk f                 # CreateSema + SetAlarm_sdk(callback 0x001F6958 signals it) + WaitSema
+001F6958 DelayThread_AlarmCallback f
+001FA2F0 FileIO_Init f                     # registers IOP->EE cmds 0x80000011 (completion) / 0x80000013; bind 0x80000001; fn 255 -> version must be "3000"
+001FA4F8 FileIO_VersionMismatch f          # memcmp(result, "3000"/"....")
+001FA7F0 sceOpen_sdk f                     # fn 0, 0x418-byte request {sema, &result, 4, mode, arg, path[1024]}; async: waits for 0x80000011
+001FAA80 sceClose_sdk f
+001FABF8 sceLseek_sdk f
+001FAE38 sceRead_sdk f
+001F9BD0 FileIO_AllocSlot f                # 16-byte slots at 0x002C1400
+001F9DB8 FileIO_CompletionHandler f        # IOP->EE cmd 0x80000011: record in 0x002C0B80 (+0x440*n): {result, op, dest, size, data...}
+
+# --- graphics init (current runtime stop)
+00144020 Gfx_Init_maybe f                  # GameThread init call; starts a GIF DMA (channel 2) at 0x001440D0 and waits on it
+00200B98 Deci2_Kputs_maybe f               # Deci2Call(0x10, &str): dev-kit debug print (SDK DMA timeout dumps)

@@ -76,7 +76,9 @@ void Iop::send_to_ee(uint32_t cid, const std::vector<uint32_t>& payload) {
     uint32_t hdr[4] = {psize & 0xFF, 0, cid, 0};
     std::memcpy(p.data(), hdr, 16);
     if (!payload.empty()) std::memcpy(p.data() + 16, payload.data(), payload.size() * 4);
-    to_ee.push_back(std::move(p));
+    EePacket e;
+    e.pkt = std::move(p);
+    to_ee.push_back(std::move(e));
 }
 
 void Iop::command(const std::vector<uint8_t>& pkt) {
@@ -160,6 +162,9 @@ void Iop::rpc_call(const std::vector<uint8_t>& pkt) {
     if (recv && recv_size)
         for (uint32_t i = 0; i < recv_size; i++) emu.mem.write8(recv + i, out[i]);
     send_to_ee(CMD_RPC_END, {rec_id, pkt_addr, rpc_id, client, CMD_RPC_CALL, server, 0, 0});
+    // Asynchronous completions (file I/O) go after the RPC's own end packet.
+    for (auto& p : deferred) to_ee.push_back(std::move(p));
+    deferred.clear();
 }
 
 void Iop::hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_t>& out) {
@@ -183,9 +188,115 @@ void Iop::hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_s
                 put32(4, 0);                                  // module's own result
             }
             break;
+        case 0x80000001:   // FILEIO
+            fileio(fn, in, in_size, out);
+            break;
         default:
             break;   // zeroed result
     }
+}
+
+// ---------------------------------------------------------------------------
+// File I/O server (SDK "Stdio" library, FileIO_* in ghidra/symbols.txt).
+// Request header: +0 sema (negated = no-wait), +4 EE result pointer, +8 result
+// size (4), +0xC IOP fd / open mode. open: +0x10 arg, +0x14 path[1024].
+// read: +0x10 EE buffer, +0x14 size. lseek: +0x10 offset, +0x14 whence.
+// The immediate RPC reply (4 bytes) must be non-zero = accepted; the result
+// arrives later as command 0x80000011 with a record in the EE buffer:
+// {sema, op (= fn), result ptr, result size, result @+0x10, op-specific...}.
+
+namespace {
+uint32_t in_word(const uint8_t* in, uint32_t size, uint32_t off) {
+    uint32_t v = 0;
+    if (in && off + 4 <= size) std::memcpy(&v, in + off, 4);
+    return v;
+}
+}  // namespace
+
+void Iop::fileio_complete(const uint8_t* in, uint32_t op, int32_t result) {
+    std::vector<uint8_t> rec(0x80, 0);
+    uint32_t words[5] = {in_word(in, 0x20, 0), op, in_word(in, 0x20, 4), in_word(in, 0x20, 8), (uint32_t)result};
+    if (words[3] > 0x40) words[3] = 4;
+    std::memcpy(rec.data(), words, sizeof words);
+    EePacket p;
+    uint32_t hdr[5] = {0x14, 0, 0x80000011u, 0, 0};
+    p.pkt.resize(0x14);
+    std::memcpy(p.pkt.data(), hdr, 0x14);
+    p.write_addr = fio_buffers[0];
+    p.write_data = std::move(rec);
+    deferred.push_back(std::move(p));
+}
+
+void Iop::fileio(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_t>& out) {
+    auto put32 = [&](size_t off, uint32_t v) { if (off + 4 <= out.size()) std::memcpy(&out[off], &v, 4); };
+    if (fn == 255) {   // init: EE completion buffers; reply version "3000", single-buffer mode
+        fio_buffers[0] = in_word(in, in_size, 0);
+        fio_buffers[1] = in_word(in, in_size, 4);
+        const char v[4] = {'3', '0', '0', '0'};
+        for (size_t i = 0; i < 4 && i < out.size(); i++) out[i] = (uint8_t)v[i];
+        put32(4, 0);
+        if (trace) std::printf("[iop] FILEIO init: EE buffers 0x%08X 0x%08X\n", fio_buffers[0], fio_buffers[1]);
+        return;
+    }
+    put32(0, 1);   // accepted
+    int32_t result = -5;   // EIO for anything not handled
+    switch (fn) {
+        case 0: {  // open
+            std::string path;
+            for (uint32_t i = 0x14; in && i < in_size && in[i]; i++) path += (char)in[i];
+            size_t colon = path.find(':');
+            std::string dev = colon == std::string::npos ? "" : path.substr(0, colon);
+            std::string rest = colon == std::string::npos ? path : path.substr(colon + 1);
+            OpenFile f;
+            f.path = path;
+            if ((dev == "cdrom0" || dev == "cdrom") && iso.find(rest, f.entry)) {
+                result = next_fd++;
+                files[result] = f;
+            } else {
+                result = -2;   // ENOENT
+            }
+            if (trace) std::printf("[iop] FILEIO open \"%s\" mode 0x%X -> %d%s\n", path.c_str(),
+                                   in_word(in, in_size, 0xC), result,
+                                   result < 0 ? (iso.is_open() ? " (not found)" : " (no ISO; use --iso)") : "");
+            break;
+        }
+        case 1: {  // close
+            int fd = (int)in_word(in, in_size, 0xC);
+            result = files.erase(fd) ? 0 : -9;
+            break;
+        }
+        case 2: {  // read
+            int fd = (int)in_word(in, in_size, 0xC);
+            uint32_t buf = in_word(in, in_size, 0x10), size = in_word(in, in_size, 0x14);
+            auto it = files.find(fd);
+            if (it == files.end()) { result = -9; break; }
+            std::vector<uint8_t> data(size);
+            size_t got = iso.read(it->second.entry, it->second.pos, data.data(), size);
+            for (size_t i = 0; i < got; i++) emu.mem.write8(buf + (uint32_t)i, data[i]);
+            it->second.pos += got;
+            bytes_read += got;
+            result = (int32_t)got;
+            if (trace) std::printf("[iop] FILEIO read fd %d: %u bytes -> EE 0x%08X (got %zu)\n", fd, size, buf, got);
+            break;
+        }
+        case 4: {  // lseek
+            int fd = (int)in_word(in, in_size, 0xC);
+            int32_t off = (int32_t)in_word(in, in_size, 0x10);
+            uint32_t whence = in_word(in, in_size, 0x14);
+            auto it = files.find(fd);
+            if (it == files.end()) { result = -9; break; }
+            int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)it->second.pos : (int64_t)it->second.entry.size;
+            int64_t np = base + off;
+            if (np < 0) np = 0;
+            it->second.pos = (uint64_t)np;
+            result = (int32_t)np;
+            break;
+        }
+        default:
+            if (trace) std::printf("[iop] FILEIO fn %u not implemented (-> EIO)\n", fn);
+            break;
+    }
+    fileio_complete(in, fn, result);
 }
 
 void Iop::rpc_rdata(const std::vector<uint8_t>& pkt) {

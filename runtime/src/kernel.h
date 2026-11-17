@@ -42,6 +42,12 @@ struct Kernel {
     std::map<int, std::vector<Handler>> intc_handlers;   // AddIntcHandler, by cause
     std::vector<Cpu> irq_frames;             // interrupted contexts while a handler runs
     uint64_t irqs_delivered = 0;
+    std::map<int, uint64_t> intc_delivered;  // by cause
+    uint64_t idle_skips = 0, idle_cycles = 0;
+
+    // Idle: no thread can run and nothing is pending. Fast-forward devices to the
+    // next enabled interrupt; returns false if there is none (a real deadlock).
+    bool idle_skip();
 
     bool in_irq() const { return !irq_frames.empty(); }
     bool irq_pending() const;                // an IOP packet is waiting and a SIF0 handler exists

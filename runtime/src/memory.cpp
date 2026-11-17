@@ -13,14 +13,23 @@ uint8_t* Memory::ptr(uint32_t addr) {
 uint64_t Memory::hw_read(uint32_t phys, int size) {
     hw_reads++;
     hw_read_count[phys]++;
+    uint64_t v = 0;
+    if (devices && devices->hw_read(phys, v)) {
+        if (trace_hw) std::printf("  [hw] read%d  0x%08X -> 0x%llX (device)\n", size * 8, phys, (unsigned long long)v);
+        return v;
+    }
     auto it = hwreg.find(phys);
-    uint64_t v = it == hwreg.end() ? 0 : it->second;
+    v = it == hwreg.end() ? 0 : it->second;
     if (trace_hw) std::printf("  [hw] read%d  0x%08X -> 0x%llX\n", size * 8, phys, (unsigned long long)v);
     return v;
 }
 
 void Memory::hw_write(uint32_t phys, uint64_t v, int size) {
     hw_writes++;
+    if (devices && devices->hw_write(phys, v)) {
+        if (trace_hw) std::printf("  [hw] write%d 0x%08X <- 0x%llX (device)\n", size * 8, phys, (unsigned long long)v);
+        return;
+    }
     hwreg[phys] = v;
     if (trace_hw) std::printf("  [hw] write%d 0x%08X <- 0x%llX\n", size * 8, phys, (unsigned long long)v);
 }

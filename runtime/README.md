@@ -8,11 +8,11 @@ The interpreter is the **reference** for the planned static recompiler (EE code 
 
 ```bash
 runtime\build.cmd                                              # uses toolchain\ (llvm-mingw clang 23, CMake 4.5, Ninja 1.13)
-runtime\build\mgo1-run.exe disc\MGS3_N.unpacked.bin            # executable only
+runtime\build\mgo1-run.exe disc\MGS3_N.unpacked.bin --iso "<Disc 2 .iso>"   # executable + disc for cdrom0: file I/O
 runtime\build\mgo1-run.exe disc\stage_ntmenu2.bin              # executable + online-menu overlay (tools\build_stage_image.py)
 ```
 
-Options: `--max-steps N` (default 50M), `--entry HEX` (default `0x00100024`), `--trace` (every pc), `--trace-hw` (hardware register accesses), `--quiet` (no live syscall log).
+Options: `--iso PATH` (the disc image, used for `cdrom0:` files), `--max-steps N` (default 50M), `--entry HEX` (default `0x00100024`), `--trace` (every pc), `--trace-hw` (hardware register accesses), `--quiet` (no live syscall log).
 
 The run ends with a report: halt reason, registers, every thread's state, syscall counts, the hottest pcs (spots polling loops) and the most-read hardware registers.
 
@@ -24,7 +24,9 @@ The run ends with a report: halt reason, registers, every thread's state, syscal
 | `src/memory.*` | 32 MB RAM (mirrored, with kseg0/kseg1 and the `0x20000000`/`0x30000000` uncached mirrors), 16 KB scratchpad at `0x70000000`, hardware registers as logged stubs (value store) |
 | `src/interp.cpp` | interpreter: full MIPS integer set incl. 64-bit and unaligned loads/stores, branch delay slots and branch-likely, R5900 MULT-writes-rd, pipeline-1 multiply/divide, MTSAB/MTSAH, LQ/SQ, a working MMI subset, single-precision FPU incl. ACC ops, COP0 (MFC0/MTC0, EI/DI, ERET). Unimplemented → halt with pc + word |
 | `src/vu0.*` | VU0 macro mode (COP2): VF/VI/control registers, ACC, Q/I/R, 4 KB data memory; arithmetic incl. broadcast/Q/I/ACC forms, integer ops, FTOI/ITOF, DIV/SQRT/RSQRT, MOVE/MR32/MTIR/MFIR, VU-memory loads/stores, CLIP, OPMULA/OPMSUB, R-register ops, QMFC2/QMTC2/CFC2/CTC2/LQC2/SQC2/BC2. Microprograms (VCALLMS) halt; flags not computed |
-| `src/iop.*` | **HLE IOP (SIF):** 2 MB IOP RAM, SIF registers (status reg 4 is write-1-to-clear, ready bits return after a reset), EE→IOP DMA (`SifSetDma`) with command parsing (INIT, RESET, RPC BIND/CALL/RDATA), IOP→EE reply packets delivered as SIF0 DMA interrupts. RPC servers are logging stubs (zeroed results) plus per-server HLE: LOADFILE (`0x80000006`) answers version `"3000"` and accepts module loads |
+| `src/iop.*` | **HLE IOP (SIF):** 2 MB IOP RAM, SIF registers (status reg 4 is write-1-to-clear, ready bits return after a reset), EE→IOP DMA (`SifSetDma`) with command parsing (INIT, RESET, RPC BIND/CALL/RDATA), IOP→EE reply packets delivered as SIF0 DMA interrupts. RPC servers are logging stubs (zeroed results) plus per-server HLE: LOADFILE (`0x80000006`) answers version `"3000"` and accepts module loads; **FILEIO (`0x80000001`)** answers version `"3000"` and serves open/close/read/lseek on `cdrom0:` from the ISO. File I/O replies arrive asynchronously, as in the SDK: the RPC is accepted, then a completion record is written into the EE buffer and command `0x80000011` is sent |
+| `src/iso.*` | read-only ISO 9660 reader for the user's disc (`--iso`), case-insensitive paths, `;1` ignored |
+| `src/devices.*` | **Timing:** EE timers T0–T3 (COUNT/MODE/COMP/HOLD, write-1-to-clear flags, compare/overflow events, zero-return), INTC_STAT/INTC_MASK, and a VBlank generator (NTSC 59.94 Hz, causes 2/3). Clocked at 1 EE cycle per instruction (bus = cycles/2) and can report the cycles until the next enabled interrupt (for idle skipping) |
 | `src/kernel.*` | HLE kernel (PS2SDK syscall numbering): threads with a priority scheduler (no time slicing), semaphores, SetupThread/SetupHeap, ReferThreadStatus, OSD config, interrupt/alarm/SIF stubs, and **user-installed syscalls** (SetSyscall) run like the real kernel (own stack, caller registers restored except v0) |
 | `src/main.cpp` | loader (flat image at `0x00100000`) and report |
 
@@ -51,13 +53,23 @@ It then polled `SifGetReg(0x80000000)` forever, waiting for an IOP.
 4. **Module loader:** bind LOADFILE `0x80000006`, version `"3000"`, load **`cdrom0:\MODULES\DEV9.IRX;1`**
 5. **File I/O init:** bind `0x80000001` (fn 255 with two EE buffer addresses)
 
-About 242,000 instructions. It then **sleeps on an SDK alarm**. The delay function at `0x001F6760` sets an alarm (`0x002003E8`, callback `0x001F6958`) driven by **hardware timer 2** (interrupt cause 11, handler `0x001FF608`). Timers aren't emulated yet, so it reports "all threads are blocked". Next: interrupts and timing.
+About 242,000 instructions in, it slept on an SDK alarm driven by hardware timer 2, which wasn't emulated yet.
+
+**With timers, INTC and VBlank added,** the SDK's alarms work: timer 2's compare interrupt runs `Timer2_Handler` and `DelayThread_sdk` wakes up. When every thread waits, the kernel **skips idle time** straight to the next enabled timer/VBlank interrupt.
+
+It then looped in `Ipk_Load_maybe`, because the file I/O server stub failed its `"3000"` version check.
+
+**With the file I/O server added** (and `--iso`), the boot loads **`MODNCD.IPK`**: open → fd 3, lseek → 650,160 bytes, read → EE `0x00F00000`, close. It then loads **`PLD.IRX`** and reaches graphics init. This takes about 0.4 s of emulated time.
+
+It **stops waiting for DMA channel 2 (GIF → GS)**. The SDK prints its DMA timeout dump through `Deci2Call` (now logged as `[deci2]`): `D2_CHCR=00000105`, meaning the transfer is still marked running. That wait is in the SDK DMA code around `0x0018211C`, called from `0x001440D0` in `GameThread`'s graphics init `0x00144020`. Next: DMA controller + GIF/GS (see docs/NOTES.md roadmap).
 
 How the IOP replies get in: the kernel delivers each queued IOP packet between instructions, as long as no handler or user syscall is running. It writes the packet into the EE receive buffer and calls the registered SIF0 DMA handler on its own stack, with the interrupted context restored afterwards. A thread blocked waiting for that reply doesn't count as a deadlock while a packet is pending.
 
 ## Known limitations
-- Only the SIF0 DMA interrupt is delivered (IOP replies). No timers, alarms, VBlank or other INTC causes yet: a thread waiting for one blocks forever (reported as "all threads are blocked").
-- IOP RPC servers are stubs except LOADFILE: results are zeroed, which is "success" for many calls but not real data (CD/DVD, file I/O, pad, sound, network all to do).
+- Interrupts: SIF0 DMA (IOP replies) and INTC causes with a registered handler (timers, VBlank) are delivered; only the first handler per cause is called. GS, VIF, IPU, SPU2 interrupts aren't generated.
+- Timing is approximate (1 cycle per instruction). A thread waiting on something no interrupt will ever cause just idle-skips through timer events until the step limit (no "stuck forever" detection yet).
+- IOP RPC servers are stubs except LOADFILE and FILEIO (open/close/read/lseek only; `cdrom0:` only). Results are zeroed elsewhere, which is "success" for many calls but not real data (CD/DVD `sceCdRead`, pad, sound, network all to do).
+- No DMA controller: transfers started by writing a channel's CHCR never complete, and the data goes nowhere.
 - VU0 macro mode only: no VU0 microprograms and no VU1; MAC/status flags aren't computed. No GS, DMA or SPU2 (halt or stub).
 - FPU uses IEEE floats; the PS2 FPU has no NaN/Inf and different rounding (to fix where it matters).
 - A syscall in a branch delay slot that switches threads would lose the branch target (not seen in practice).
