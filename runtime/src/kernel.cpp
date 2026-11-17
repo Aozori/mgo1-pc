@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include "devices.h"
+#include "gs.h"
 #include "iop.h"
 
 std::string syscall_name(int n) {
@@ -217,7 +218,15 @@ void Kernel::syscall() {
         case 0x64: case -0x68: d << "mode=" << arg(0); ret(0); break;
         case 0x2F: case -0x2F: ret(current); break;   // (i)GetThreadId
         case 0x7F: ret(RAM_SIZE); break;
-        case 0x02: case 0x70: case 0x71: ret(0); break;
+        case 0x02: ret(0); break;                                      // SetGsCrt
+        case 0x70: case -0x70: ret(emu.gs ? (uint32_t)emu.gs->imr : 0); break;                     // GsGetIMR
+        case 0x71: case -0x71: {                                                                  // GsPutIMR(imr) -> old
+            uint32_t old = emu.gs ? (uint32_t)emu.gs->imr : 0;
+            if (emu.gs) emu.gs->imr = arg(0);
+            d << "imr=" << hex(arg(0));
+            ret(old);
+            break;
+        }
 
         case 0x10: case 0x12: {  // Add{Intc,Dmac}Handler(cause, handler, next, arg)
             auto& table = num == 0x12 ? dmac_handlers : intc_handlers;

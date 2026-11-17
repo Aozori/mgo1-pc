@@ -9,9 +9,13 @@
 //   --trace-hw       print hardware register accesses
 //   --quiet          don't print syscalls as they happen
 //   --iso PATH       the disc image; serves cdrom0: to the game's file I/O
+//   --memcard PATH   memory card 1 as an 8 MB PCSX2 .ps2 image (default disc/memcard0.ps2, created
+//                    formatted if missing); --no-memcard: slot empty
 //   --call HEX A0 A1 A2 A3   (debugging) run one function with 64-bit args, print v0/v1, exit
 //   --watch-pc HEX   count how often pc reaches HEX, by return address
 //   --watch-mem HEX  print every change of the word at HEX (pc, thread)
+//   --screenshot PATH  write the displayed frame (DISPFB/DISPLAY) as a PNG at the end
+//   --vram-png PATH  write all 4 MB of GS memory as a 1024x1024 PNG at the end
 //   --dump-ram PATH  write EE RAM (32 MB) to PATH at the end
 //   --peek HEX[:N]   at the end, print N (default 4) words of EE memory at HEX
 #include <algorithm>
@@ -23,6 +27,8 @@
 #include <vector>
 
 #include "devices.h"
+#include "gs.h"
+#include "hle.h"
 #include "emu.h"
 #include "iop.h"
 #include "kernel.h"
@@ -36,8 +42,10 @@ int main(int argc, char** argv) {
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     std::string iso_path;
+    std::string memcard_path = "disc/memcard0.ps2";   // --memcard: 8 MB .ps2 image for slot 1 ("" = no card)
     std::vector<std::pair<uint32_t, uint32_t>> peeks;
     std::string dump_path;   // --dump-ram: write the 32 MB of EE RAM at the end
+    std::string shot_path, vram_path, vu1_dump;   // --screenshot / --vram-png: PNGs written at the end
     struct Watch { uint64_t hits = 0; std::map<uint32_t, uint64_t> callers; };
     std::map<uint32_t, Watch> watch_pcs;   // --watch-pc: hit counts by ra
     uint32_t watch_mem = 0, watch_val = 0; // --watch-mem: report every change of this word
@@ -52,10 +60,15 @@ int main(int argc, char** argv) {
         else if (a == "--trace-hw") emu.mem.trace_hw = true;
         else if (a == "--quiet") emu.trace_syscalls = false;
         else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
+        else if (a == "--memcard" && i + 1 < argc) memcard_path = argv[++i];
+        else if (a == "--no-memcard") memcard_path.clear();
         else if (a == "--call" && i + 5 < argc) {
             call_func = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
             for (int k = 0; k < 4; k++) call_args[k] = std::strtoull(argv[++i], nullptr, 0);
         }
+        else if (a == "--screenshot" && i + 1 < argc) shot_path = argv[++i];
+        else if (a == "--vu1-hang-dump" && i + 1 < argc) vu1_dump = argv[++i];
+        else if (a == "--vram-png" && i + 1 < argc) vram_path = argv[++i];
         else if (a == "--dump-ram" && i + 1 < argc) dump_path = argv[++i];
         else if (a == "--watch-mem" && i + 1 < argc) watch_mem = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
         else if (a == "--watch-pc" && i + 1 < argc) watch_pcs[(uint32_t)std::strtoul(argv[++i], nullptr, 16)];
@@ -78,6 +91,10 @@ int main(int argc, char** argv) {
     Iop iop(emu);
     emu.iop = &iop;
     iop.trace = emu.trace_syscalls;
+    if (!memcard_path.empty()) {
+        if (!iop.mc[0].open(memcard_path)) { std::fprintf(stderr, "cannot open memory card %s\n", memcard_path.c_str()); return 1; }
+        std::printf("memory card 1: %s%s\n", memcard_path.c_str(), iop.mc[0].created ? " (new, formatted)" : "");
+    }
     if (!iso_path.empty()) {
         if (!iop.iso.open(iso_path)) { std::fprintf(stderr, "cannot open ISO %s\n", iso_path.c_str()); return 1; }
         std::printf("disc image: %s\n", iso_path.c_str());
@@ -85,6 +102,13 @@ int main(int argc, char** argv) {
     Devices dev(emu);
     emu.dev = &dev;
     emu.mem.devices = &dev;
+    Gs gs(emu);
+    emu.gs = &gs;
+    Hle hle;
+    emu.hle = &hle;
+    install_net_hooks(emu, hle);
+    gs.trace = emu.trace_syscalls;
+    gs.vu1.hang_dump = vu1_dump;
     kernel.boot_main_thread(entry);
     auto print_peeks = [&] {
         for (auto& [addr, cnt] : peeks) {
@@ -154,9 +178,36 @@ int main(int argc, char** argv) {
     for (auto& [ch, cnt] : kernel.dmac_delivered) std::printf(" %s:%llu", DMA_CHANNEL_NAME[ch], (unsigned long long)cnt);
     std::printf("\n");
     std::printf("kernel alarms: %llu fired, %zu pending\n", (unsigned long long)kernel.alarms_fired, kernel.alarms.size());
+    std::printf("GS: %llu FINISH, %llu SIGNAL, %llu vertex kicks, %llu image qwords; CSR 0x%llX IMR 0x%llX; GIF tags/qwords PATH1 %llu/%llu PATH2 %llu/%llu PATH3 %llu/%llu\n",
+                (unsigned long long)gs.finish_events, (unsigned long long)gs.signal_events, (unsigned long long)gs.vertex_kicks,
+                (unsigned long long)gs.image_qwords, (unsigned long long)gs.csr, (unsigned long long)gs.imr,
+                (unsigned long long)gs.gif_tags[0], (unsigned long long)gs.gif_qwords[0], (unsigned long long)gs.gif_tags[1],
+                (unsigned long long)gs.gif_qwords[1], (unsigned long long)gs.gif_tags[2], (unsigned long long)gs.gif_qwords[2]);
+    std::printf("  PMODE %llX DISPFB1 %llX DISPLAY1 %llX DISPFB2 %llX DISPLAY2 %llX SMODE2 %llX FRAME_1 %llX\n",
+                (unsigned long long)gs.priv[0], (unsigned long long)gs.priv[7], (unsigned long long)gs.priv[8],
+                (unsigned long long)gs.priv[9], (unsigned long long)gs.priv[10], (unsigned long long)gs.priv[2],
+                (unsigned long long)gs.reg[0x4C]);
+    std::printf("  drawing: %llu sprites, %llu triangles, %llu pixels; %llu pixels uploaded, %llu local copies\n", (unsigned long long)gs.sprites_drawn, (unsigned long long)gs.triangles_drawn, (unsigned long long)gs.pixels_drawn, (unsigned long long)gs.trx_pixels, (unsigned long long)gs.local_copies);
+    std::printf("  GS register writes:");
+    for (auto& [r, n] : gs.gs_writes) std::printf(" %02X:%llu", r, (unsigned long long)n);
+    std::printf("\nVIF1: %llu unpacked qwords, %llu MPG bytes, %llu DIRECT qwords, %llu MSCAL; commands:",
+                (unsigned long long)gs.vif_unpack_qwords, (unsigned long long)gs.vif_mpg_bytes, (unsigned long long)gs.vif_direct_qwords,
+                (unsigned long long)gs.vif_mscal);
+    for (auto& [c, n] : gs.vif_cmds) std::printf(" %02X:%llu", c, (unsigned long long)n);
+    std::printf("\nVU1: %llu microprograms, %llu instructions, %llu XGKICKs, %llu errors", (unsigned long long)gs.vu1.programs,
+                (unsigned long long)gs.vu1.instructions, (unsigned long long)gs.vu1.kicks, (unsigned long long)gs.vu1.errors);
+    std::printf("\n  microprogram starts (byte address:count):");
+    int shown = 0;
+    for (auto& [a, n] : gs.mscal_addrs) if (shown++ < 16) std::printf(" %X:%llu", a, (unsigned long long)n);
+    std::printf("\n");
     std::printf("IOP: %llu SIF0 interrupts delivered, %zu packets still queued, %zu RPC servers bound\n",
                 (unsigned long long)kernel.irqs_delivered, iop.to_ee.size(), iop.servers.size());
     std::printf("file I/O: %zu files open, %llu bytes read from the disc\n", iop.files.size(), (unsigned long long)iop.bytes_read);
+    std::printf("memory card 1: %llu pages read, %llu written, %llu blocks erased%s; dbc ops (type.op count):",
+                (unsigned long long)iop.mc[0].pages_read, (unsigned long long)iop.mc[0].pages_written,
+                (unsigned long long)iop.mc[0].blocks_erased, iop.mc[0].flush() ? "" : " (SAVE FAILED)");
+    for (auto& [k, n] : iop.dbc_ops) std::printf(" %u.%u:%llu", k >> 8, k & 0xFF, (unsigned long long)n);
+    std::printf("\n");
     std::printf("jsifman streaming: %llu reads, %llu chunks, %llu bytes; ops (cmd.sub count):",
                 (unsigned long long)iop.js_reads, (unsigned long long)iop.js_chunks, (unsigned long long)iop.js_bytes);
     for (auto& [k, n] : iop.js_ops) std::printf(" %u.%u:%llu", k >> 8, k & 0xFF, (unsigned long long)n);
@@ -166,7 +217,9 @@ int main(int argc, char** argv) {
     for (auto& m : iop.modules_loaded) std::printf("  module loaded: %s\n", m.c_str());
     for (auto& [sid, s] : iop.servers)
         std::printf("  server 0x%08X: %llu calls\n", sid, (unsigned long long)s.calls);
-    std::printf("RPC calls (server:function count):\n");
+    std::printf("HLE hooks (calls):");
+    for (auto& [a, h] : hle.hooks) if (h.calls) std::printf(" %s:%llu", h.name.c_str(), (unsigned long long)h.calls);
+    std::printf("\nRPC calls (server:function count):\n");
     for (auto& [key, cnt] : iop.rpc_log) std::printf("  %-14s %llu\n", key.c_str(), (unsigned long long)cnt);
 
     std::vector<std::pair<uint64_t, uint32_t>> top;
@@ -182,6 +235,8 @@ int main(int argc, char** argv) {
                 (unsigned long long)emu.mem.hw_reads, (unsigned long long)emu.mem.hw_writes);
     for (size_t i = 0; i < hw.size() && i < 8; i++) std::printf("  0x%08X  %llu\n", hw[i].second, (unsigned long long)hw[i].first);
     print_peeks();
+    if (!shot_path.empty()) std::printf("%s %s\n", gs.screenshot(shot_path) ? "displayed frame written to" : "cannot write", shot_path.c_str());
+    if (!vram_path.empty()) std::printf("%s %s\n", gs.vram_png(vram_path) ? "VRAM written to" : "cannot write", vram_path.c_str());
     if (!dump_path.empty()) {
         if (FILE* df = std::fopen(dump_path.c_str(), "wb")) {
             std::fwrite(emu.mem.ram.data(), 1, RAM_SIZE, df);

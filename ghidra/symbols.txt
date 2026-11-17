@@ -437,3 +437,16 @@
 00127288 Gfx_WaitFramesOrSkip_maybe f       # returns 1 once 61 VBlanks have passed (or a frame finished)
 00143A40 Gfx_WaitFrameEvent f               # EventFlag_WaitTimeout on frame event 0x00288AB8
 001E8E58 __udivdi3_maybe f
+# --- eenetctl / network events (runtime HLE replaces Net_WaitLinkEvent and sceEENetGetIfinfo) ---
+0016CB78 Net_EenetctlEventHandler f         # (ifname, index, event): events 1/5/10/11/12 -> g_NetEventFlags 0x0023C008 bits 0x1/0x1000/0x2/0x4/0x8
+0018CB08 eenetctl_NotifyHandlers f          # calls every handler registered with eenetctl_AddHandler
+0018E068 eenetctl_AddHandler f
+0018D670 eenetctl_Thread f                  # polls libeenet's interface list (0x001C0500) and raises events
+00188928 ent_smap_Init_maybe f              # EE SMAP driver: sceEENetRegDriver / NotifyEEDriverIsReady
+# --- libdbc (SIO2 device sockets, shared by libpad2 and libmc2; runtime HLE in runtime/src/dbc.cpp) ---
+001841C8 sceDbc_SetStatusTable f            # RPC 0x80001300 fn 0x80001304, status table EE 0x00292940
+00184238 sceDbcCreateSocket f               # fn 0x80001301 (cfg, rbuf1, rbuf2) -> socket id
+00184368 sceDbcDeleteSocket f               # fn 0x80001302
+001848A0 sceDbcFindSocket_maybe f           # fn 0x8000131D (type, port, slot) -> id / -1
+00184598 sceDbcGetConnection_maybe f        # status table copy: 1 = connected, else 3
+00184DD0 sceDbcSendData f                   # RPC 0x8000131C, no-wait: {socket, op, len, params}

@@ -201,8 +201,11 @@ void Iop::hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_s
         case 0x80000001:   // FILEIO
             fileio(fn, in, in_size, out);
             break;
-        case 0x80001300:   // dbcman (controller manager): fn 0x80001363 = version, libdbc.a wants 3.2x
-            if (fn == 0x80001363u) put32(0, 0x320);
+        case 0x80001300:   // dbcman control (dbc.cpp)
+            dbc_control(fn, in, in_size, out);
+            break;
+        case 0x8000131C:   // dbcman send: device operations (dbc.cpp)
+            dbc_send(in, in_size);
             break;
         default:
             break;   // zeroed result

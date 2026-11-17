@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "iso.h"
+#include "mc.h"
 
 struct Emu;
 
@@ -82,6 +83,21 @@ struct Iop {
     int snd_busy_frames = 0;                 // a bank load in progress (state 3)
     std::map<uint32_t, uint64_t> snd_cmds;   // command byte -> count
     void vblank();                           // called by Devices at every VBlank start
+
+    // dbcman (dbc.cpp): SIO2 device sockets for pads and memory cards.
+    struct DbcSocket {
+        uint32_t id = 0, flags = 0, type = 0, a = 0, b = 0, c = 0, rbuf1 = 0, rbuf2 = 0, card = 0;
+        std::string name;
+        bool connected = false;
+        int detect_calls = 0;
+    };
+    std::map<uint32_t, DbcSocket> dbc_sockets;
+    uint32_t dbc_next = 0, dbc_status_table = 0, dbc_seq = 0, dbc_cards_seen = 0, dbc_find_logged = 0;
+    std::map<uint32_t, uint64_t> dbc_ops;    // type*256 + op -> count
+    MemCard mc[2];                           // memory card slots (mc0 from --memcard)
+    void dbc_control(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out);
+    void dbc_send(const uint8_t* in, uint32_t size);
+    void dbc_write_status_table();
 
     explicit Iop(Emu& e);
 

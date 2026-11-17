@@ -10,6 +10,8 @@
 struct Kernel;
 struct Iop;
 struct Devices;
+struct Gs;
+struct Hle;
 
 // Returning to this address from a thread's entry function exits the thread.
 constexpr uint32_t THREAD_EXIT_MAGIC = 0x1FC0F000u;
@@ -37,7 +39,9 @@ struct Emu {
     Vu0 vu0;     // shared by all threads (the EE kernel does not switch VU0 state)
     Kernel* kernel = nullptr;
     Iop* iop = nullptr;
-    Devices* dev = nullptr;   // timers, INTC, VBlank
+    Devices* dev = nullptr;   // timers, INTC, VBlank, DMA
+    Gs* gs = nullptr;         // VIF1 / GIF / GS front end
+    Hle* hle = nullptr;       // high-level function replacements
 
     uint64_t steps = 0;
     bool halted = false;

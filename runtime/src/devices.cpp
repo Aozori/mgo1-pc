@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "emu.h"
+#include "gs.h"
 #include "iop.h"
 
 namespace {
@@ -16,7 +17,7 @@ constexpr uint32_t D_CTRL = 0x1000E000u, D_STAT = 0x1000E010u, D_PCR = 0x1000E02
                    D_RBSR = 0x1000E040u, D_RBOR = 0x1000E050u, D_STADR = 0x1000E060u;
 constexpr uint32_t D_ENABLER = 0x1000F520u, D_ENABLEW = 0x1000F590u;
 constexpr uint32_t CHCR_STR = 1u << 8, CHCR_TIE = 1u << 7, CHCR_TTE = 1u << 6;
-constexpr int CH_SPR_FROM = 8, CH_SPR_TO = 9;
+constexpr int CH_VIF1 = 1, CH_GIF = 2, CH_SPR_FROM = 8, CH_SPR_TO = 9;
 constexpr uint32_t MAX_CHAIN_TAGS = 1u << 20;
 }  // namespace
 
@@ -36,6 +37,14 @@ bool Devices::qword_ptr(uint32_t addr, uint8_t*& p) {
 void Devices::dma_move(int ch, uint32_t addr, uint32_t qwc) {
     DmaChannel& c = dma[ch];
     c.qwords += qwc;
+    if (emu.gs && (c.chcr & 1) && (ch == CH_VIF1 || ch == CH_GIF)) {   // to the peripheral (DIR = from memory)
+        for (uint32_t i = 0; i < qwc; i++) {
+            uint8_t* q;
+            qword_ptr(addr + i * 16, q);
+            if (ch == CH_VIF1) emu.gs->vif1_words(q, 16);
+            else emu.gs->gif_qword(2, q);
+        }
+    }
     if (ch == CH_SPR_TO || ch == CH_SPR_FROM) {
         for (uint32_t i = 0; i < qwc; i++) {
             uint8_t* ram;
@@ -74,7 +83,10 @@ void Devices::dma_start(int ch) {
             uint32_t qwc = lo & 0xFFFF, id = (lo >> 28) & 7;
             bool irq = (lo >> 31) & 1;
             c.chcr = (c.chcr & 0xFFFF) | (lo & 0xFFFF0000u);
-            if (c.chcr & CHCR_TTE) c.qwords++;          // tag itself goes to the peripheral
+            if (c.chcr & CHCR_TTE) {                    // the tag's upper 64 bits go to the VIF (two VIF codes)
+                c.qwords++;
+                if (emu.gs && ch == CH_VIF1 && (c.chcr & 1)) emu.gs->vif1_words(t + 8, 8);
+            }
             bool end = false;
             switch (id) {
                 case 0: c.madr = hi; dma_move(ch, hi, qwc); c.tadr += 16; end = true; break;          // refe
@@ -161,6 +173,7 @@ void Devices::advance(uint64_t n) {
         raise(CAUSE_VBLANK_START);
         vblanks++;
         if (emu.iop) emu.iop->vblank();   // IOP-side drivers that run per frame (sound)
+        if (emu.gs) emu.gs->vblank();     // GS VSync event, FIELD
         next_vblank_end = next_vblank_start + VBLANK_LENGTH;
         next_vblank_start += VBLANK_PERIOD;
     }
@@ -191,6 +204,7 @@ uint64_t Devices::cycles_to_next_irq() const {
 }
 
 bool Devices::hw_read(uint32_t phys, uint64_t& v) {
+    if (emu.gs && emu.gs->hw_read(phys, v)) return true;
     switch (phys) {
         case D_CTRL: v = d_ctrl; return true;
         case D_STAT: v = d_stat; return true;
@@ -231,6 +245,7 @@ bool Devices::hw_read(uint32_t phys, uint64_t& v) {
 }
 
 bool Devices::hw_write(uint32_t phys, uint64_t value) {
+    if (emu.gs && emu.gs->hw_write(phys, value)) return true;
     uint32_t v = (uint32_t)value;
     switch (phys) {
         case D_CTRL: d_ctrl = v; return true;

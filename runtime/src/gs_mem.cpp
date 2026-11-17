@@ -1,0 +1,497 @@
+// GS local memory (4 MB, swizzled), image transfers, a basic software
+// rasterizer and PNG output of the displayed frame.
+//
+// Memory layout follows the GS block/page/column swizzle for each pixel format
+// (as documented by the PCSX2/GSdx sources): pages are 8 KB (32 blocks of 256
+// bytes); a page holds 64x32 PSMCT32, 64x64 PSMCT16, 128x64 PSMT8, 128x128 PSMT4.
+// PSMT8H / PSMT4HL / PSMT4HH store their index in the top bits of a CT32 word.
+//
+// The rasterizer is deliberately simple: points, triangles (+strip/fan) and
+// sprites, flat/Gouraud colour, nearest-neighbour texturing (CT32/24/16, T8/T4
+// with a CT32/CT16 CLUT read straight from memory), the standard alpha blend
+// formula, scissor, alpha test and FBMSK. No depth test, fog or dithering yet.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "gs.h"
+
+namespace {
+const uint8_t blockTable32[4][8] = {
+    {0, 1, 4, 5, 16, 17, 20, 21}, {2, 3, 6, 7, 18, 19, 22, 23}, {8, 9, 12, 13, 24, 25, 28, 29}, {10, 11, 14, 15, 26, 27, 30, 31}};
+const uint8_t blockTable16[8][4] = {{0, 2, 8, 10},   {1, 3, 9, 11},   {4, 6, 12, 14},  {5, 7, 13, 15},
+                                    {16, 18, 24, 26}, {17, 19, 25, 27}, {20, 22, 28, 30}, {21, 23, 29, 31}};
+const uint8_t blockTable16S[8][4] = {{0, 2, 16, 18},  {1, 3, 17, 19},  {8, 10, 24, 26}, {9, 11, 25, 27},
+                                     {4, 6, 20, 22},  {5, 7, 21, 23},  {12, 14, 28, 30}, {13, 15, 29, 31}};
+const uint8_t blockTable8[4][8] = {
+    {0, 1, 4, 5, 16, 17, 20, 21}, {2, 3, 6, 7, 18, 19, 22, 23}, {8, 9, 12, 13, 24, 25, 28, 29}, {10, 11, 14, 15, 26, 27, 30, 31}};
+const uint8_t blockTable4[8][4] = {{0, 2, 8, 10},   {1, 3, 9, 11},   {4, 6, 12, 14},  {5, 7, 13, 15},
+                                   {16, 18, 24, 26}, {17, 19, 25, 27}, {20, 22, 28, 30}, {21, 23, 29, 31}};
+const uint8_t columnTable32[8][8] = {{0, 1, 4, 5, 8, 9, 12, 13},         {2, 3, 6, 7, 10, 11, 14, 15},
+                                     {16, 17, 20, 21, 24, 25, 28, 29},   {18, 19, 22, 23, 26, 27, 30, 31},
+                                     {32, 33, 36, 37, 40, 41, 44, 45},   {34, 35, 38, 39, 42, 43, 46, 47},
+                                     {48, 49, 52, 53, 56, 57, 60, 61},   {50, 51, 54, 55, 58, 59, 62, 63}};
+const uint8_t columnTable16[8][16] = {
+    {0, 2, 8, 10, 16, 18, 24, 26, 1, 3, 9, 11, 17, 19, 25, 27},
+    {4, 6, 12, 14, 20, 22, 28, 30, 5, 7, 13, 15, 21, 23, 29, 31},
+    {32, 34, 40, 42, 48, 50, 56, 58, 33, 35, 41, 43, 49, 51, 57, 59},
+    {36, 38, 44, 46, 52, 54, 60, 62, 37, 39, 45, 47, 53, 55, 61, 63},
+    {64, 66, 72, 74, 80, 82, 88, 90, 65, 67, 73, 75, 81, 83, 89, 91},
+    {68, 70, 76, 78, 84, 86, 92, 94, 69, 71, 77, 79, 85, 87, 93, 95},
+    {96, 98, 104, 106, 112, 114, 120, 122, 97, 99, 105, 107, 113, 115, 121, 123},
+    {100, 102, 108, 110, 116, 118, 124, 126, 101, 103, 109, 111, 117, 119, 125, 127}};
+const uint8_t columnTable8[16][16] = {
+    {0, 4, 16, 20, 32, 36, 48, 52, 2, 6, 18, 22, 34, 38, 50, 54},
+    {8, 12, 24, 28, 40, 44, 56, 60, 10, 14, 26, 30, 42, 46, 58, 62},
+    {33, 37, 49, 53, 1, 5, 17, 21, 35, 39, 51, 55, 3, 7, 19, 23},
+    {41, 45, 57, 61, 9, 13, 25, 29, 43, 47, 59, 63, 11, 15, 27, 31},
+    {96, 100, 112, 116, 64, 68, 80, 84, 98, 102, 114, 118, 66, 70, 82, 86},
+    {104, 108, 120, 124, 72, 76, 88, 92, 106, 110, 122, 126, 74, 78, 90, 94},
+    {65, 69, 81, 85, 97, 101, 113, 117, 67, 71, 83, 87, 99, 103, 115, 119},
+    {73, 77, 89, 93, 105, 109, 121, 125, 75, 79, 91, 95, 107, 111, 123, 127},
+    {128, 132, 144, 148, 160, 164, 176, 180, 130, 134, 146, 150, 162, 166, 178, 182},
+    {136, 140, 152, 156, 168, 172, 184, 188, 138, 142, 154, 158, 170, 174, 186, 190},
+    {161, 165, 177, 181, 129, 133, 145, 149, 163, 167, 179, 183, 131, 135, 147, 151},
+    {169, 173, 185, 189, 137, 141, 153, 157, 171, 175, 187, 191, 139, 143, 155, 159},
+    {224, 228, 240, 244, 192, 196, 208, 212, 226, 230, 242, 246, 194, 198, 210, 214},
+    {232, 236, 248, 252, 200, 204, 216, 220, 234, 238, 250, 254, 202, 206, 218, 222},
+    {193, 197, 209, 213, 225, 229, 241, 245, 195, 199, 211, 215, 227, 231, 243, 247},
+    {201, 205, 217, 221, 233, 237, 249, 253, 203, 207, 219, 223, 235, 239, 251, 255}};
+const uint16_t columnTable4[16][32] = {
+    {0, 8, 32, 40, 64, 72, 96, 104, 2, 10, 34, 42, 66, 74, 98, 106, 4, 12, 36, 44, 68, 76, 100, 108, 6, 14, 38, 46, 70, 78, 102, 110},
+    {16, 24, 48, 56, 80, 88, 112, 120, 18, 26, 50, 58, 82, 90, 114, 122, 20, 28, 52, 60, 84, 92, 116, 124, 22, 30, 54, 62, 86, 94, 118, 126},
+    {65, 73, 97, 105, 1, 9, 33, 41, 67, 75, 99, 107, 3, 11, 35, 43, 69, 77, 101, 109, 5, 13, 37, 45, 71, 79, 103, 111, 7, 15, 39, 47},
+    {81, 89, 113, 121, 17, 25, 49, 57, 83, 91, 115, 123, 19, 27, 51, 59, 85, 93, 117, 125, 21, 29, 53, 61, 87, 95, 119, 127, 23, 31, 55, 63},
+    {192, 200, 224, 232, 128, 136, 160, 168, 194, 202, 226, 234, 130, 138, 162, 170, 196, 204, 228, 236, 132, 140, 164, 172, 198, 206, 230, 238, 134, 142, 166, 174},
+    {208, 216, 240, 248, 144, 152, 176, 184, 210, 218, 242, 250, 146, 154, 178, 186, 212, 220, 244, 252, 148, 156, 180, 188, 214, 222, 246, 254, 150, 158, 182, 190},
+    {129, 137, 161, 169, 193, 201, 225, 233, 131, 139, 163, 171, 195, 203, 227, 235, 133, 141, 165, 173, 197, 205, 229, 237, 135, 143, 167, 175, 199, 207, 231, 239},
+    {145, 153, 177, 185, 209, 217, 241, 249, 147, 155, 179, 187, 211, 219, 243, 251, 149, 157, 181, 189, 213, 221, 245, 253, 151, 159, 183, 191, 215, 223, 247, 255},
+    {256, 264, 288, 296, 320, 328, 352, 360, 258, 266, 290, 298, 322, 330, 354, 362, 260, 268, 292, 300, 324, 332, 356, 364, 262, 270, 294, 302, 326, 334, 358, 366},
+    {272, 280, 304, 312, 336, 344, 368, 376, 274, 282, 306, 314, 338, 346, 370, 378, 276, 284, 308, 316, 340, 348, 372, 380, 278, 286, 310, 318, 342, 350, 374, 382},
+    {321, 329, 353, 361, 257, 265, 289, 297, 323, 331, 355, 363, 259, 267, 291, 299, 325, 333, 357, 365, 261, 269, 293, 301, 327, 335, 359, 367, 263, 271, 295, 303},
+    {337, 345, 369, 377, 273, 281, 305, 313, 339, 347, 371, 379, 275, 283, 307, 315, 341, 349, 373, 381, 277, 285, 309, 317, 343, 351, 375, 383, 279, 287, 311, 319},
+    {448, 456, 480, 488, 384, 392, 416, 424, 450, 458, 482, 490, 386, 394, 418, 426, 452, 460, 484, 492, 388, 396, 420, 428, 454, 462, 486, 494, 390, 398, 422, 430},
+    {464, 472, 496, 504, 400, 408, 432, 440, 466, 474, 498, 506, 402, 410, 434, 442, 468, 476, 500, 508, 404, 412, 436, 444, 470, 478, 502, 510, 406, 414, 438, 446},
+    {385, 393, 417, 425, 449, 457, 481, 489, 387, 395, 419, 427, 451, 459, 483, 491, 389, 397, 421, 429, 453, 461, 485, 493, 391, 399, 423, 431, 455, 463, 487, 495},
+    {401, 409, 433, 441, 465, 473, 497, 505, 403, 411, 435, 443, 467, 475, 499, 507, 405, 413, 437, 445, 469, 477, 501, 509, 407, 415, 439, 447, 471, 479, 503, 511}};
+
+constexpr uint32_t VRAM_BLOCKS = 16384;   // 4 MB / 256 bytes
+constexpr uint32_t PSMCT32 = 0x00, PSMCT24 = 0x01, PSMCT16 = 0x02, PSMCT16S = 0x0A, PSMT8 = 0x13, PSMT4 = 0x14,
+                   PSMT8H = 0x1B, PSMT4HL = 0x24, PSMT4HH = 0x2C, PSMZ32 = 0x30, PSMZ24 = 0x31, PSMZ16 = 0x32, PSMZ16S = 0x3A;
+
+inline uint32_t addr32(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {   // word address
+    uint32_t block = (bp + (y >> 5) * bw * 32 + (x >> 6) * 32 + blockTable32[(y >> 3) & 3][(x >> 3) & 7]) % VRAM_BLOCKS;
+    return block * 64 + columnTable32[y & 7][x & 7];
+}
+inline uint32_t addr16(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, bool s) {   // halfword address
+    const uint8_t (*bt)[4] = s ? blockTable16S : blockTable16;
+    uint32_t block = (bp + (y >> 6) * bw * 32 + (x >> 6) * 32 + bt[(y >> 3) & 7][(x >> 4) & 3]) % VRAM_BLOCKS;
+    return block * 128 + columnTable16[y & 7][x & 15];
+}
+inline uint32_t addr8(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {   // byte address
+    uint32_t block = (bp + (y >> 6) * (bw >> 1) * 32 + (x >> 7) * 32 + blockTable8[(y >> 4) & 3][(x >> 4) & 7]) % VRAM_BLOCKS;
+    return block * 256 + columnTable8[y & 15][x & 15];
+}
+inline uint32_t addr4(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {   // nibble address
+    uint32_t block = (bp + (y >> 7) * (bw >> 1) * 32 + (x >> 7) * 32 + blockTable4[(y >> 4) & 7][(x >> 5) & 3]) % VRAM_BLOCKS;
+    return block * 512 + columnTable4[y & 15][x & 31];
+}
+inline uint32_t bits_per_pixel(uint32_t psm) {
+    switch (psm) {
+        case PSMCT32: case PSMZ32: case PSMT8H: case PSMT4HL: case PSMT4HH: return 32;
+        case PSMCT24: case PSMZ24: return 24;
+        case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: return 16;
+        case PSMT8: return 8;
+        case PSMT4: return 4;
+        default: return 32;
+    }
+}
+inline uint32_t c16to32(uint32_t c) {
+    return ((c & 0x1F) << 3) | (((c >> 5) & 0x1F) << 11) | (((c >> 10) & 0x1F) << 19) | ((c & 0x8000) ? 0x80000000u : 0);
+}
+inline uint32_t c32to16(uint32_t c) {
+    return ((c >> 3) & 0x1F) | (((c >> 11) & 0x1F) << 5) | (((c >> 19) & 0x1F) << 10) | ((c >> 31) << 15);
+}
+}  // namespace
+
+uint32_t Gs::read_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y) const {
+    uint8_t* bytes = (uint8_t*)vram.data();
+    uint16_t* halves = (uint16_t*)vram.data();
+    switch (psm) {
+        case PSMCT32: case PSMZ32: return vram[addr32(bp, bw, x, y)];
+        case PSMCT24: case PSMZ24: return vram[addr32(bp, bw, x, y)] & 0xFFFFFF;
+        case PSMCT16: case PSMZ16: return halves[addr16(bp, bw, x, y, false)];
+        case PSMCT16S: case PSMZ16S: return halves[addr16(bp, bw, x, y, true)];
+        case PSMT8: return bytes[addr8(bp, bw, x, y)];
+        case PSMT4: { uint32_t a = addr4(bp, bw, x, y); return (bytes[a >> 1] >> ((a & 1) * 4)) & 0xF; }
+        case PSMT8H: return vram[addr32(bp, bw, x, y)] >> 24;
+        case PSMT4HL: return (vram[addr32(bp, bw, x, y)] >> 24) & 0xF;
+        case PSMT4HH: return vram[addr32(bp, bw, x, y)] >> 28;
+        default: return vram[addr32(bp, bw, x, y)];
+    }
+}
+
+void Gs::write_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t v) {
+    uint8_t* bytes = (uint8_t*)vram.data();
+    uint16_t* halves = (uint16_t*)vram.data();
+    switch (psm) {
+        case PSMCT32: case PSMZ32: vram[addr32(bp, bw, x, y)] = v; break;
+        case PSMCT24: case PSMZ24: { uint32_t& w = vram[addr32(bp, bw, x, y)]; w = (w & 0xFF000000u) | (v & 0xFFFFFF); break; }
+        case PSMCT16: case PSMZ16: halves[addr16(bp, bw, x, y, false)] = (uint16_t)v; break;
+        case PSMCT16S: case PSMZ16S: halves[addr16(bp, bw, x, y, true)] = (uint16_t)v; break;
+        case PSMT8: bytes[addr8(bp, bw, x, y)] = (uint8_t)v; break;
+        case PSMT4: {
+            uint32_t a = addr4(bp, bw, x, y);
+            uint8_t& b = bytes[a >> 1];
+            b = (a & 1) ? (uint8_t)((b & 0x0F) | ((v & 0xF) << 4)) : (uint8_t)((b & 0xF0) | (v & 0xF));
+            break;
+        }
+        case PSMT8H: { uint32_t& w = vram[addr32(bp, bw, x, y)]; w = (w & 0x00FFFFFFu) | (v << 24); break; }
+        case PSMT4HL: { uint32_t& w = vram[addr32(bp, bw, x, y)]; w = (w & 0xF0FFFFFFu) | ((v & 0xF) << 24); break; }
+        case PSMT4HH: { uint32_t& w = vram[addr32(bp, bw, x, y)]; w = (w & 0x0FFFFFFFu) | ((v & 0xF) << 28); break; }
+        default: vram[addr32(bp, bw, x, y)] = v; break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transfers (BITBLTBUF 0x50, TRXPOS 0x51, TRXREG 0x52, TRXDIR 0x53)
+
+void Gs::trx_start(uint32_t dir) {
+    uint64_t bb = reg[0x50], pos = reg[0x51], rr = reg[0x52];
+    uint32_t sbp = bb & 0x3FFF, sbw = (bb >> 16) & 0x3F, spsm = (bb >> 24) & 0x3F;
+    uint32_t dbp = (bb >> 32) & 0x3FFF, dbw = (bb >> 48) & 0x3F, dpsm = (bb >> 56) & 0x3F;
+    uint32_t ssax = pos & 0x7FF, ssay = (pos >> 16) & 0x7FF, dsax = (pos >> 32) & 0x7FF, dsay = (pos >> 48) & 0x7FF;
+    uint32_t w = rr & 0xFFF, h = (rr >> 32) & 0xFFF;
+    if (dir == 0) {   // host -> local: IMAGE data follows
+        trx = Trx{};
+        trx.active = w && h;
+        trx.bp = dbp; trx.bw = dbw; trx.psm = dpsm; trx.x0 = dsax; trx.y0 = dsay; trx.w = w; trx.h = h;
+    } else if (dir == 2) {   // local -> local (copy through a temporary so overlaps behave)
+        std::vector<uint32_t> tmp((size_t)w * h);
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) tmp[(size_t)y * w + x] = read_pixel(sbp, sbw, spsm, (ssax + x) & 2047, (ssay + y) & 2047);
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) write_pixel(dbp, dbw, dpsm, (dsax + x) & 2047, (dsay + y) & 2047, tmp[(size_t)y * w + x]);
+        local_copies++;
+    }
+    // dir 1 (local -> host) would need the data read back through the FIFO: not supported.
+}
+
+void Gs::trx_qword(const uint8_t* q) {
+    if (!trx.active) return;
+    uint32_t bpp = bits_per_pixel(trx.psm);
+    trx.pend.insert(trx.pend.end(), q, q + 16);
+    size_t bits = trx.pend.size() * 8, used = 0;
+    while (trx.active && used + bpp <= bits) {
+        uint32_t v = 0;
+        size_t byte = used / 8;
+        switch (bpp) {
+            case 32: std::memcpy(&v, &trx.pend[byte], 4); break;
+            case 24: v = trx.pend[byte] | (trx.pend[byte + 1] << 8) | (trx.pend[byte + 2] << 16); break;
+            case 16: v = trx.pend[byte] | (trx.pend[byte + 1] << 8); break;
+            case 8: v = trx.pend[byte]; break;
+            case 4: v = (trx.pend[byte] >> (used & 4)) & 0xF; break;
+        }
+        used += bpp;
+        write_pixel(trx.bp, trx.bw, trx.psm, (trx.x0 + trx.x) & 2047, (trx.y0 + trx.y) & 2047, v);
+        trx_pixels++;
+        if (++trx.x >= trx.w) { trx.x = 0; if (++trx.y >= trx.h) trx.active = false; }
+    }
+    trx.pend.erase(trx.pend.begin(), trx.pend.begin() + (long)(used / 8));
+}
+
+// ---------------------------------------------------------------------------
+// Rasterizer
+
+void Gs::vertex_kick(bool draw) {
+    Vertex v;
+    uint64_t xyz = reg[last_xyz_reg];
+    v.x = (int32_t)(xyz & 0xFFFF);
+    v.y = (int32_t)((xyz >> 16) & 0xFFFF);
+    uint64_t c = reg[0x01];
+    v.r = c & 0xFF; v.g = (c >> 8) & 0xFF; v.b = (c >> 16) & 0xFF; v.a = (c >> 24) & 0xFF;
+    uint32_t qbits = (uint32_t)(c >> 32), sbits = (uint32_t)reg[0x02], tbits = (uint32_t)(reg[0x02] >> 32);
+    std::memcpy(&v.q, &qbits, 4); std::memcpy(&v.s, &sbits, 4); std::memcpy(&v.t, &tbits, 4);
+    v.u = (float)(reg[0x03] & 0x3FFF) / 16.0f;
+    v.v = (float)((reg[0x03] >> 16) & 0x3FFF) / 16.0f;
+    uint32_t prim = (uint32_t)reg[0x00] & 0x7FF;
+    uint32_t type = prim & 7;
+    if (nverts < 3) verts[nverts++] = v;
+    else { verts[0] = verts[1]; verts[1] = verts[2]; verts[2] = v; }   // strips keep the last two
+    auto need = [&](uint32_t n) { return nverts >= n; };
+    switch (type) {
+        case 0: if (draw) draw_point(verts[0]); nverts = 0; break;
+        case 1: if (need(2)) { nverts = 0; } break;                     // lines: not drawn yet
+        case 2: if (need(2)) { verts[0] = verts[1]; nverts = 1; } break;
+        case 3: if (need(3)) { if (draw) draw_triangle(verts[0], verts[1], verts[2]); nverts = 0; } break;
+        case 4: if (need(3)) { if (draw) draw_triangle(verts[0], verts[1], verts[2]); nverts = 3; } break;
+        case 5:
+            if (nverts == 1) fan0 = verts[0];
+            if (need(3)) { if (draw) draw_triangle(fan0, verts[1], verts[2]); verts[1] = verts[2]; nverts = 2; verts[0] = fan0; }
+            break;
+        case 6: if (need(2)) { if (draw) draw_sprite(verts[0], verts[1]); nverts = 0; } break;
+        default: nverts = 0; break;
+    }
+}
+
+void Gs::prim_reset() { nverts = 0; }
+
+uint32_t Gs::sample_texture(float u, float v) const {
+    uint64_t tex0 = reg[ctx() ? 0x07 : 0x06];
+    uint32_t tbp = tex0 & 0x3FFF, tbw = (tex0 >> 14) & 0x3F, psm = (tex0 >> 20) & 0x3F;
+    uint32_t tw = 1u << ((tex0 >> 26) & 0xF), th = 1u << ((tex0 >> 30) & 0xF);
+    uint32_t cbp = (tex0 >> 37) & 0x3FFF, cpsm = (tex0 >> 51) & 0xF, csa = (tex0 >> 56) & 0x1F;
+    int iu = (int)std::floor(u), iv = (int)std::floor(v);
+    uint64_t clamp = reg[ctx() ? 0x09 : 0x08];
+    uint32_t wms = clamp & 3, wmt = (clamp >> 2) & 3;
+    auto wrap = [](int c, uint32_t size, uint32_t mode) -> uint32_t {
+        if (mode == 1 || mode == 3) return (uint32_t)std::min(std::max(c, 0), (int)size - 1);   // clamp (region clamp approximated)
+        return (uint32_t)c & (size - 1);
+    };
+    uint32_t x = wrap(iu, tw, wms), y = wrap(iv, th, wmt);
+    uint32_t t = read_pixel(tbp, tbw, psm, x, y);
+    uint64_t texa = reg[0x3B];
+    auto expand16 = [&](uint32_t c) {
+        uint32_t o = c16to32(c) & 0xFFFFFF;
+        uint32_t a = (c & 0x8000) ? (uint32_t)((texa >> 32) & 0xFF) : (uint32_t)(texa & 0xFF);
+        return o | (a << 24);
+    };
+    // CLUT in CSM1 layout, read straight from memory (the real GS caches it on TEX0 writes).
+    // 8-bit: 16x16 entries with bits 3 and 4 of the index swapped. 4-bit: 8x2 entries;
+    // CSA picks the 16-entry group.
+    bool four = psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
+    auto clut = [&](uint32_t idx) -> uint32_t {
+        uint32_t cx, cy;
+        if (four) { cx = (idx & 7) + (csa & 1) * 8; cy = ((idx >> 3) & 1) + ((csa >> 1) & 7) * 2; }
+        else { uint32_t i = (idx & 0xE7) | ((idx & 0x08) << 1) | ((idx & 0x10) >> 1); cx = i & 15; cy = i >> 4; }
+        if (cpsm == PSMCT32 || cpsm == PSMCT24) return read_pixel(cbp, 1, PSMCT32, cx, cy);
+        return expand16(read_pixel(cbp, 1, cpsm == PSMCT16S ? PSMCT16S : PSMCT16, cx, cy));
+    };
+    switch (psm) {
+        case PSMCT32: return t;
+        case PSMCT24: return (t & 0xFFFFFF) | ((uint32_t)(texa & 0xFF) << 24);
+        case PSMCT16: case PSMCT16S: return expand16(t);
+        case PSMT8: case PSMT8H: case PSMT4: case PSMT4HL: case PSMT4HH: return clut(t);
+        default: return t;
+    }
+}
+
+void Gs::put_pixel(int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    uint32_t c = ctx();
+    uint64_t sc = reg[c ? 0x41 : 0x40];
+    int scax0 = sc & 0x7FF, scax1 = (sc >> 16) & 0x7FF, scay0 = (sc >> 32) & 0x7FF, scay1 = (sc >> 48) & 0x7FF;
+    if (x < scax0 || x > scax1 || y < scay0 || y > scay1) return;
+    uint64_t test = reg[c ? 0x48 : 0x47];
+    if (test & 1) {   // alpha test
+        uint32_t atst = (test >> 1) & 7, aref = (test >> 4) & 0xFF, afail = (test >> 12) & 3;
+        bool pass = true;
+        switch (atst) {
+            case 0: pass = false; break;
+            case 1: pass = true; break;
+            case 2: pass = a < aref; break;
+            case 3: pass = a <= aref; break;
+            case 4: pass = a == aref; break;
+            case 5: pass = a >= aref; break;
+            case 6: pass = a > aref; break;
+            case 7: pass = a != aref; break;
+        }
+        if (!pass && afail != 1 && afail != 3) return;   // KEEP / ZB_ONLY: no colour write
+    }
+    uint64_t frame = reg[c ? 0x4D : 0x4C];
+    uint32_t fbp = (frame & 0x1FF) * 32, fbw = (frame >> 16) & 0x3F, psm = (frame >> 24) & 0x3F;
+    uint32_t fbmsk = (uint32_t)(frame >> 32);
+    uint32_t dst = read_pixel(fbp, fbw, psm, (uint32_t)x, (uint32_t)y);
+    if (psm == PSMCT16 || psm == PSMCT16S) dst = c16to32(dst);
+    uint32_t prim = (uint32_t)reg[0x00];
+    if (prim & 0x40) {   // ABE: ((A - B) * C >> 7) + D
+        uint64_t al = reg[c ? 0x43 : 0x42];
+        uint32_t sa = al & 3, sb = (al >> 2) & 3, sc2 = (al >> 4) & 3, sd = (al >> 6) & 3, fix = (al >> 32) & 0xFF;
+        int cs[3] = {(int)r, (int)g, (int)b}, cd[3] = {(int)(dst & 0xFF), (int)((dst >> 8) & 0xFF), (int)((dst >> 16) & 0xFF)};
+        int alpha = sc2 == 0 ? (int)a : sc2 == 1 ? (int)(dst >> 24) : (int)fix;
+        int out[3];
+        for (int k = 0; k < 3; k++) {
+            int A = sa == 0 ? cs[k] : sa == 1 ? cd[k] : 0;
+            int B = sb == 0 ? cs[k] : sb == 1 ? cd[k] : 0;
+            int D = sd == 0 ? cs[k] : sd == 1 ? cd[k] : 0;
+            out[k] = std::min(std::max(((A - B) * alpha >> 7) + D, 0), 255);
+        }
+        r = out[0]; g = out[1]; b = out[2];
+    }
+    uint32_t col = r | (g << 8) | (b << 16) | (std::min(a, 255u) << 24);
+    col = (col & ~fbmsk) | (dst & fbmsk);
+    if (psm == PSMCT16 || psm == PSMCT16S) col = c32to16(col);
+    write_pixel(fbp, fbw, psm, (uint32_t)x, (uint32_t)y, col);
+    pixels_drawn++;
+}
+
+void Gs::shade(int x, int y, float r, float g, float b, float a, float u, float v) {
+    uint32_t prim = (uint32_t)reg[0x00];
+    uint32_t R = (uint32_t)std::max(0.0f, r), G = (uint32_t)std::max(0.0f, g), B = (uint32_t)std::max(0.0f, b), A = (uint32_t)std::max(0.0f, a);
+    if (prim & 0x10) {   // TME
+        uint32_t t = sample_texture(u, v);
+        uint64_t tex0 = reg[ctx() ? 0x07 : 0x06];
+        uint32_t tfx = (tex0 >> 35) & 3, tcc = (tex0 >> 34) & 1;
+        uint32_t tr = t & 0xFF, tg = (t >> 8) & 0xFF, tb = (t >> 16) & 0xFF, ta = t >> 24;
+        switch (tfx) {
+            case 0: R = std::min(tr * R >> 7, 255u); G = std::min(tg * G >> 7, 255u); B = std::min(tb * B >> 7, 255u); if (tcc) A = std::min(ta * A >> 7, 255u); break;
+            case 1: R = tr; G = tg; B = tb; if (tcc) A = ta; break;
+            default: R = std::min((tr * R >> 7) + A, 255u); G = std::min((tg * G >> 7) + A, 255u); B = std::min((tb * B >> 7) + A, 255u); if (tcc) A = tfx == 2 ? std::min(ta + A, 255u) : ta; break;
+        }
+    }
+    put_pixel(x, y, R, G, B, A);
+}
+
+void Gs::tex_coords(const Vertex& v, float& u, float& t) const {
+    uint32_t prim = (uint32_t)reg[0x00];
+    if (prim & 0x100) { u = v.u; t = v.v; return; }   // FST: UV
+    uint64_t tex0 = reg[ctx() ? 0x07 : 0x06];
+    float tw = (float)(1u << ((tex0 >> 26) & 0xF)), th = (float)(1u << ((tex0 >> 30) & 0xF));
+    float q = v.q != 0.0f ? v.q : 1.0f;
+    u = v.s / q * tw; t = v.t / q * th;
+}
+
+void Gs::draw_point(const Vertex& v) {
+    uint64_t of = reg[ctx() ? 0x19 : 0x18];
+    int x = (v.x - (int)(of & 0xFFFF)) >> 4, y = (v.y - (int)((of >> 32) & 0xFFFF)) >> 4;
+    float u, t;
+    tex_coords(v, u, t);
+    shade(x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t);
+}
+
+void Gs::draw_sprite(const Vertex& a, const Vertex& b) {
+    sprites_drawn++;
+    uint64_t of = reg[ctx() ? 0x19 : 0x18];
+    int ox = (int)(of & 0xFFFF), oy = (int)((of >> 32) & 0xFFFF);
+    int x0 = a.x - ox, y0 = a.y - oy, x1 = b.x - ox, y1 = b.y - oy;   // 12.4 window coordinates
+    float u0, v0, u1, v1;
+    tex_coords(a, u0, v0);
+    tex_coords(b, u1, v1);
+    if (x0 > x1) { std::swap(x0, x1); std::swap(u0, u1); }
+    if (y0 > y1) { std::swap(y0, y1); std::swap(v0, v1); }
+    int px0 = (x0 + 15) >> 4, px1 = (x1 + 15) >> 4, py0 = (y0 + 15) >> 4, py1 = (y1 + 15) >> 4;   // [start, end)
+    px0 = std::max(px0, 0); py0 = std::max(py0, 0); px1 = std::min(px1, 2048); py1 = std::min(py1, 2048);
+    float dx = (float)(x1 - x0) / 16.0f, dy = (float)(y1 - y0) / 16.0f;
+    for (int y = py0; y < py1; y++) {
+        float fy = dy > 0 ? ((float)y - y0 / 16.0f) / dy : 0.0f;
+        for (int x = px0; x < px1; x++) {
+            float fx = dx > 0 ? ((float)x - x0 / 16.0f) / dx : 0.0f;
+            shade(x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
+        }
+    }
+}
+
+void Gs::draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c) {
+    triangles_drawn++;
+    uint64_t of = reg[ctx() ? 0x19 : 0x18];
+    float ox = (float)(of & 0xFFFF) / 16.0f, oy = (float)((of >> 32) & 0xFFFF) / 16.0f;
+    const Vertex* v[3] = {&a, &b, &c};
+    float X[3], Y[3], U[3], T[3];
+    for (int i = 0; i < 3; i++) { X[i] = v[i]->x / 16.0f - ox; Y[i] = v[i]->y / 16.0f - oy; tex_coords(*v[i], U[i], T[i]); }
+    float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+    if (std::fabs(area) < 1e-6f) return;
+    int minx = std::max(0, (int)std::floor(std::min({X[0], X[1], X[2]}))), maxx = std::min(2047, (int)std::ceil(std::max({X[0], X[1], X[2]})));
+    int miny = std::max(0, (int)std::floor(std::min({Y[0], Y[1], Y[2]}))), maxy = std::min(2047, (int)std::ceil(std::max({Y[0], Y[1], Y[2]})));
+    bool gouraud = (reg[0x00] & 0x08) != 0;
+    for (int y = miny; y <= maxy; y++) {
+        for (int x = minx; x <= maxx; x++) {
+            float px = x + 0.5f, py = y + 0.5f;   // sample at pixel centre (approximation of the GS rules)
+            float w0 = ((X[1] - px) * (Y[2] - py) - (X[2] - px) * (Y[1] - py)) / area;
+            float w1 = ((X[2] - px) * (Y[0] - py) - (X[0] - px) * (Y[2] - py)) / area;
+            float w2 = 1.0f - w0 - w1;
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            float r, g, bb, al;
+            if (gouraud) {
+                r = w0 * a.r + w1 * b.r + w2 * c.r; g = w0 * a.g + w1 * b.g + w2 * c.g;
+                bb = w0 * a.b + w1 * b.b + w2 * c.b; al = w0 * a.a + w1 * b.a + w2 * c.a;
+            } else { r = (float)c.r; g = (float)c.g; bb = (float)c.b; al = (float)c.a; }
+            shade(x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output
+
+namespace {
+uint32_t crc_table[256];
+uint32_t crc32(const uint8_t* d, size_t n, uint32_t c = 0) {
+    if (!crc_table[1])
+        for (uint32_t i = 0; i < 256; i++) { uint32_t k = i; for (int j = 0; j < 8; j++) k = (k & 1) ? 0xEDB88320u ^ (k >> 1) : k >> 1; crc_table[i] = k; }
+    c = ~c;
+    for (size_t i = 0; i < n; i++) c = crc_table[(c ^ d[i]) & 0xFF] ^ (c >> 8);
+    return ~c;
+}
+void put_be32(std::vector<uint8_t>& v, uint32_t x) { for (int i = 3; i >= 0; i--) v.push_back((uint8_t)(x >> (i * 8))); }
+void chunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_t>& data) {
+    put_be32(out, (uint32_t)data.size());
+    std::vector<uint8_t> td(type, type + 4);
+    td.insert(td.end(), data.begin(), data.end());
+    out.insert(out.end(), td.begin(), td.end());
+    put_be32(out, crc32(td.data(), td.size()));
+}
+}  // namespace
+
+// RGB PNG with stored (uncompressed) deflate blocks.
+bool write_png(const std::string& path, uint32_t w, uint32_t h, const std::vector<uint8_t>& rgb) {
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t)(w * 3 + 1) * h);
+    for (uint32_t y = 0; y < h; y++) { raw.push_back(0); raw.insert(raw.end(), rgb.begin() + (size_t)y * w * 3, rgb.begin() + (size_t)(y + 1) * w * 3); }
+    std::vector<uint8_t> z = {0x78, 0x01};
+    for (size_t off = 0; off < raw.size() || off == 0; off += 65535) {
+        size_t n = std::min<size_t>(65535, raw.size() - off);
+        z.push_back(off + n >= raw.size() ? 1 : 0);
+        z.push_back((uint8_t)n); z.push_back((uint8_t)(n >> 8)); z.push_back((uint8_t)~n); z.push_back((uint8_t)(~n >> 8));
+        z.insert(z.end(), raw.begin() + (long)off, raw.begin() + (long)(off + n));
+        if (raw.empty()) break;
+    }
+    uint32_t s1 = 1, s2 = 0;
+    for (uint8_t b : raw) { s1 = (s1 + b) % 65521; s2 = (s2 + s1) % 65521; }
+    put_be32(z, (s2 << 16) | s1);
+    std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::vector<uint8_t> ihdr;
+    put_be32(ihdr, w); put_be32(ihdr, h);
+    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+    chunk(out, "IHDR", ihdr);
+    chunk(out, "IDAT", z);
+    chunk(out, "IEND", {});
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(out.data(), 1, out.size(), f);
+    std::fclose(f);
+    return true;
+}
+
+// The frame the display circuits show: read circuit 1 (or 2) through DISPFB/DISPLAY.
+bool Gs::screenshot(const std::string& path) const {
+    bool en1 = priv[0] & 1;
+    uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];
+    uint32_t fbp = (dispfb & 0x1FF) * 32, fbw = (dispfb >> 9) & 0x3F, psm = (dispfb >> 15) & 0x1F;
+    uint32_t dbx = (dispfb >> 32) & 0x7FF, dby = (dispfb >> 43) & 0x7FF;
+    uint32_t magh = ((display >> 23) & 0xF) + 1, dw = ((display >> 32) & 0xFFF) + 1, dh = ((display >> 44) & 0x7FF) + 1;
+    uint32_t w = std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640)), h = std::max(1u, std::min(dh, 1024u));
+    std::vector<uint8_t> rgb((size_t)w * h * 3);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t c = read_pixel(fbp, fbw, psm == 0x02 || psm == 0x0A ? psm : (psm == 1 ? 1 : 0), dbx + x, dby + y);
+            if (psm == 0x02 || psm == 0x0A) c = c16to32(c);
+            uint8_t* p = &rgb[((size_t)y * w + x) * 3];
+            p[0] = c & 0xFF; p[1] = (c >> 8) & 0xFF; p[2] = (c >> 16) & 0xFF;
+        }
+    return write_png(path, w, h, rgb);
+}
+
+// All 4 MB viewed as a 1024 x 1024 PSMCT32 buffer (debugging: where things are).
+bool Gs::vram_png(const std::string& path) const {
+    const uint32_t w = 1024, h = 1024;
+    std::vector<uint8_t> rgb((size_t)w * h * 3);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t c = read_pixel(0, 16, PSMCT32, x, y);
+            uint8_t* p = &rgb[((size_t)y * w + x) * 3];
+            p[0] = c & 0xFF; p[1] = (c >> 8) & 0xFF; p[2] = (c >> 16) & 0xFF;
+        }
+    return write_png(path, w, h, rgb);
+}

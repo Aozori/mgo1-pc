@@ -90,3 +90,43 @@
 # --- HostJoin screen: join game and connect to the host (menu module; unloaded during a match)
 0036DBA0 HostJoin_SendJoin f               # KMsg_Req_4320_JoinGame(ctx, gameId=this+0x58, password=this+0x4C)
 0036D9F0 HostJoin_ConnectToHost f          # WAN addr/port, or LAN addr/port if host WAN IP == own public IP (cfg+0x288); NetPeer_Create(ip, port, 4, {type 2|3, u32 playerId}, 5)
+# --- netcnfif (network configuration service, RPC 0x80001101) ---
+00605F88 sceNetcnfifInit_maybe f            # fn 11: starts SceNetcnfifCallbackThread
+00606050 sceNetcnfifEnd_maybe f             # fn 15
+006061D0 sceNetcnfifGetCount f              # fn 0
+00606238 sceNetcnfifGetList f               # fn 1
+006062C8 sceNetcnfifLoadEntry f             # fn 2
+00606728 sceNetcnfifAddEntry f              # fn 3
+006067B0 sceNetcnfifEditEntry f             # fn 4
+00606850 sceNetcnfifDeleteEntry f           # fn 5
+006068D0 sceNetcnfifSetLatestEntry f        # fn 6
+00606950 sceNetcnfifDeleteAll f             # fn 7
+006069A8 sceNetcnfifCheckCapacity f         # fn 8
+00606A00 sceNetcnfifCheckAdditionalAT f     # fn 9
+00606A58 sceNetcnfifCheckSpecialProvider f  # fn 10
+00606AE0 sceNetcnfifGetAddr f               # fn 100
+00606B18 sceNetcnfifAllocWorkarea f         # fn 101
+00606B58 sceNetcnfifFreeWorkarea f          # fn 102
+00606B90 sceNetcnfifSetEnv f                # fn 103
+00606C20 sceNetcnfif_CallbackServer f       # EE RPC server 0x80001101 (IOP callbacks fn 12/13/14)
+006072C0 sceNetcnfif_CallAsync f            # no-wait call, end callback 0x006071E0 signals a semaphore
+00607350 sceNetcnfifSync f                  # (0 wait / 1 poll)
+# --- libmc2 (memory card filesystem on the EE) ---
+00599548 sceMc2GetInfoAsync f
+005991B8 sceMc2CreateSocket f               # (dbc params {2, port 2/3, slot 0}, work) -> socket
+005992C8 sceMc2_FindSocket_maybe f          # sceDbcFindSocket(type 2, port, slot)
+0059A448 sceMc2_basic_thread f              # runs queued requests: 2 GetInfo, 3..0x21
+0059BBD0 sceMc2_GetInfoImpl f               # detect, superblock, FAT, root "." / ".."
+005A0E40 mc2raw_GetSpec f                   # dbc op 3
+005A1018 mc2raw_Detect f                    # dbc op 4
+005A1128 mc2raw_Reset f                     # dbc op 13
+005A1570 mc2raw_ReadPages f                 # dbc op 1
+005A1758 mc2raw_WritePages f                # dbc op 2
+005A18F0 mc2raw_Erase f                     # dbc op 11
+005A1B78 mc2raw_BulkRead f                  # dbc op 17
+005A1F98 mc2raw_OpenSocket f                # sceDbcCreateSocket "MC2SOCKET", rbuf 0x00662B80 / 0x00662C00
+# --- game memory-card manager / network config ---
+00384480 McMgr_Get f                        # struct 0x00645640: +2 busy, +4 port index, +0x22 socket ids
+00385F6C McMgr_OpenSockets f                # find / create card sockets on SIO2 ports 2 and 3
+003845DC McMgr_PollInfo f
+00371AB0 NetConf_State0 f
