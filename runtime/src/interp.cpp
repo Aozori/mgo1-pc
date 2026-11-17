@@ -1,9 +1,12 @@
 // EE (R5900) interpreter: one instruction per call. Reference implementation for
 // the future static recompiler; unimplemented instructions halt with a report.
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
+#include "devices.h"
 #include "emu.h"
 #include "kernel.h"
 
@@ -131,6 +134,29 @@ void exec_mmi(Emu& e, Ins i, uint32_t pc) {
             switch (i.sa()) {
                 case 0: setw32(r, 0, w32(lo, 0)); setw32(r, 1, w32(hi, 0)); setw32(r, 2, w32(lo, 2)); setw32(r, 3, w32(hi, 2)); break;
                 case 1: setw32(r, 0, w32(lo, 1)); setw32(r, 1, w32(hi, 1)); setw32(r, 2, w32(lo, 3)); setw32(r, 3, w32(hi, 3)); break;
+                case 2: {  // SLW: (HI.w:LO.w) saturated to 32 bits, sign-extended to 64
+                    for (int k = 0; k < 2; k++) {
+                        int64_t v = (int64_t)(((uint64_t)w32(hi, 2 * k) << 32) | w32(lo, 2 * k));
+                        v = std::min<int64_t>(std::max<int64_t>(v, INT32_MIN), INT32_MAX);
+                        if (k == 0) r.lo = (uint64_t)v; else r.hi = (uint64_t)v;
+                    }
+                    break;
+                }
+                case 3: {  // LH: low halfword of each LO/HI word
+                    const u128* src[8] = {&lo, &lo, &hi, &hi, &lo, &lo, &hi, &hi};
+                    const int lane[8] = {0, 1, 0, 1, 2, 3, 2, 3};
+                    for (int k = 0; k < 8; k++) seth16(r, k, (uint16_t)w32(*src[k], lane[k]));
+                    break;
+                }
+                case 4: {  // SH: each LO/HI word saturated to 16 bits
+                    const u128* src[8] = {&lo, &lo, &hi, &hi, &lo, &lo, &hi, &hi};
+                    const int lane[8] = {0, 1, 0, 1, 2, 3, 2, 3};
+                    for (int k = 0; k < 8; k++) {
+                        int32_t v = (int32_t)w32(*src[k], lane[k]);
+                        seth16(r, k, (uint16_t)(int16_t)std::min(std::max(v, -32768), 32767));
+                    }
+                    break;
+                }
                 default: unimpl(e, pc, i.w, "PMFHL.fmt"); return;
             }
             rd = r;
@@ -164,6 +190,26 @@ void exec_mmi(Emu& e, Ins i, uint32_t pc) {
                 case 0x13: setw32(r, 0, w32(rt, 0)); setw32(r, 1, w32(rt, 2)); setw32(r, 2, w32(rs, 0)); setw32(r, 3, w32(rs, 2)); break;  // PPACW
                 case 0x16: for (int k = 0; k < 4; k++) { seth16(r, 2 * k, h16(rt, k)); seth16(r, 2 * k + 1, h16(rs, k)); } break;  // PEXTLH
                 case 0x1A: for (int k = 0; k < 8; k++) { setb8(r, 2 * k, b8(rt, k)); setb8(r, 2 * k + 1, b8(rs, k)); } break;     // PEXTLB
+                case 0x06: for (int k = 0; k < 8; k++) seth16(r, k, (int16_t)h16(rs, k) > (int16_t)h16(rt, k) ? 0xFFFF : 0); break;  // PCGTH
+                case 0x07: for (int k = 0; k < 8; k++) seth16(r, k, (int16_t)h16(rs, k) > (int16_t)h16(rt, k) ? h16(rs, k) : h16(rt, k)); break;  // PMAXH
+                case 0x0A: for (int k = 0; k < 16; k++) setb8(r, k, (int8_t)b8(rs, k) > (int8_t)b8(rt, k) ? 0xFF : 0); break;  // PCGTB
+                case 0x10: case 0x11: for (int k = 0; k < 4; k++) {   // PADDSW / PSUBSW
+                    int64_t v = i.sa() == 0x10 ? (int64_t)(int32_t)w32(rs, k) + (int32_t)w32(rt, k) : (int64_t)(int32_t)w32(rs, k) - (int32_t)w32(rt, k);
+                    setw32(r, k, (uint32_t)(int32_t)std::min<int64_t>(std::max<int64_t>(v, INT32_MIN), INT32_MAX)); } break;
+                case 0x14: case 0x15: for (int k = 0; k < 8; k++) {   // PADDSH / PSUBSH
+                    int v = i.sa() == 0x14 ? (int16_t)h16(rs, k) + (int16_t)h16(rt, k) : (int16_t)h16(rs, k) - (int16_t)h16(rt, k);
+                    seth16(r, k, (uint16_t)(int16_t)std::min(std::max(v, -32768), 32767)); } break;
+                case 0x17: for (int k = 0; k < 4; k++) { seth16(r, k, h16(rt, 2 * k)); seth16(r, 4 + k, h16(rs, 2 * k)); } break;  // PPACH
+                case 0x18: case 0x19: for (int k = 0; k < 16; k++) {  // PADDSB / PSUBSB
+                    int v = i.sa() == 0x18 ? (int8_t)b8(rs, k) + (int8_t)b8(rt, k) : (int8_t)b8(rs, k) - (int8_t)b8(rt, k);
+                    setb8(r, k, (uint8_t)(int8_t)std::min(std::max(v, -128), 127)); } break;
+                case 0x1B: for (int k = 0; k < 8; k++) { setb8(r, k, b8(rt, 2 * k)); setb8(r, 8 + k, b8(rs, 2 * k)); } break;  // PPACB
+                case 0x1E: for (int k = 0; k < 4; k++) {   // PEXT5: 1-5-5-5 -> 8-8-8-8
+                    uint32_t v = w32(rt, k);
+                    setw32(r, k, ((v & 0x1F) << 3) | (((v >> 5) & 0x1F) << 11) | (((v >> 10) & 0x1F) << 19) | (((v >> 15) & 1) << 31)); } break;
+                case 0x1F: for (int k = 0; k < 4; k++) {   // PPAC5: 8-8-8-8 -> 1-5-5-5
+                    uint32_t v = w32(rt, k);
+                    setw32(r, k, ((v >> 3) & 0x1F) | (((v >> 11) & 0x1F) << 5) | (((v >> 19) & 0x1F) << 10) | (((v >> 31) & 1) << 15)); } break;
                 default: unimpl(e, pc, i.w, "MMI0"); return;
             }
             rd = r;
@@ -187,6 +233,14 @@ void exec_mmi(Emu& e, Ins i, uint32_t pc) {
                     std::memcpy(&r.lo, buf + sh, 8); std::memcpy(&r.hi, buf + sh + 8, 8);
                     break;
                 }
+                case 0x04: for (int k = 0; k < 8; k++) seth16(r, k, (uint16_t)(k < 4 ? h16(rs, k) - h16(rt, k) : h16(rs, k) + h16(rt, k))); break;  // PADSBH
+                case 0x05: for (int k = 0; k < 8; k++) { int v = (int16_t)h16(rt, k); seth16(r, k, (uint16_t)(v == -32768 ? 32767 : (v < 0 ? -v : v))); } break;  // PABSH
+                case 0x06: for (int k = 0; k < 8; k++) seth16(r, k, h16(rs, k) == h16(rt, k) ? 0xFFFF : 0); break;  // PCEQH
+                case 0x07: for (int k = 0; k < 8; k++) seth16(r, k, (int16_t)h16(rs, k) < (int16_t)h16(rt, k) ? h16(rs, k) : h16(rt, k)); break;  // PMINH
+                case 0x14: for (int k = 0; k < 8; k++) seth16(r, k, (uint16_t)std::min(h16(rs, k) + h16(rt, k), 0xFFFF)); break;  // PADDUH
+                case 0x15: for (int k = 0; k < 8; k++) seth16(r, k, (uint16_t)std::max(h16(rs, k) - h16(rt, k), 0)); break;      // PSUBUH
+                case 0x18: for (int k = 0; k < 16; k++) setb8(r, k, (uint8_t)std::min(b8(rs, k) + b8(rt, k), 0xFF)); break;     // PADDUB
+                case 0x19: for (int k = 0; k < 16; k++) setb8(r, k, (uint8_t)std::max(b8(rs, k) - b8(rt, k), 0)); break;        // PSUBUB
                 default: unimpl(e, pc, i.w, "MMI1"); return;
             }
             rd = r;
@@ -205,6 +259,69 @@ void exec_mmi(Emu& e, Ins i, uint32_t pc) {
                 case 0x13: r.lo = rs.lo ^ rt.lo; r.hi = rs.hi ^ rt.hi; break;   // PXOR
                 case 0x1E: setw32(r, 0, w32(rt, 2)); setw32(r, 1, w32(rt, 1)); setw32(r, 2, w32(rt, 0)); setw32(r, 3, w32(rt, 3)); break;  // PEXEW
                 case 0x1F: setw32(r, 0, w32(rt, 1)); setw32(r, 1, w32(rt, 2)); setw32(r, 2, w32(rt, 0)); setw32(r, 3, w32(rt, 3)); break;  // PROT3W
+                case 0x1A: { const int m[8] = {2, 1, 0, 3, 6, 5, 4, 7}; for (int k = 0; k < 8; k++) seth16(r, k, h16(rt, m[k])); break; }  // PEXEH
+                case 0x1B: { const int m[8] = {3, 2, 1, 0, 7, 6, 5, 4}; for (int k = 0; k < 8; k++) seth16(r, k, h16(rt, m[k])); break; }  // PREVH
+                case 0x1C: case 0x10: case 0x14:   // PMULTH / PMADDH / PMSUBH: 8 signed 16x16 products into LO/HI words
+                case 0x11: case 0x15: {            // PHMADH / PHMSBH: pairwise sums / differences
+                    u128 hi{c.hi, c.hi1}, lo{c.lo, c.lo1};
+                    int32_t p[8];
+                    for (int k = 0; k < 8; k++) p[k] = (int32_t)(int16_t)h16(rs, k) * (int16_t)h16(rt, k);
+                    // Product k goes to LO.w0, LO.w1, HI.w0, HI.w1, LO.w2, LO.w3, HI.w2, HI.w3.
+                    u128* dst[8] = {&lo, &lo, &hi, &hi, &lo, &lo, &hi, &hi};
+                    const int lane[8] = {0, 1, 0, 1, 2, 3, 2, 3};
+                    uint32_t sa = i.sa();
+                    if (sa == 0x11 || sa == 0x15) {
+                        for (int k = 0; k < 8; k += 2) {
+                            int32_t v = sa == 0x11 ? p[k + 1] + p[k] : p[k + 1] - p[k];
+                            setw32(*dst[k], lane[k], (uint32_t)v);
+                        }
+                    } else {
+                        for (int k = 0; k < 8; k++) {
+                            int32_t old = (int32_t)w32(*dst[k], lane[k]);
+                            int32_t v = sa == 0x1C ? p[k] : sa == 0x10 ? old + p[k] : old - p[k];
+                            setw32(*dst[k], lane[k], (uint32_t)v);
+                        }
+                    }
+                    c.hi = hi.lo; c.hi1 = hi.hi; c.lo = lo.lo; c.lo1 = lo.hi;
+                    setw32(r, 0, w32(lo, 0)); setw32(r, 1, w32(hi, 0)); setw32(r, 2, w32(lo, 2)); setw32(r, 3, w32(hi, 2));
+                    break;
+                }
+                case 0x0C: case 0x00: case 0x04: {   // PMULTW / PMADDW / PMSUBW: signed 32x32 -> 64 on words 0 and 2
+                    uint64_t* plo[2] = {&c.lo, &c.lo1};
+                    uint64_t* phi[2] = {&c.hi, &c.hi1};
+                    for (int k = 0; k < 2; k++) {
+                        int64_t prod = (int64_t)(int32_t)w32(rs, 2 * k) * (int32_t)w32(rt, 2 * k);
+                        int64_t acc = (int64_t)(((uint64_t)(uint32_t)*phi[k] << 32) | (uint32_t)*plo[k]);
+                        int64_t v = i.sa() == 0x0C ? prod : i.sa() == 0x00 ? acc + prod : acc - prod;
+                        *plo[k] = sx32((uint32_t)v);
+                        *phi[k] = sx32((uint32_t)((uint64_t)v >> 32));
+                        if (k == 0) r.lo = (uint64_t)v; else r.hi = (uint64_t)v;
+                    }
+                    break;
+                }
+                case 0x0D: {   // PDIVW: words 0 and 2, signed
+                    uint64_t* plo[2] = {&c.lo, &c.lo1};
+                    uint64_t* phi[2] = {&c.hi, &c.hi1};
+                    for (int k = 0; k < 2; k++) {
+                        int32_t a = (int32_t)w32(rs, 2 * k), b = (int32_t)w32(rt, 2 * k);
+                        if (b == 0) { *plo[k] = a < 0 ? 1 : (uint64_t)-1; *phi[k] = sx32((uint32_t)a); }
+                        else if (a == INT32_MIN && b == -1) { *plo[k] = sx32((uint32_t)a); *phi[k] = 0; }
+                        else { *plo[k] = sx32((uint32_t)(a / b)); *phi[k] = sx32((uint32_t)(a % b)); }
+                    }
+                    return;
+                }
+                case 0x1D: {   // PDIVBW: 4 words of rs / halfword 0 of rt
+                    u128 hi{c.hi, c.hi1}, lo{c.lo, c.lo1};
+                    int32_t b = (int16_t)h16(rt, 0);
+                    for (int k = 0; k < 4; k++) {
+                        int32_t a = (int32_t)w32(rs, k);
+                        if (b == 0) { setw32(lo, k, a < 0 ? 1u : ~0u); setw32(hi, k, (uint32_t)a); }
+                        else if (a == INT32_MIN && b == -1) { setw32(lo, k, (uint32_t)a); setw32(hi, k, 0); }
+                        else { setw32(lo, k, (uint32_t)(a / b)); setw32(hi, k, (uint32_t)(int32_t)(int16_t)(a % b)); }
+                    }
+                    c.hi = hi.lo; c.hi1 = hi.hi; c.lo = lo.lo; c.lo1 = lo.hi;
+                    return;
+                }
                 default: unimpl(e, pc, i.w, "MMI2"); return;
             }
             rd = r;
@@ -221,6 +338,29 @@ void exec_mmi(Emu& e, Ins i, uint32_t pc) {
                 case 0x13: r.lo = ~(rs.lo | rt.lo); r.hi = ~(rs.hi | rt.hi); break;  // PNOR
                 case 0x1B: for (int k = 0; k < 4; k++) { seth16(r, k, h16(rt, 0)); seth16(r, 4 + k, h16(rt, 4)); } break;  // PCPYH
                 case 0x1E: setw32(r, 0, w32(rt, 0)); setw32(r, 1, w32(rt, 2)); setw32(r, 2, w32(rt, 1)); setw32(r, 3, w32(rt, 3)); break;  // PEXCW
+                case 0x00: case 0x0C: {   // PMADDUW / PMULTUW: unsigned 32x32 -> 64 on words 0 and 2
+                    uint64_t* plo[2] = {&c.lo, &c.lo1};
+                    uint64_t* phi[2] = {&c.hi, &c.hi1};
+                    for (int k = 0; k < 2; k++) {
+                        uint64_t v = (uint64_t)w32(rs, 2 * k) * w32(rt, 2 * k);
+                        if (i.sa() == 0x00) v += ((uint64_t)(uint32_t)*phi[k] << 32) | (uint32_t)*plo[k];
+                        *plo[k] = sx32((uint32_t)v);
+                        *phi[k] = sx32((uint32_t)(v >> 32));
+                        if (k == 0) r.lo = v; else r.hi = v;
+                    }
+                    break;
+                }
+                case 0x0D: {   // PDIVUW: words 0 and 2, unsigned
+                    uint64_t* plo[2] = {&c.lo, &c.lo1};
+                    uint64_t* phi[2] = {&c.hi, &c.hi1};
+                    for (int k = 0; k < 2; k++) {
+                        uint32_t a = w32(rs, 2 * k), b = w32(rt, 2 * k);
+                        if (b == 0) { *plo[k] = (uint64_t)-1; *phi[k] = sx32(a); }
+                        else { *plo[k] = sx32(a / b); *phi[k] = sx32(a % b); }
+                    }
+                    return;
+                }
+                case 0x1A: { const int m[8] = {0, 2, 1, 3, 4, 6, 5, 7}; for (int k = 0; k < 8; k++) seth16(r, k, h16(rt, m[k])); break; }  // PEXCH
                 default: unimpl(e, pc, i.w, "MMI3"); return;
             }
             rd = r;
@@ -460,6 +600,10 @@ void ee_step(Emu& e) {
                     case 0x01: case 0x02: case 0x06: case 0x08: break;  // TLB ops: ignore
                     default: unimpl(e, pc, i.w, "COP0.CO"); break;
                 }
+            } else if (rs == 0x08) {  // BC0F/BC0T/BC0FL/BC0TL: CPCOND0 = every DMA channel enabled in D_PCR has finished
+                bool cond = e.dev ? (((~e.dev->d_pcr | e.dev->d_stat) & 0x3FF) == 0x3FF) : true;
+                bool want = (rt & 1) != 0;
+                branch(c, cond == want, pc, i.simm(), (rt & 2) != 0);
             } else {
                 unimpl(e, pc, i.w, "COP0");
             }

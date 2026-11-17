@@ -26,7 +26,7 @@
 # --- file system
 00100950 FileTable_OpenAll f               # opens each archive by device: 0=cdrom0 1=pfs0 2=host0
 001008E0 Path_ToUpper_maybe f
-0017DB48 File_Open_maybe f
+0017DB48 JSif_Open f                        # jsifman stream sub 6: (path) -> disc LSN in status block +0x10 (FileTable_OpenAll)
 00229B10 g_FileTable l                     # 24-byte entries: name[4], fd, u8 device, u8 disc
 00229BF0 g_CurrentDisc_maybe l
 002C5DD8 g_FileNameVariant l               # index into name[] (clamped to 3)
@@ -395,3 +395,45 @@
 00182090 sceGsSyncPath f                     # waits VIF1/GIF DMA idle, VIF1_STAT & GIF_STAT idle, VU1 stopped; prints a register dump on timeout
 00183040 sceDmaSend_maybe f
 00182D10 sceDmaGetChan_maybe f              # (channel) -> channel register base
+# --- jsifman (Konami EE<->IOP library, user SIF commands; IOP side lives in MODNCD.IPK) ---
+0017DF80 JSif_Init f                        # sceSifInitRpc + command-handler mask (0x0023C8D0) cleared
+0017E0C0 JSif_InitControl f                 # registers command 0 handler (JSif_Cmd0Handler)
+0017DFE0 JSif_Cmd0Handler f                 # control: type 1 = ping (echo), 0 = reply match, 2 = IOP printf ("IOP:%s")
+0017DC30 JSif_AddCmdHandler f               # (cmd, handler, data): sceSifAddCmdHandler, mask |= 1<<cmd, SET_SREG(8, mask) to the IOP
+0017DCE8 JSif_SendCmd f                     # (cmd, sub, data, size, ...): sceSifSendCmd with sub in the header's opt word
+0017DDC8 JSif_iSendCmd f                    # interrupt-context variant
+0017D6E8 JSif_StreamInit f                  # status block S = 0x2028DB80; waits IOP sreg 8 bit 2; sub 8 (init)
+0017D638 JSif_StreamCmd1Handler f           # IOP cmd 1, opt = (slot<<16)|1: slot callback(record, arg), then sub 2 (continue)
+0017D7B8 JSif_StreamBusy f                  # S[0] | every slot's busy word (+0x14)
+0017D7F0 JSif_SlotBusy f
+0017D830 JSif_StreamRead f                  # (slot, dest, lsn, size, callback, chunk, arg): sub 1, flag 1
+0017D8D8 JSif_StreamRead0 f                 # same, flag 0
+0017D998 JSif_StreamCancel f                # (slot): sub 4
+0017DA50 JSif_StreamSub3 f
+0017DAA8 JSif_ReadClock f                   # sub 5 -> sceCdCLOCK (BCD) in S+0x10; status bit 7 = error
+0017DBD0 JSif_StreamReset_maybe f           # sub 0xB
+0017D590 DelayHsync f                       # (hsyncs): SetAlarm + SleepThread loop (SDK-patched alarm syscalls)
+0017D2C0 EventFlag_WaitTimeout_maybe f      # (flag, bits, mode, timeout hsyncs) -> -1 timeout
+0017D4A8 EventFlag_iSet_maybe f
+# --- Konami sound driver interface (IOP driver mirrors state; EE queues commands) ---
+00180A48 Snd_Init f                         # status block 0x2023DA80 (0x40C), command ring 0x2028DD80 (256 x 16 bytes), jsifman cmd 1 sub 0
+00180BE0 Snd_QueueCmd f                     # (cmd, a, b, c) into the ring
+00180C98 Snd_Command f                      # cmd >> 24: 0x4C bank load, 0x4D load done?, 0x4x/0x8x/0xCx status queries
+# --- misc found while booting ---
+00121BF8 TopHeap_Init f                     # downward allocator from 0x00F00000 (ptr 0x002C5E10, mark 0x002C5E14)
+00121C30 TopHeap_Mark f
+00121C48 TopHeap_Release f
+00121C60 TopHeap_Alloc f                    # (size, tag): 16-byte header {size, tag}
+00121C90 TopHeap_AllocAligned f
+00121CD0 TopHeap_Walk_maybe f               # walks the blocks; loops forever on a zero size
+0011AD50 Clock_SetBase f                    # (seconds): base + VBlank count at the time
+0011AD70 Clock_Now f                        # base + VBlanks * (1/59.94)
+00183E80 libdbc_Init f                      # binds 0x80001300 (version must be 3.2x), then 0x8000131C / 1E / 1F
+00183E28 libdbc_GetModuleVersion f          # RPC 0x80001300 fn 0x80001363, reply word 0
+00126C38 Vif1_DmacHandler f
+00126C70 Gs_IntcHandler f                   # GS CSR FINISH (bit 1): counts frames done, sets frame event bit 2
+00143C08 VBlankStart_Handler f              # frame counter 0x0023B8E8, sets frame event bit 1
+00143C98 VBlankEnd_Handler f
+00127288 Gfx_WaitFramesOrSkip_maybe f       # returns 1 once 61 VBlanks have passed (or a frame finished)
+00143A40 Gfx_WaitFrameEvent f               # EventFlag_WaitTimeout on frame event 0x00288AB8
+001E8E58 __udivdi3_maybe f

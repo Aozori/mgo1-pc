@@ -70,10 +70,10 @@ void Iop::dma_from_ee(uint32_t src, uint32_t dest, uint32_t size) {
     if ((dest & (IOP_RAM_SIZE - 1)) == IOP_CMD_BUFFER) command(buf);
 }
 
-void Iop::send_to_ee(uint32_t cid, const std::vector<uint32_t>& payload) {
+void Iop::send_to_ee(uint32_t cid, const std::vector<uint32_t>& payload, uint32_t opt) {
     uint32_t psize = 16 + (uint32_t)payload.size() * 4;
     std::vector<uint8_t> p(psize, 0);
-    uint32_t hdr[4] = {psize & 0xFF, 0, cid, 0};
+    uint32_t hdr[4] = {psize & 0xFF, 0, cid, opt};
     std::memcpy(p.data(), hdr, 16);
     if (!payload.empty()) std::memcpy(p.data() + 16, payload.data(), payload.size() * 4);
     EePacket e;
@@ -107,10 +107,20 @@ void Iop::command(const std::vector<uint8_t>& pkt) {
             rebooting = true;
             break;
         }
-        case CMD_CHANGE_SADDR: case CMD_SET_SREG:
+        case CMD_SET_SREG: {
+            uint32_t reg = word(pkt, 16), val = word(pkt, 20);
+            if (trace) std::printf("[iop] cmd SET_SREG %u = 0x%X\n", reg, val);
+            // jsifman: the EE announces its user-command handlers in software
+            // register 8 and the IOP module answers with its own (0 = control,
+            // 1 = sound/buffer channel, 2 = disc streaming).
+            if (reg == 8) send_to_ee(CMD_SET_SREG, {8u, 0x7u});
+            break;
+        }
+        case CMD_CHANGE_SADDR:
             if (trace) std::printf("[iop] cmd 0x%08X (ignored)\n", cid);
             break;
         default:
+            if (cid < 0x80000000u) { jsifman(cid, opt, pkt); break; }
             if (trace) std::printf("[iop] unknown command 0x%08X (size %zu)\n", cid, pkt.size());
             break;
     }
@@ -190,6 +200,9 @@ void Iop::hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_s
             break;
         case 0x80000001:   // FILEIO
             fileio(fn, in, in_size, out);
+            break;
+        case 0x80001300:   // dbcman (controller manager): fn 0x80001363 = version, libdbc.a wants 3.2x
+            if (fn == 0x80001363u) put32(0, 0x320);
             break;
         default:
             break;   // zeroed result

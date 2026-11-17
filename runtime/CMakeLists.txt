@@ -16,6 +16,7 @@ add_executable(mgo1-run
   src/iop.cpp
   src/devices.cpp
   src/iso.cpp
+  src/jsifman.cpp
 )
 target_include_directories(mgo1-run PRIVATE src)
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)

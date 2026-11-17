@@ -1,0 +1,188 @@
+// HLE of Konami's "jsifman" IOP module (loaded from MODULES\MODNCD.IPK, which is
+// encrypted and unpacked on the IOP by PLD.IRX). It talks to the EE library of
+// the same name with *user* SIF commands instead of RPC:
+//
+//   handshake  The EE registers its command handlers (0 = control, 1 = stream
+//              completion) and announces them with SET_SREG(8, mask). The IOP
+//              answers SET_SREG(8, its mask); the EE waits for bit 2 (streaming)
+//              and bit 1 (buffer channel) before using them (see iop.cpp).
+//   cmd 2      Disc streaming. opt = sub-operation; the EE first sets bits 19..23
+//              of the status word S[0] (busy | sub << 20) and polls until they
+//              clear. S is an uncached block in EE memory given by sub 8.
+//                8  init: data[0] = S
+//                6  open: data = path ("cdrom0:\MGS\STAGE.DAT;1") -> S[4] = disc LSN or -1
+//                1  read: data = slot record {lsn, dest, done, chunk, total, slot, flag}
+//                2  continue: the EE's reply after each chunk, {lsn, dest, done, chunk, total, slot}
+//                4  cancel: data[5] = slot
+//                5  read the console clock -> S[4..5] = sceCdCLOCK (BCD)
+//                3, 0xB  misc (parameter / reset), acknowledged
+//              Slot n's record lives at S + 0x20 + n*0x20; word 5 (0x80000) is its
+//              busy flag. Per-slot callbacks are at S[0x20+n] (arg S[0x23+n]).
+//              After each chunk the IOP updates the record and sends cmd 1 with
+//              opt = (slot << 16) | 1; the EE calls the slot's callback and replies
+//              with sub 2. When done == total the slot's busy flag is cleared.
+//   cmd 1      Sound driver setup (EE library at 0x00180A48): sub 0 gives the driver's
+//              status block and the EE's command ring (see Iop::vblank below).
+//   cmd 0      Control/ping. Logged only.
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+
+#include "emu.h"
+#include "iop.h"
+
+namespace {
+uint32_t pkt_word(const std::vector<uint8_t>& p, size_t off) {
+    uint32_t v = 0;
+    if (off + 4 <= p.size()) std::memcpy(&v, &p[off], 4);
+    return v;
+}
+constexpr uint32_t STATUS_BITS = 0x00F80000u;   // busy (bit 19) | sub-operation (bits 20..23)
+constexpr uint32_t SLOT_BUSY = 0x00080000u;
+constexpr uint32_t SECTOR = 2048;
+}  // namespace
+
+void Iop::js_stream_chunk(int slot) {
+    uint32_t rec = js_status + 0x20 + (uint32_t)slot * 0x20;
+    uint32_t lsn = emu.mem.read32(rec), dest = emu.mem.read32(rec + 4), done = emu.mem.read32(rec + 8);
+    uint32_t chunk = emu.mem.read32(rec + 12), total = emu.mem.read32(rec + 16);
+    if (chunk == 0) chunk = SECTOR;
+    uint32_t n = done < total ? std::min(chunk, total - done) : 0;
+    uint32_t sectors = (n + SECTOR - 1) / SECTOR;
+    std::vector<uint8_t> data;
+    if (n && !iso.read_lsn(lsn, sectors, data)) {
+        if (trace) std::printf("[jsifman] read slot %d: LSN %u x%u failed (no --iso?)\n", slot, lsn, sectors);
+        data.assign((size_t)sectors * SECTOR, 0);
+    }
+    for (uint32_t i = 0; i < n; i++) emu.mem.write8(dest + i, data[i]);
+    emu.mem.write32(rec, lsn + sectors);
+    emu.mem.write32(rec + 4, dest + n);
+    emu.mem.write32(rec + 8, done + n);
+    js_chunks++;
+    js_bytes += n;
+    send_to_ee(1, {}, ((uint32_t)slot << 16) | 1);
+}
+
+void Iop::jsifman(uint32_t cid, uint32_t opt, const std::vector<uint8_t>& pkt) {
+    js_ops[(cid << 8) | (opt & 0xFF)]++;
+    bool first = js_ops[(cid << 8) | (opt & 0xFF)] == 1;
+    auto d = [&](int i) { return pkt_word(pkt, 16 + 4 * (size_t)i); };
+    uint32_t S = js_status;
+    auto clear_status = [&] { if (S) emu.mem.write32(S, emu.mem.read32(S) & ~STATUS_BITS); };
+
+    if (cid == 1 && opt == 0) {   // sound driver setup: {status block, size, command ring, size}
+        snd_status = d(0) & 0x1FFFFFFFu;
+        snd_queue = d(2) & 0x1FFFFFFFu;
+        snd_next = emu.mem.read32(snd_queue);
+        if (trace) std::printf("[jsifman] sound driver: status 0x%08X (%u bytes), command ring 0x%08X (%u bytes)\n", snd_status,
+                               d(1), snd_queue, d(3));
+        return;
+    }
+    if (cid != 2) {
+        if (trace && first) {
+            std::printf("[jsifman] cmd %u sub %u (not emulated) data:", cid, opt);
+            for (int i = 0; i < 6; i++) std::printf(" %08X", d(i));
+            std::printf("\n");
+        }
+        return;
+    }
+
+    switch (opt) {
+        case 8:   // init
+            js_status = S = d(0) & 0x1FFFFFFFu;
+            if (trace) std::printf("[jsifman] stream init, status block 0x%08X\n", S);
+            clear_status();
+            break;
+        case 6: {   // open(path) -> disc LSN
+            std::string path;
+            for (size_t i = 16; i < pkt.size() && pkt[i]; i++) path += (char)pkt[i];
+            uint32_t lsn = 0xFFFFFFFFu;
+            IsoEntry e;
+            size_t colon = path.find(':');
+            if (path.compare(0, 5, "cdrom") == 0 && colon != std::string::npos && iso.is_open() &&
+                iso.find(path.substr(colon + 1), e) && !e.dir)
+                lsn = e.lba;
+            if (trace) {
+                if (lsn != 0xFFFFFFFFu) std::printf("[jsifman] open \"%s\" -> LSN %u (%u bytes)\n", path.c_str(), lsn, e.size);
+                else std::printf("[jsifman] open \"%s\" -> not found\n", path.c_str());
+            }
+            if (S) emu.mem.write32(S + 0x10, lsn);
+            clear_status();
+            break;
+        }
+        case 1: {   // read request
+            int slot = (int)d(5);
+            if (slot < 0 || slot > 2 || !S) { clear_status(); break; }
+            uint32_t rec = S + 0x20 + (uint32_t)slot * 0x20;
+            for (int i = 0; i < 5; i++) emu.mem.write32(rec + 4 * (uint32_t)i, d(i));
+            emu.mem.write32(rec + 20, SLOT_BUSY);
+            emu.mem.write32(rec + 24, d(6));
+            js_reads++;
+            if (trace && js_reads <= 20)
+                std::printf("[jsifman] read slot %d: LSN %u, %u bytes (chunk %u) -> EE 0x%08X, flag %u\n", slot, d(0), d(4), d(3),
+                            d(1), d(6));
+            clear_status();
+            js_stream_chunk(slot);
+            break;
+        }
+        case 2: {   // continue after a chunk (the EE's callback may have changed the record)
+            int slot = (int)d(5);
+            if (slot < 0 || slot > 2 || !S) break;
+            uint32_t rec = S + 0x20 + (uint32_t)slot * 0x20;
+            for (int i = 0; i < 5; i++) emu.mem.write32(rec + 4 * (uint32_t)i, d(i));
+            if (emu.mem.read32(rec + 20) == 0) break;            // cancelled meanwhile
+            if (d(2) < d(4)) js_stream_chunk(slot);
+            else emu.mem.write32(rec + 20, 0);                    // finished: slot idle
+            break;
+        }
+        case 4: {   // cancel slot
+            int slot = (int)d(5);
+            if (slot >= 0 && slot <= 2 && S) emu.mem.write32(S + 0x20 + (uint32_t)slot * 0x20 + 20, 0);
+            clear_status();
+            break;
+        }
+        case 5: {   // read the console clock: sceCdCLOCK {stat, sec, min, hour, pad, day, month, year}, BCD
+            // The PS2 RTC keeps Japan time (UTC+9); the game turns it into seconds
+            // (a zero clock gives a negative time and breaks its buffer shuffle).
+            std::time_t now = std::time(nullptr) + 9 * 3600;
+            std::tm t = *std::gmtime(&now);
+            auto bcd = [](int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); };
+            uint8_t clk[8] = {0, bcd(t.tm_sec), bcd(t.tm_min), bcd(t.tm_hour), 0, bcd(t.tm_mday), bcd(t.tm_mon + 1),
+                              bcd(t.tm_year % 100)};
+            if (S) for (int i = 0; i < 8; i++) emu.mem.write8(S + 0x10 + (uint32_t)i, clk[i]);
+            if (trace && first) std::printf("[jsifman] read clock\n");
+            clear_status();
+            break;
+        }
+        default:
+            if (trace && first) std::printf("[jsifman] stream sub %u data %08X %08X (acknowledged)\n", opt, d(0), d(1));
+            clear_status();
+            break;
+    }
+}
+
+// Sound driver, once per frame: consume the EE's command ring. Ring layout: u32
+// write index, then 256 entries of {cmd, a, b, c} (cmd >> 24 = command). Nothing
+// is played yet; the driver's state word (status + 0x80) is kept consistent so
+// the EE's waits finish. State 0/2 = idle, 3 = loading, 1 = error.
+//   0x4C  load a sound bank (a = destination/ID, b, c = disc position | sequence):
+//         the EE polls 0x4D until it has seen the driver busy and then idle again.
+void Iop::vblank() {
+    if (!snd_queue || !snd_status) return;
+    if (snd_busy_frames > 0 && --snd_busy_frames == 0) emu.mem.write32(snd_status + 0x80, 2);
+    uint32_t head = emu.mem.read32(snd_queue) & 0xFF;
+    while (snd_next != head) {
+        uint32_t e = snd_queue + 0x10 + snd_next * 0x10;
+        uint32_t cmd = emu.mem.read32(e);
+        uint32_t op = cmd >> 24;
+        if (++snd_cmds[op] == 1 && trace)
+            std::printf("[sound] cmd 0x%02X (0x%08X) %08X %08X %08X\n", op, cmd, emu.mem.read32(e + 4), emu.mem.read32(e + 8),
+                        emu.mem.read32(e + 12));
+        if (op == 0x4C) {
+            emu.mem.write32(snd_status + 0x80, 3);
+            snd_busy_frames = 4;
+        }
+        snd_next = (snd_next + 1) & 0xFF;
+    }
+}

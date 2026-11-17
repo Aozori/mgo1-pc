@@ -26,6 +26,11 @@ struct Semaphore {
     bool deleted = false;
 };
 
+// A kernel alarm (SetAlarm): handler(id, hsync time, arg) runs in interrupt
+// context once `due` (EE cycles) is reached.
+struct Alarm { int id = 0; uint64_t due = 0; uint32_t func = 0, arg = 0; };
+constexpr uint64_t HSYNC_CYCLES = 18743;   // NTSC line: 294.912 MHz / 15734.26 Hz
+
 struct Kernel {
     Emu& emu;
     std::vector<Thread> threads;   // index = thread id (0 unused)
@@ -45,6 +50,11 @@ struct Kernel {
     std::map<int, uint64_t> intc_delivered;  // by cause
     std::map<int, uint64_t> dmac_delivered;  // by DMA channel (excluding SIF0 packets)
     uint64_t idle_skips = 0, idle_cycles = 0;
+    std::map<int, Alarm> alarms;             // by id
+    uint64_t alarms_fired = 0;
+    const Alarm* due_alarm() const;
+    uint64_t cycles_to_next_alarm() const;
+    void enter_handler(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2);
 
     // Idle: no thread can run and nothing is pending. Fast-forward devices to the
     // next enabled interrupt; returns false if there is none (a real deadlock).

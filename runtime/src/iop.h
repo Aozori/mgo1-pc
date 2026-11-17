@@ -68,6 +68,21 @@ struct Iop {
     bool rebooting = false;                  // reset received; ready bits return on the next status read
     std::vector<std::string> modules_loaded; // paths passed to LOADFILE
 
+    // Konami "jsifman" (game IOP module from MODNCD.IPK): user SIF commands.
+    // Command 2 = disc streaming (status block in EE memory, 3 read slots).
+    uint32_t js_status = 0;                  // EE address of the stream status block (0 = not initialized)
+    uint64_t js_reads = 0, js_chunks = 0, js_bytes = 0;
+    std::map<uint32_t, uint64_t> js_ops;     // "cmd<<8 | sub" -> count
+
+    // Konami sound driver (EE side 0x00180A48 / 0x00180C98): jsifman cmd 1 sub 0
+    // gives a status block the IOP mirrors its state into and a 256-entry command
+    // ring the EE fills; the driver polls the ring once per frame.
+    uint32_t snd_status = 0, snd_queue = 0;  // EE addresses (0 = not set up)
+    uint32_t snd_next = 0;                   // next ring entry to process
+    int snd_busy_frames = 0;                 // a bank load in progress (state 3)
+    std::map<uint32_t, uint64_t> snd_cmds;   // command byte -> count
+    void vblank();                           // called by Devices at every VBlank start
+
     explicit Iop(Emu& e);
 
     uint32_t get_reg(uint32_t r);
@@ -82,7 +97,7 @@ struct Iop {
 
   private:
     void command(const std::vector<uint8_t>& pkt);
-    void send_to_ee(uint32_t cid, const std::vector<uint32_t>& payload_words);
+    void send_to_ee(uint32_t cid, const std::vector<uint32_t>& payload_words, uint32_t opt = 0);
     void rpc_bind(const std::vector<uint8_t>& pkt);
     void rpc_call(const std::vector<uint8_t>& pkt);
     void rpc_rdata(const std::vector<uint8_t>& pkt);
@@ -91,6 +106,8 @@ struct Iop {
     // File I/O server (0x80000001); queues its completion into `deferred`.
     void fileio(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<uint8_t>& out);
     void fileio_complete(const uint8_t* in, uint32_t op, int32_t result);
+    void jsifman(uint32_t cid, uint32_t opt, const std::vector<uint8_t>& pkt);
+    void js_stream_chunk(int slot);
     std::vector<EePacket> deferred;          // sent after the current RPC's end packet
     uint8_t* iop_ptr(uint32_t a, uint32_t size);
 };

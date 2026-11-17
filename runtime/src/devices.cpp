@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "emu.h"
+#include "iop.h"
 
 namespace {
 constexpr uint32_t ZRET = 1u << 6, CUE = 1u << 7, CMPE = 1u << 8, OVFE = 1u << 9;
@@ -159,6 +160,7 @@ void Devices::advance(uint64_t n) {
     while (cycles >= next_vblank_start) {
         raise(CAUSE_VBLANK_START);
         vblanks++;
+        if (emu.iop) emu.iop->vblank();   // IOP-side drivers that run per frame (sound)
         next_vblank_end = next_vblank_start + VBLANK_LENGTH;
         next_vblank_start += VBLANK_PERIOD;
     }

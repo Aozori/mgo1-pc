@@ -14,6 +14,15 @@ runtime\build\mgo1-run.exe disc\stage_ntmenu2.bin              # executable + on
 
 Options: `--iso PATH` (the disc image, used for `cdrom0:` files), `--max-steps N` (default 50M), `--entry HEX` (default `0x00100024`), `--trace` (every pc), `--trace-hw` (hardware register accesses), `--quiet` (no live syscall log).
 
+Debugging options:
+- `--watch-pc HEX` (repeatable): count how often execution reaches HEX, grouped by return address.
+- `--watch-mem HEX`: print every change of that word, with pc, thread and step.
+- `--peek HEX[:N]`: print N words at the end.
+- `--dump-ram PATH`: write the 32 MB of EE RAM at the end.
+- `--call HEX A0 A1 A2 A3`: run one function on its own and print v0/v1, for checking a routine in isolation.
+
+The interpreter runs about 18M instructions/s. At 1 instruction per EE cycle that is roughly 1/16 of real time while the game is busy; idle time is skipped.
+
 The run ends with a report: halt reason, registers, every thread's state, syscall counts, the hottest pcs (spots polling loops) and the most-read hardware registers.
 
 ## Layout
@@ -25,9 +34,10 @@ The run ends with a report: halt reason, registers, every thread's state, syscal
 | `src/interp.cpp` | interpreter: full MIPS integer set incl. 64-bit and unaligned loads/stores, branch delay slots and branch-likely, R5900 MULT-writes-rd, pipeline-1 multiply/divide, MTSAB/MTSAH, LQ/SQ, a working MMI subset, single-precision FPU incl. ACC ops, COP0 (MFC0/MTC0, EI/DI, ERET). Unimplemented → halt with pc + word |
 | `src/vu0.*` | VU0 macro mode (COP2): VF/VI/control registers, ACC, Q/I/R, 4 KB data memory; arithmetic incl. broadcast/Q/I/ACC forms, integer ops, FTOI/ITOF, DIV/SQRT/RSQRT, MOVE/MR32/MTIR/MFIR, VU-memory loads/stores, CLIP, OPMULA/OPMSUB, R-register ops, QMFC2/QMTC2/CFC2/CTC2/LQC2/SQC2/BC2. Microprograms (VCALLMS) halt; flags not computed |
 | `src/iop.*` | **HLE IOP (SIF):** 2 MB IOP RAM, SIF registers (status reg 4 is write-1-to-clear, ready bits return after a reset), EE→IOP DMA (`SifSetDma`) with command parsing (INIT, RESET, RPC BIND/CALL/RDATA), IOP→EE reply packets delivered as SIF0 DMA interrupts. RPC servers are logging stubs (zeroed results) plus per-server HLE: LOADFILE (`0x80000006`) answers version `"3000"` and accepts module loads; **FILEIO (`0x80000001`)** answers version `"3000"` and serves open/close/read/lseek on `cdrom0:` from the ISO. File I/O replies arrive asynchronously, as in the SDK: the RPC is accepted, then a completion record is written into the EE buffer and command `0x80000011` is sent |
-| `src/iso.*` | read-only ISO 9660 reader for the user's disc (`--iso`), case-insensitive paths, `;1` ignored |
+| `src/jsifman.cpp` | **HLE of Konami's `jsifman` IOP module** (inside the encrypted `MODNCD.IPK`), which talks to its EE library with user SIF commands instead of RPC. **Handshake:** the EE announces its handlers in SIF software register 8 and the IOP answers with its own. **Disc streaming (cmd 2):** a status block in EE memory with 3 read slots, plus sub-operations init / open (path → disc LSN) / read in chunks (cmd 1 back per chunk, the EE's callback, then "continue") / cancel / read clock (`sceCdCLOCK` from the PC clock, Japan time). **Sound driver (cmd 1 setup + per-VBlank tick):** consumes the EE's 256-entry command ring and keeps the driver's state word consistent so bank-load waits finish. No audio |
+| `src/iso.*` | read-only ISO 9660 reader for the user's disc (`--iso`), case-insensitive paths, `;1` ignored, raw sector reads by LSN |
 | `src/devices.*` | **DMA controller:** 10 channels (CHCR/MADR/QWC/TADR/ASR/SADR), D_CTRL/D_STAT (status write-1-clear, mask write-1-toggle)/D_PCR/enable registers. A transfer runs completely when CHCR is written with STR: normal mode and source chain mode (refe/cnt/next/ref/refs/call/ret/end, TTE, IRQ+TIE stop, call/ret stack). Scratchpad channels (8/9) really copy; GIF/VIF/IPU data is counted but not processed yet. Completion clears STR, sets D_STAT, and raises the channel's DMAC interrupt if enabled. **Timing:** EE timers T0–T3 (COUNT/MODE/COMP/HOLD, write-1-to-clear flags, compare/overflow events, zero-return), INTC_STAT/INTC_MASK, and a VBlank generator (NTSC 59.94 Hz, causes 2/3). Clocked at 1 EE cycle per instruction (bus = cycles/2) and can report the cycles until the next enabled interrupt (for idle skipping) |
-| `src/kernel.*` | HLE kernel (PS2SDK syscall numbering): threads with a priority scheduler (no time slicing), semaphores, SetupThread/SetupHeap, ReferThreadStatus, OSD config, interrupt/alarm/SIF stubs, and **user-installed syscalls** (SetSyscall) run like the real kernel (own stack, caller registers restored except v0) |
+| `src/kernel.*` | HLE kernel (PS2SDK syscall numbering): threads with a priority scheduler (no time slicing), semaphores, SetupThread/SetupHeap, ReferThreadStatus, OSD config, interrupt delivery (INTC, DMAC, SIF0 packets), **kernel alarms** (SetAlarm/ReleaseAlarm and the SDK-patched `0xFC`–`0xFF`, in HSYNC units), SIF syscalls routed to the IOP, and **user-installed syscalls** (SetSyscall) run like the real kernel (own stack, caller registers restored except v0) |
 | `src/main.cpp` | loader (flat image at `0x00100000`) and report |
 
 ### How the SDK's kernel patching is supported
@@ -69,17 +79,29 @@ It then stopped in graphics init, where the SDK's GIF DMA wait timed out (`D2_CH
 3. **File I/O fn 23 (devctl)** on `cdrom0:` gets EIO (not implemented).
 4. **Network stack:** `*** libeenet version 1.1.33 ***`, five more threads (4–8), servers `0x80000F80` and `0x0A31108E`, then `eenetctl: Waiting I/F Event`.
 
-It then **idles indefinitely**: `GameThread` sleeps and the network threads wait, with only the SDK timer firing. The EE network stack waits for **interface events that the IOP-side network drivers deliver by calling RPC servers the EE registers**, and the HLE IOP doesn't do that yet. Next: see docs/NOTES.md roadmap.
+It then appeared to idle forever in `eenetctl: Waiting I/F Event`. The real cause was simpler: `Net_WaitLinkEvent` has a 5-second timeout, but its delay (`DelayHsync`) uses **SetAlarm**. The SDK replaces SetAlarm/ReleaseAlarm (syscalls `0xFC`–`0xFF`) with kernel-mode patch code that hooks the real kernel's timer interrupt, so the alarm never fired.
+
+**With kernel alarms implemented natively** (HSYNC units, run as interrupt-context handlers, part of idle skipping), the network wait times out as on a console with no cable. The boot continues:
+1. **`jsifman`:** handshake via SIF software register 8, then the game opens its archives through the streaming module: `NET\STAGE_N.DAT`, `CODEC_2`, `BGM_2`, `MOVIE_2`, `VOX_2`, `DEMO_2`, `NET\SLOT_N.DAT`.
+2. **Archive TOC and first stage:** the TOC of `STAGE_N.DAT` is read and decrypted, then the first stage loads (64 streamed reads, 6.9 MB, including a code overlay at `0x002DA680`).
+3. **Sound driver init:** bank load requests (`0x4C`) complete.
+4. **Clock:** the clock is read (`sceCdCLOCK`). With an all-zero clock the game's "now" was negative, and an anti-cheat routine that moves four buffers to a time-based offset (`rand % 256` style, but signed) overwrote the top-heap allocator, so the PC clock is now supplied.
+5. **Controller library:** `libdbc` gets `dbcman` version 3.20 and binds the pad servers (`0x8000131C/1E/1F`).
+6. **Main loop:** the game runs its main loop, sending display lists over VIF1 (124,000 transfers in a 6-billion-instruction run) and ticking the sound driver every frame.
+
+It now runs **without halting**, but each frame waits on the "frame drawn" event until a timeout. The game ends each frame's drawing with a GS **FINISH**, and its GS interrupt handler (`0x00126C70`) waits for CSR bit 1. There is no GS yet, so the event never comes and only about one frame per 25 VBlanks is produced. Next: GS/GIF/VIF1/VU1 (see docs/NOTES.md roadmap).
 
 How the IOP replies get in: the kernel delivers each queued IOP packet between instructions, as long as no handler or user syscall is running. It writes the packet into the EE receive buffer and calls the registered SIF0 DMA handler on its own stack, with the interrupted context restored afterwards. A thread blocked waiting for that reply doesn't count as a deadlock while a packet is pending.
 
 ## Known limitations
-- Interrupts: SIF0 DMA (IOP replies) and INTC causes with a registered handler (timers, VBlank) are delivered; only the first handler per cause is called. GS, VIF, IPU, SPU2 interrupts aren't generated.
+- Interrupts delivered: SIF0 DMA (IOP replies), DMAC channel completions, INTC causes with a registered handler (timers, VBlank) and kernel alarms. Only the first handler per cause is called. GS, VIF, IPU, SPU2 interrupts aren't generated.
 - Timing is approximate (1 cycle per instruction). A thread waiting on something no interrupt will ever cause just idle-skips through timer events until the step limit (no "stuck forever" detection yet).
 - IOP RPC servers are stubs except LOADFILE and FILEIO (open/close/read/lseek only; `cdrom0:` only). Results are zeroed elsewhere, which is "success" for many calls but not real data (CD/DVD `sceCdRead`, pad, sound, network all to do).
 - DMA completes instantly (no timing) and GIF/VIF/IPU data isn't processed: nothing is drawn yet, and VU1 microprograms sent over VIF1 aren't run. Destination-chain mode (SPR_FROM with tags) isn't implemented.
-- The IOP never calls RPC servers the EE registers (IOP → EE RPC), so EE libraries that wait for IOP-initiated events (network interface events) wait forever.
-- VU0 macro mode only: no VU0 microprograms and no VU1; MAC/status flags aren't computed. No GS, DMA or SPU2 (halt or stub).
+- The IOP never calls RPC servers the EE registers (IOP → EE RPC): no network interface ever appears (the game behaves as with no cable). Pad servers answer with zeros (no controller input yet).
+- No GS: GS interrupts (FINISH, SIGNAL, VSync via CSR) are never raised, so per-frame "drawing finished" waits time out.
+- `jsifman` covers what the boot uses so far: stream sub-ops 3 and 0xB are acknowledged without effect, and only `cdrom` paths open. The sound driver ignores everything except bank loads.
+- VU0 macro mode only: no VU0 microprograms and no VU1; MAC/status flags aren't computed. No GS or SPU2. The COP0 condition (BC0F/BC0T) is derived from D_STAT/D_PCR.
 - FPU uses IEEE floats; the PS2 FPU has no NaN/Inf and different rounding (to fix where it matters).
 - A syscall in a branch delay slot that switches threads would lose the branch target (not seen in practice).
 - Instruction coverage grows as code demands it: an unimplemented opcode halts with its encoding.

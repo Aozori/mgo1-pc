@@ -419,12 +419,25 @@ set MGO_PROG=stage_ntmenu2.bin & ghidra\run_script.cmd ApplyOverlayHeader.java
 
 **DMA controller: done** (`runtime/src/devices.*`). Graphics init's VRAM clear (16 GIF chain transfers, 4 MB) completes and `sceGsSyncPath` passes. GIF/VIF data is counted but not yet drawn; a GS emulation/renderer is still roadmap item 5.
 
-**Current blocker: network bring-up waits for the IOP.** After graphics init the boot initializes the controller library (`libdbc`, server `0x80001300`) and **libeenet 1.1.33** (threads 4–8, servers `0x80000F80` / `0x0A31108E`), prints `eenetctl: Waiting I/F Event`, and idles forever. On real hardware the IOP-side drivers (`ent_smap`, `ent_ppp`, eenetctl's IOP part, from `MODNCD.IPK`) **call back into RPC servers the EE registers** (`SceEENetCtlRpcServerThread`, the `ent_smap`/`ent_ppp` RPC servers) to report interface and cable events. The EE's server side is the `0x80000009`/`0x8000000A` handlers registered by `sceSifInitRpc` (`0x001F9100` / `0x001F9320`). Options:
-- **HLE the IOP side of the network drivers:** bind to the EE's servers and send the "interface attached / link up" calls the EE expects. Faithful, and the way to eventually route traffic to OS sockets.
-- **Short-circuit at the EE level** (e.g. make `Net_WaitLinkEvent` succeed) to reach stage loading sooner, at the cost of a fake network state.
+**Network wait: solved (it was the alarms).** `Net_StackInit` calls `Net_WaitLinkEvent(1, 300 = 5 s, ...)`, whose delay is `DelayHsync` → **SetAlarm**. `_InitSys` replaces SetAlarm/iSetAlarm (`0xFC`/`0xFE`) and ReleaseAlarm/iReleaseAlarm (`0xFD`/`0xFF`) with kernel-mode code that hooks the real kernel's timer-3 interrupt. The runtime now implements those syscalls natively (HSYNC = 18,743 EE cycles), and the wait times out as on a console with no cable. Making a network interface appear (IOP → EE RPC from the `ent_smap`/`ent_ppp`/eenetctl IOP side) is still to do, for the network work proper.
 
-Also seen and still to fix: the `libdbc` version reply (`0x80001363`; the EE expects `dbcman.irx` 3.20, needed for the controller) and file I/O fn 23 (devctl on `cdrom0:`).
-4. **Stage loading:** `GM_StartLoader("ntmenu2")` works once file I/O and the STGDEC worker run, because the archive/stage format is already understood.
+**`jsifman`: Konami's EE↔IOP channel** (`JSif_*` in ghidra/symbols.txt). The IOP module is inside the encrypted `MODNCD.IPK` (unpacked on the IOP by `PLD.IRX`), so it's emulated from the EE side in `runtime/src/jsifman.cpp`.
+- **Transport:** user SIF commands (cid 0..2) with a sub-operation in the header's opt word. Handshake: the EE registers handlers, then sends `SET_SREG(8, mask)`; the IOP answers `SET_SREG(8, its mask)`. The EE waits for bit 2 (stream) and bit 1 (sound).
+- **cmd 2, disc streaming.** Status block S at `0x2028DB80` (uncached). `S[0]` bits 19–23 = busy | sub << 20, cleared by the IOP. S+0x10 = result. Slot n = S+0x20+n·0x20 = {lsn, dest, done, chunk, total, busy (0x80000), flag}; callbacks are at S[0x20+n] (args at S[0x23+n]).
+  - Sub-ops: 8 init, 6 open (path → LSN), 1 read, 2 continue, 4 cancel, 5 read clock (`sceCdCLOCK`, BCD), 3 and 0xB not yet understood.
+  - Reads: the IOP fills chunks straight into EE memory and sends cmd 1 with opt `(slot<<16)|1`. The EE calls the slot callback (which may change `total`, as the archive TOC reader does after the first sector) and answers sub 2.
+- **cmd 1 sub 0, sound driver setup.** Status block `0x2023DA80` (0x40C) is mirrored by the IOP driver. Command ring `0x2028DD80` = u32 write index + 256 × {cmd, a, b, c}, polled by the driver. `Snd_Command` (`0x00180C98`) decodes `cmd >> 24`. Bank load = `0x4C`; `0x4D` waits until the driver state (+0x80) has shown busy and then idle (0/2).
+- **Archives are opened by path but read by absolute disc sector:** `JSif_Open` on `cdrom0:\MGS\NET\STAGE_N.DAT;1` returns the file's LSN, and the TOC entries are sector offsets from it. On the PC this maps directly onto the ISO, or onto extracted files with a sector → file table.
+
+**Other things the boot needed:**
+- `BC0F` (COP0 condition = D_PCR/D_STAT DMA completion).
+- The full MMI halfword/word multiply and saturation set (`PMULTH`, `PMFHL.SH`, ...).
+- `iGetThreadId` (−0x2F).
+- The `dbcman` version reply (3.20).
+- **A real clock**, because of an anti-cheat **buffer shuffle in the first stage overlay** (`0x002FD3xx`). It moves four buffers (0x3178/0x3178/0x1800/0x1800 bytes) to `0x002C5EC0 + (Clock_Now() % 256) * 4`, using C's signed `%`. With the console clock at zero, `Clock_Now()` is −86400, the offset goes negative, and the copy lands on the top-heap allocator pointers (`0x002C5E10/14`). `TopHeap_Walk` then loops forever.
+
+**Current state: the main loop runs; next is graphics.** After stage loading the game runs its main loop. It sends display lists over VIF1 every frame (VU1 microcode drawing, PATH1) and ticks the sound driver. Each frame ends with a GS FINISH, and the GS interrupt handler (`Gs_IntcHandler` `0x00126C70`, cause 0) sets frame event bit 2 when CSR bit 1 is set. With no GS, `Gfx_WaitFrameEvent` times out and the loop crawls (about one frame per 25 VBlanks). Pad servers answer zeros, so no input.
+
 5. **Graphics (GS/VIF/VU1), sound (SPU2), pad, network** (libeenet → OS sockets; see the Network sections).
 6. **Static recompiler:** translate `MGS3_N.ELF` + the stage overlays to C against this runtime, verified against the interpreter.
 4b. **Find the overlay loader** (who writes `0x0031A000`+, and from which archive) and its decryption or decompression. Without it, the port can't get this code from the disc.

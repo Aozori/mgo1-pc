@@ -25,6 +25,10 @@ struct Iso {
     // Read `n` bytes at byte offset `off` of a file (clamped to the file size).
     size_t read(const IsoEntry& e, uint64_t off, void* dst, size_t n);
 
+    // Read whole 2048-byte sectors by absolute LSN (what drivers that address the
+    // disc directly, such as the game's streaming module, use).
+    bool read_lsn(uint32_t lsn, uint32_t count, std::vector<uint8_t>& out) { return read_sectors(lsn, count, out); }
+
   private:
     bool read_sectors(uint32_t lba, uint32_t count, std::vector<uint8_t>& out);
     bool lookup(const IsoEntry& dir, const std::string& name, IsoEntry& out);

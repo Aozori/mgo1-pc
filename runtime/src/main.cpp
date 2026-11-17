@@ -9,6 +9,11 @@
 //   --trace-hw       print hardware register accesses
 //   --quiet          don't print syscalls as they happen
 //   --iso PATH       the disc image; serves cdrom0: to the game's file I/O
+//   --call HEX A0 A1 A2 A3   (debugging) run one function with 64-bit args, print v0/v1, exit
+//   --watch-pc HEX   count how often pc reaches HEX, by return address
+//   --watch-mem HEX  print every change of the word at HEX (pc, thread)
+//   --dump-ram PATH  write EE RAM (32 MB) to PATH at the end
+//   --peek HEX[:N]   at the end, print N (default 4) words of EE memory at HEX
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +36,13 @@ int main(int argc, char** argv) {
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     std::string iso_path;
+    std::vector<std::pair<uint32_t, uint32_t>> peeks;
+    std::string dump_path;   // --dump-ram: write the 32 MB of EE RAM at the end
+    struct Watch { uint64_t hits = 0; std::map<uint32_t, uint64_t> callers; };
+    std::map<uint32_t, Watch> watch_pcs;   // --watch-pc: hit counts by ra
+    uint32_t watch_mem = 0, watch_val = 0; // --watch-mem: report every change of this word
+    uint32_t call_func = 0;
+    uint64_t call_args[4] = {};
     Emu emu;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
@@ -40,6 +52,18 @@ int main(int argc, char** argv) {
         else if (a == "--trace-hw") emu.mem.trace_hw = true;
         else if (a == "--quiet") emu.trace_syscalls = false;
         else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
+        else if (a == "--call" && i + 5 < argc) {
+            call_func = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
+            for (int k = 0; k < 4; k++) call_args[k] = std::strtoull(argv[++i], nullptr, 0);
+        }
+        else if (a == "--dump-ram" && i + 1 < argc) dump_path = argv[++i];
+        else if (a == "--watch-mem" && i + 1 < argc) watch_mem = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
+        else if (a == "--watch-pc" && i + 1 < argc) watch_pcs[(uint32_t)std::strtoul(argv[++i], nullptr, 16)];
+        else if (a == "--peek" && i + 1 < argc) {
+            char* end;
+            uint32_t addr = (uint32_t)std::strtoul(argv[++i], &end, 16);
+            peeks.push_back({addr, *end == ':' ? (uint32_t)std::strtoul(end + 1, nullptr, 10) : 4});
+        }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 1; }
     }
 
@@ -62,14 +86,48 @@ int main(int argc, char** argv) {
     emu.dev = &dev;
     emu.mem.devices = &dev;
     kernel.boot_main_thread(entry);
+    auto print_peeks = [&] {
+        for (auto& [addr, cnt] : peeks) {
+            std::printf("peek 0x%08X:", addr);
+            for (uint32_t k = 0; k < cnt; k++) std::printf(" %08X", emu.mem.read32(addr + 4 * k));
+            std::printf("\n");
+        }
+    };
+    if (call_func) {
+        // Debug: call one function directly on thread 1's stack and stop when it returns.
+        constexpr uint32_t CALL_DONE = 0x1FC0F100;
+        for (int k = 0; k < 4; k++) emu.cpu.gpr[4 + k].lo = call_args[k];
+        emu.cpu.set32s(31, CALL_DONE);
+        emu.cpu.set32s(29, 0x01F00000);
+        emu.cpu.pc = call_func;
+        while (!emu.halted && emu.cpu.pc != CALL_DONE && emu.steps < max_steps) ee_step(emu);
+        std::printf("call 0x%08X -> v0 0x%016llX v1 0x%016llX (%llu instructions)%s\n", call_func,
+                    (unsigned long long)emu.cpu.gpr[2].lo, (unsigned long long)emu.cpu.gpr[3].lo,
+                    (unsigned long long)emu.steps, emu.halted ? emu.halt_reason.c_str() : "");
+        print_peeks();
+        return 0;
+    }
 
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
     while (!emu.halted && emu.steps < max_steps) {
         if ((emu.steps & 1023) == 0) hot[emu.cpu.pc]++;
+        if (!watch_pcs.empty()) {
+            auto w = watch_pcs.find(emu.cpu.pc);
+            if (w != watch_pcs.end()) { w->second.hits++; w->second.callers[emu.cpu.r32(31)]++; }
+        }
         uint64_t before = emu.steps;
+        uint32_t step_pc = emu.cpu.pc, step_ra = emu.cpu.r32(31);
         ee_step(emu);
         // 1 EE cycle per executed instruction; advance devices in small batches.
         if (emu.steps != before && (emu.steps & 15) == 0) dev.advance(16);
+        if (watch_mem) {
+            uint32_t v = emu.mem.read32(watch_mem);
+            if (v != watch_val) {
+                std::printf("[watch-mem] 0x%08X: 0x%08X -> 0x%08X at pc 0x%08X (ra 0x%08X, thread %d, step %llu)\n", watch_mem,
+                            watch_val, v, step_pc, step_ra, kernel.current, (unsigned long long)emu.steps);
+                watch_val = v;
+            }
+        }
     }
 
     std::printf("\n=== stopped after %llu instructions ===\n", (unsigned long long)emu.steps);
@@ -95,9 +153,16 @@ int main(int argc, char** argv) {
     std::printf(" DMAC interrupts:");
     for (auto& [ch, cnt] : kernel.dmac_delivered) std::printf(" %s:%llu", DMA_CHANNEL_NAME[ch], (unsigned long long)cnt);
     std::printf("\n");
+    std::printf("kernel alarms: %llu fired, %zu pending\n", (unsigned long long)kernel.alarms_fired, kernel.alarms.size());
     std::printf("IOP: %llu SIF0 interrupts delivered, %zu packets still queued, %zu RPC servers bound\n",
                 (unsigned long long)kernel.irqs_delivered, iop.to_ee.size(), iop.servers.size());
     std::printf("file I/O: %zu files open, %llu bytes read from the disc\n", iop.files.size(), (unsigned long long)iop.bytes_read);
+    std::printf("jsifman streaming: %llu reads, %llu chunks, %llu bytes; ops (cmd.sub count):",
+                (unsigned long long)iop.js_reads, (unsigned long long)iop.js_chunks, (unsigned long long)iop.js_bytes);
+    for (auto& [k, n] : iop.js_ops) std::printf(" %u.%u:%llu", k >> 8, k & 0xFF, (unsigned long long)n);
+    std::printf("\nsound driver commands (cmd count):");
+    for (auto& [op, n] : iop.snd_cmds) std::printf(" %02X:%llu", op, (unsigned long long)n);
+    std::printf("\n");
     for (auto& m : iop.modules_loaded) std::printf("  module loaded: %s\n", m.c_str());
     for (auto& [sid, s] : iop.servers)
         std::printf("  server 0x%08X: %llu calls\n", sid, (unsigned long long)s.calls);
@@ -116,5 +181,18 @@ int main(int argc, char** argv) {
     std::printf("hardware registers: %llu reads, %llu writes; most read:\n",
                 (unsigned long long)emu.mem.hw_reads, (unsigned long long)emu.mem.hw_writes);
     for (size_t i = 0; i < hw.size() && i < 8; i++) std::printf("  0x%08X  %llu\n", hw[i].second, (unsigned long long)hw[i].first);
+    print_peeks();
+    if (!dump_path.empty()) {
+        if (FILE* df = std::fopen(dump_path.c_str(), "wb")) {
+            std::fwrite(emu.mem.ram.data(), 1, RAM_SIZE, df);
+            std::fclose(df);
+            std::printf("EE RAM written to %s\n", dump_path.c_str());
+        }
+    }
+    for (auto& [pc, w] : watch_pcs) {
+        std::printf("watch 0x%08X: %llu hits; by ra:", pc, (unsigned long long)w.hits);
+        for (auto& [ra, n] : w.callers) std::printf(" %08X:%llu", ra, (unsigned long long)n);
+        std::printf("\n");
+    }
     return emu.halted ? 2 : 0;
 }

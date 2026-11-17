@@ -1,5 +1,6 @@
 #include "kernel.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <sstream>
 
@@ -26,6 +27,8 @@ std::string syscall_name(int n) {
         case -0x1B: return "_iDisableIntc";
         case -0x1C: return "_iEnableDmac";
         case -0x1D: return "_iDisableDmac";
+        case -0x1E: return "iSetAlarm";
+        case -0x1F: return "iReleaseAlarm";
         case 0x20: return "CreateThread";
         case 0x21: return "DeleteThread";
         case 0x22: return "StartThread";
@@ -36,6 +39,7 @@ std::string syscall_name(int n) {
         case -0x2A: return "iChangeThreadPriority";
         case 0x2B: return "RotateThreadReadyQueue";
         case 0x2F: return "GetThreadId";
+        case -0x2F: return "iGetThreadId";
         case 0x30: return "ReferThreadStatus";
         case 0x32: return "SleepThread";
         case 0x33: return "WakeupThread";
@@ -130,6 +134,32 @@ void Kernel::syscall() {
     std::string name = syscall_name(num);
     std::ostringstream d;
 
+    // Kernel alarms. The SDK replaces SetAlarm/ReleaseAlarm with its own kernel
+    // patch (0xFC/0xFE set, 0xFD/0xFF release) that hooks the real kernel's timer
+    // interrupt; they are implemented here directly, as are the original numbers.
+    switch (num) {
+        case 0x18: case -0x1E: case 0xFC: case 0xFE: {   // SetAlarm(hsyncs, handler, arg) -> id
+            if (alarms.size() >= 64) { ret_s(-1); return; }
+            int id = 0;
+            while (alarms.count(id)) id++;
+            Alarm a{id, emu.dev->cycles + (uint64_t)(arg(0) & 0xFFFF) * HSYNC_CYCLES, arg(1), arg(2)};
+            alarms[id] = a;
+            d << "hsyncs=" << (arg(0) & 0xFFFF) << " cb=" << hex(arg(1)) << " arg=" << hex(arg(2)) << " -> " << id;
+            note(num, num >= 0xFC ? (num == 0xFC ? "SetAlarm (SDK patch)" : "iSetAlarm (SDK patch)") : name, d.str());
+            ret_s(id);
+            return;
+        }
+        case 0x19: case -0x1F: case 0xFD: case 0xFF: {   // ReleaseAlarm(id)
+            int id = (int)arg(0);
+            bool found = alarms.erase(id) > 0;
+            d << "id=" << id << (found ? "" : " (not set)");
+            note(num, num >= 0xFC ? (num == 0xFD ? "ReleaseAlarm (SDK patch)" : "iReleaseAlarm (SDK patch)") : name, d.str());
+            ret_s(found ? id : -1);
+            return;
+        }
+        default: break;
+    }
+
     // A syscall number installed by the program itself (SetSyscall): run the
     // handler on the kernel stack like the real kernel does, then restore the
     // caller's registers (except v0) and resume after the syscall.
@@ -185,7 +215,7 @@ void Kernel::syscall() {
         }
         case 0x3E: ret(heap_end); break;
         case 0x64: case -0x68: d << "mode=" << arg(0); ret(0); break;
-        case 0x2F: ret(current); break;
+        case 0x2F: case -0x2F: ret(current); break;   // (i)GetThreadId
         case 0x7F: ret(RAM_SIZE); break;
         case 0x02: case 0x70: case 0x71: ret(0); break;
 
@@ -194,6 +224,9 @@ void Kernel::syscall() {
             auto& list = table[(int)arg(0)];
             list.push_back(Handler{arg(1), arg(3)});
             d << "cause=" << arg(0) << " handler=" << hex(arg(1)) << " arg=" << hex(arg(3));
+            // Log every registration (only the first call per syscall is logged otherwise).
+            if (emu.trace_syscalls && syscall_counts[num] > 0)
+                std::printf("[syscall] %-24s %s\n", name.c_str(), d.str().c_str());
             ret((uint32_t)list.size());
             break;
         }
@@ -221,8 +254,6 @@ void Kernel::syscall() {
             d << "a0=" << arg(0);
             ret(1);
             break;
-        case 0x18: d << "ticks=" << arg(0) << " cb=" << hex(arg(1)); ret(1); break;   // SetAlarm (never fires yet)
-        case 0x19: ret(0); break;
         case 0x6B: ret(0); break;                                      // SifStopDma (before an IOP reset)
         case 0x7C: {  // Deci2Call(op, u32* args): dev-kit debug channel. op 0x10 = kputs(args[0]).
             int op = (int)arg(0);
@@ -503,7 +534,7 @@ void Kernel::reschedule() {
 }
 
 bool Kernel::idle_skip() {
-    uint64_t c = emu.dev->cycles_to_next_irq();
+    uint64_t c = std::min(emu.dev->cycles_to_next_irq(), cycles_to_next_alarm());
     if (c == UINT64_MAX) return false;
     emu.dev->advance(c);
     idle_skips++;
@@ -542,6 +573,7 @@ static uint32_t deliverable_dmac(const Kernel& k, const Devices& dev) {
 bool Kernel::irq_pending() const {
     if (emu.dev && deliverable_intc(*this, *emu.dev)) return true;
     if (emu.dev && deliverable_dmac(*this, *emu.dev)) return true;
+    if (due_alarm()) return true;
     if (!emu.iop || emu.iop->to_ee.empty()) return false;
     auto it = dmac_handlers.find(5);
     return it != dmac_handlers.end() && !it->second.empty() && emu.iop->ee_receive_buffer() != 0;
@@ -553,16 +585,16 @@ void Kernel::deliver_irq() {
         int cause = __builtin_ctz(pend);
         emu.dev->intc_stat &= ~(1u << cause);      // the kernel acknowledges INTC_STAT
         const Handler& h = intc_handlers[cause].front();
-        irq_frames.push_back(emu.cpu);
-        Cpu& c = emu.cpu;
-        c.set32s(4, (uint32_t)cause);
-        c.set32s(5, h.arg);
-        c.set32s(6, 0);
-        c.set32s(29, IRQ_STACK_TOP - 0x400 * (uint32_t)irq_frames.size());
-        c.set32s(31, IRQ_RETURN_MAGIC);
-        c.branch_pending = false;
-        c.pc = h.func;
+        enter_handler(h.func, (uint32_t)cause, h.arg, 0);
         intc_delivered[cause]++;
+        return;
+    }
+    // Kernel alarms (SetAlarm): the real kernel runs them from its timer 3 interrupt.
+    if (const Alarm* a = due_alarm()) {
+        Alarm al = *a;
+        alarms.erase(al.id);
+        enter_handler(al.func, (uint32_t)al.id, (uint32_t)((emu.dev->cycles / HSYNC_CYCLES) & 0xFFFF), al.arg);
+        alarms_fired++;
         return;
     }
     // Completed DMA channels with a handler (DMAC interrupt).
@@ -570,15 +602,7 @@ void Kernel::deliver_irq() {
         int ch = __builtin_ctz(pend);
         emu.dev->d_stat &= ~(1u << ch);            // the kernel acknowledges D_STAT
         const Handler& h = dmac_handlers[ch].front();
-        irq_frames.push_back(emu.cpu);
-        Cpu& c = emu.cpu;
-        c.set32s(4, (uint32_t)ch);
-        c.set32s(5, h.arg);
-        c.set32s(6, 0);
-        c.set32s(29, IRQ_STACK_TOP - 0x400 * (uint32_t)irq_frames.size());
-        c.set32s(31, IRQ_RETURN_MAGIC);
-        c.branch_pending = false;
-        c.pc = h.func;
+        enter_handler(h.func, (uint32_t)ch, h.arg, 0);
         dmac_delivered[ch]++;
         return;
     }
@@ -592,16 +616,36 @@ void Kernel::deliver_irq() {
     for (size_t i = 0; i < ep.pkt.size(); i++) emu.mem.write8(buf + (uint32_t)i, ep.pkt[i]);
 
     const Handler& h = dmac_handlers[5].front();
+    enter_handler(h.func, 5, h.arg, 0);   // a0 = channel
+    irqs_delivered++;
+}
+
+// Run an interrupt-context handler(a0, a1, a2) on the IRQ stack; IRQ_RETURN_MAGIC
+// restores the interrupted context.
+void Kernel::enter_handler(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2) {
     irq_frames.push_back(emu.cpu);
     Cpu& c = emu.cpu;
-    c.set32s(4, 5);                 // channel
-    c.set32s(5, h.arg);
-    c.set32s(6, 0);
+    c.set32s(4, a0);
+    c.set32s(5, a1);
+    c.set32s(6, a2);
     c.set32s(29, IRQ_STACK_TOP - 0x400 * (uint32_t)irq_frames.size());
     c.set32s(31, IRQ_RETURN_MAGIC);
     c.branch_pending = false;
-    c.pc = h.func;
-    irqs_delivered++;
+    c.pc = func;
+}
+
+const Alarm* Kernel::due_alarm() const {
+    if (!emu.dev) return nullptr;
+    const Alarm* best = nullptr;
+    for (auto& [id, a] : alarms)
+        if (a.due <= emu.dev->cycles && (!best || a.due < best->due)) best = &a;
+    return best;
+}
+
+uint64_t Kernel::cycles_to_next_alarm() const {
+    uint64_t best = UINT64_MAX;
+    for (auto& [id, a] : alarms) best = std::min(best, a.due > emu.dev->cycles ? a.due - emu.dev->cycles : 0);
+    return best;
 }
 
 void Kernel::irq_return() {
@@ -620,8 +664,26 @@ std::string Kernel::describe_threads() const {
         o << "  thread " << t.id << ": prio " << t.priority << ", " << st[(int)t.state];
         if (t.state == ThreadState::WaitSema) o << " (sema " << t.wait_sema << ")";
         char b[32];
-        std::snprintf(b, sizeof b, ", pc 0x%08X", t.id == current ? emu.cpu.pc : t.ctx.pc);
-        o << b << "\n";
+        // The running thread: its own registers, not those of an interrupt handler on top of it.
+        const Cpu& c = t.id == current ? (irq_frames.empty() ? emu.cpu : irq_frames.front()) : t.ctx;
+        std::snprintf(b, sizeof b, ", pc 0x%08X", c.pc);
+        o << b;
+        // Heuristic backtrace: ra, then stack words that look like return
+        // addresses (the instruction 8 bytes earlier is a JAL/JALR).
+        auto is_ret = [&](uint32_t a) {
+            if (a < 0x00100000 || a >= 0x01000000 || (a & 3)) return false;
+            uint32_t w = emu.mem.read32(a - 8);
+            return (w >> 26) == 3 || ((w >> 26) == 0 && (w & 0x3F) == 9);
+        };
+        std::snprintf(b, sizeof b, ", ra 0x%08X, stack:", c.r32(31));
+        o << b;
+        uint32_t sp = c.r32(29);
+        int found = 0;
+        for (uint32_t a = sp; a < sp + 0x600 && found < 8 && sp >= 0x00100000 && sp < 0x02000000; a += 4) {
+            uint32_t v = emu.mem.read32(a);
+            if (is_ret(v)) { std::snprintf(b, sizeof b, " %08X", v); o << b; found++; }
+        }
+        o << "\n";
     }
     return o.str();
 }
