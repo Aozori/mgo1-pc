@@ -26,7 +26,7 @@ The run ends with a report: halt reason, registers, every thread's state, syscal
 | `src/vu0.*` | VU0 macro mode (COP2): VF/VI/control registers, ACC, Q/I/R, 4 KB data memory; arithmetic incl. broadcast/Q/I/ACC forms, integer ops, FTOI/ITOF, DIV/SQRT/RSQRT, MOVE/MR32/MTIR/MFIR, VU-memory loads/stores, CLIP, OPMULA/OPMSUB, R-register ops, QMFC2/QMTC2/CFC2/CTC2/LQC2/SQC2/BC2. Microprograms (VCALLMS) halt; flags not computed |
 | `src/iop.*` | **HLE IOP (SIF):** 2 MB IOP RAM, SIF registers (status reg 4 is write-1-to-clear, ready bits return after a reset), EE→IOP DMA (`SifSetDma`) with command parsing (INIT, RESET, RPC BIND/CALL/RDATA), IOP→EE reply packets delivered as SIF0 DMA interrupts. RPC servers are logging stubs (zeroed results) plus per-server HLE: LOADFILE (`0x80000006`) answers version `"3000"` and accepts module loads; **FILEIO (`0x80000001`)** answers version `"3000"` and serves open/close/read/lseek on `cdrom0:` from the ISO. File I/O replies arrive asynchronously, as in the SDK: the RPC is accepted, then a completion record is written into the EE buffer and command `0x80000011` is sent |
 | `src/iso.*` | read-only ISO 9660 reader for the user's disc (`--iso`), case-insensitive paths, `;1` ignored |
-| `src/devices.*` | **Timing:** EE timers T0–T3 (COUNT/MODE/COMP/HOLD, write-1-to-clear flags, compare/overflow events, zero-return), INTC_STAT/INTC_MASK, and a VBlank generator (NTSC 59.94 Hz, causes 2/3). Clocked at 1 EE cycle per instruction (bus = cycles/2) and can report the cycles until the next enabled interrupt (for idle skipping) |
+| `src/devices.*` | **DMA controller:** 10 channels (CHCR/MADR/QWC/TADR/ASR/SADR), D_CTRL/D_STAT (status write-1-clear, mask write-1-toggle)/D_PCR/enable registers. A transfer runs completely when CHCR is written with STR: normal mode and source chain mode (refe/cnt/next/ref/refs/call/ret/end, TTE, IRQ+TIE stop, call/ret stack). Scratchpad channels (8/9) really copy; GIF/VIF/IPU data is counted but not processed yet. Completion clears STR, sets D_STAT, and raises the channel's DMAC interrupt if enabled. **Timing:** EE timers T0–T3 (COUNT/MODE/COMP/HOLD, write-1-to-clear flags, compare/overflow events, zero-return), INTC_STAT/INTC_MASK, and a VBlank generator (NTSC 59.94 Hz, causes 2/3). Clocked at 1 EE cycle per instruction (bus = cycles/2) and can report the cycles until the next enabled interrupt (for idle skipping) |
 | `src/kernel.*` | HLE kernel (PS2SDK syscall numbering): threads with a priority scheduler (no time slicing), semaphores, SetupThread/SetupHeap, ReferThreadStatus, OSD config, interrupt/alarm/SIF stubs, and **user-installed syscalls** (SetSyscall) run like the real kernel (own stack, caller registers restored except v0) |
 | `src/main.cpp` | loader (flat image at `0x00100000`) and report |
 
@@ -61,7 +61,15 @@ It then looped in `Ipk_Load_maybe`, because the file I/O server stub failed its 
 
 **With the file I/O server added** (and `--iso`), the boot loads **`MODNCD.IPK`**: open → fd 3, lseek → 650,160 bytes, read → EE `0x00F00000`, close. It then loads **`PLD.IRX`** and reaches graphics init. This takes about 0.4 s of emulated time.
 
-It **stops waiting for DMA channel 2 (GIF → GS)**. The SDK prints its DMA timeout dump through `Deci2Call` (now logged as `[deci2]`): `D2_CHCR=00000105`, meaning the transfer is still marked running. That wait is in the SDK DMA code around `0x0018211C`, called from `0x001440D0` in `GameThread`'s graphics init `0x00144020`. Next: DMA controller + GIF/GS (see docs/NOTES.md roadmap).
+It then stopped in graphics init, where the SDK's GIF DMA wait timed out (`D2_CHCR=00000105`).
+
+**With the DMA controller added,** the boot runs to about 2.6 million instructions:
+1. **Graphics init's VRAM clear:** 16 GIF transfers, 262,240 qwords (all 4 MB of GS memory); `sceGsSyncPath` (`0x00182090`) passes.
+2. **Controller library:** binds `0x80001300`; prints `libdbc: Module version mismatch [libdbc.a = 3.20, dbcman.irx = 0.00]` because the stub's version reply is zero.
+3. **File I/O fn 23 (devctl)** on `cdrom0:` gets EIO (not implemented).
+4. **Network stack:** `*** libeenet version 1.1.33 ***`, five more threads (4–8), servers `0x80000F80` and `0x0A31108E`, then `eenetctl: Waiting I/F Event`.
+
+It then **idles indefinitely**: `GameThread` sleeps and the network threads wait, with only the SDK timer firing. The EE network stack waits for **interface events that the IOP-side network drivers deliver by calling RPC servers the EE registers**, and the HLE IOP doesn't do that yet. Next: see docs/NOTES.md roadmap.
 
 How the IOP replies get in: the kernel delivers each queued IOP packet between instructions, as long as no handler or user syscall is running. It writes the packet into the EE receive buffer and calls the registered SIF0 DMA handler on its own stack, with the interrupted context restored afterwards. A thread blocked waiting for that reply doesn't count as a deadlock while a packet is pending.
 
@@ -69,7 +77,8 @@ How the IOP replies get in: the kernel delivers each queued IOP packet between i
 - Interrupts: SIF0 DMA (IOP replies) and INTC causes with a registered handler (timers, VBlank) are delivered; only the first handler per cause is called. GS, VIF, IPU, SPU2 interrupts aren't generated.
 - Timing is approximate (1 cycle per instruction). A thread waiting on something no interrupt will ever cause just idle-skips through timer events until the step limit (no "stuck forever" detection yet).
 - IOP RPC servers are stubs except LOADFILE and FILEIO (open/close/read/lseek only; `cdrom0:` only). Results are zeroed elsewhere, which is "success" for many calls but not real data (CD/DVD `sceCdRead`, pad, sound, network all to do).
-- No DMA controller: transfers started by writing a channel's CHCR never complete, and the data goes nowhere.
+- DMA completes instantly (no timing) and GIF/VIF/IPU data isn't processed: nothing is drawn yet, and VU1 microprograms sent over VIF1 aren't run. Destination-chain mode (SPR_FROM with tags) isn't implemented.
+- The IOP never calls RPC servers the EE registers (IOP → EE RPC), so EE libraries that wait for IOP-initiated events (network interface events) wait forever.
 - VU0 macro mode only: no VU0 microprograms and no VU1; MAC/status flags aren't computed. No GS, DMA or SPU2 (halt or stub).
 - FPU uses IEEE floats; the PS2 FPU has no NaN/Inf and different rounding (to fix where it matters).
 - A syscall in a branch delay slot that switches threads would lose the branch target (not seen in practice).

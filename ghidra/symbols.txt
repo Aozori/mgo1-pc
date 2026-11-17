@@ -390,5 +390,8 @@
 001F9DB8 FileIO_CompletionHandler f        # IOP->EE cmd 0x80000011: record in 0x002C0B80 (+0x440*n): {result, op, dest, size, data...}
 
 # --- graphics init (current runtime stop)
-00144020 Gfx_Init_maybe f                  # GameThread init call; starts a GIF DMA (channel 2) at 0x001440D0 and waits on it
+00144020 Gfx_ClearVram f                   # 16x GIF image upload of a zeroed 256 KB buffer (0x00D20000), syncing after each
 00200B98 Deci2_Kputs_maybe f               # Deci2Call(0x10, &str): dev-kit debug print (SDK DMA timeout dumps)
+00182090 sceGsSyncPath f                     # waits VIF1/GIF DMA idle, VIF1_STAT & GIF_STAT idle, VU1 stopped; prints a register dump on timeout
+00183040 sceDmaSend_maybe f
+00182D10 sceDmaGetChan_maybe f              # (channel) -> channel register base

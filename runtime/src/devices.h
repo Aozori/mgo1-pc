@@ -20,9 +20,28 @@ struct EeTimer {
     uint64_t acc = 0;   // EE cycles accumulated toward the next count
 };
 
+// DMA controller channels: 0 VIF0, 1 VIF1, 2 GIF, 3 IPU_FROM, 4 IPU_TO, 5 SIF0,
+// 6 SIF1, 7 SIF2, 8 SPR_FROM, 9 SPR_TO. Registers at the channel base: CHCR +0x00,
+// MADR +0x10, QWC +0x20, TADR +0x30, ASR0 +0x40, ASR1 +0x50, SADR +0x80.
+// CHCR: 0 DIR, 2-3 MOD (0 normal, 1 chain, 2 interleave), 4-5 ASP, 6 TTE, 7 TIE,
+// 8 STR (start / busy), 16-31 TAG.
+struct DmaChannel {
+    uint32_t chcr = 0, madr = 0, qwc = 0, tadr = 0, asr0 = 0, asr1 = 0, sadr = 0;
+    uint64_t transfers = 0, qwords = 0;
+};
+constexpr int DMA_CHANNELS = 10;
+extern const uint32_t DMA_CHANNEL_BASE[DMA_CHANNELS];
+extern const char* const DMA_CHANNEL_NAME[DMA_CHANNELS];
+
 struct Devices : HwHandler {
     Emu& emu;
     EeTimer timer[4];
+    DmaChannel dma[DMA_CHANNELS];
+    // D_STAT: 0-9 channel interrupt status (write 1 clears), 16-25 channel interrupt
+    // mask (write 1 toggles). D_ENABLER bit 16 = all DMA suspended.
+    uint32_t d_ctrl = 0, d_stat = 0, d_pcr = 0, d_sqwc = 0, d_rbsr = 0, d_rbor = 0, d_stadr = 0;
+    uint32_t d_enable = 0x1201;
+    uint64_t dma_errors = 0;
     uint32_t intc_stat = 0, intc_mask = 0;
     uint64_t cycles = 0;                       // EE cycles since boot
     // NTSC: 294.912 MHz / 59.94 Hz; VBlank lasts ~22.5 of 262.5 lines.
@@ -44,6 +63,9 @@ struct Devices : HwHandler {
     void raise(int cause) { intc_stat |= 1u << cause; }
 
   private:
+    void dma_start(int ch);                    // CHCR written with STR: run the whole transfer now
+    void dma_move(int ch, uint32_t addr, uint32_t qwc);   // one block to/from the channel's peripheral
+    bool qword_ptr(uint32_t addr, uint8_t*& p);           // RAM or scratchpad (bit 31) qword
     void step_timer(int n, uint64_t increments);
     uint64_t timer_divisor(int n) const;       // EE cycles per count
 };

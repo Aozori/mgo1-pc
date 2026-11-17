@@ -417,7 +417,13 @@ set MGO_PROG=stage_ntmenu2.bin & ghidra\run_script.cmd ApplyOverlayHeader.java
 - **completion:** the IOP later sends command **`0x80000011`** after writing a record at `0x002C0B80` (`+0x440*n`): {result, op type, dest pointer, size, data…}. `FileIO_CompletionHandler` copies the data and the caller wakes on its semaphore (sema id = word 0 of the request).
 - Request layouts: open fn 0 (`+0xC` mode, `+0x14` path), close fn 1 (`+0xC` fd), read fn 2 (`+0xC` fd, `+0x10` EE buffer, `+0x14` size), lseek fn 4 (`+0xC` fd, `+0x10` offset, `+0x14` whence). For read, the IOP writes the data straight to the EE buffer (DMA) and the record's head/tail byte counts are 0.
 
-**Current blocker: DMA + graphics.** Graphics init (`0x00144020` → `0x001440D0`) starts a **GIF DMA (channel 2)** and the SDK's DMA wait times out (`D2_CHCR=0x105`, still running), printing its register dump via `Deci2Call` (kputs). Needed first: a DMA controller model (channels' CHCR/MADR/QWC/TADR, D_STAT/D_CTRL, completion + DMAC interrupts). Transfers to the GIF can initially complete without drawing, to get past init; a GS emulation/renderer comes after.
+**DMA controller: done** (`runtime/src/devices.*`). Graphics init's VRAM clear (16 GIF chain transfers, 4 MB) completes and `sceGsSyncPath` passes. GIF/VIF data is counted but not yet drawn; a GS emulation/renderer is still roadmap item 5.
+
+**Current blocker: network bring-up waits for the IOP.** After graphics init the boot initializes the controller library (`libdbc`, server `0x80001300`) and **libeenet 1.1.33** (threads 4–8, servers `0x80000F80` / `0x0A31108E`), prints `eenetctl: Waiting I/F Event`, and idles forever. On real hardware the IOP-side drivers (`ent_smap`, `ent_ppp`, eenetctl's IOP part, from `MODNCD.IPK`) **call back into RPC servers the EE registers** (`SceEENetCtlRpcServerThread`, the `ent_smap`/`ent_ppp` RPC servers) to report interface and cable events. The EE's server side is the `0x80000009`/`0x8000000A` handlers registered by `sceSifInitRpc` (`0x001F9100` / `0x001F9320`). Options:
+- **HLE the IOP side of the network drivers:** bind to the EE's servers and send the "interface attached / link up" calls the EE expects. Faithful, and the way to eventually route traffic to OS sockets.
+- **Short-circuit at the EE level** (e.g. make `Net_WaitLinkEvent` succeed) to reach stage loading sooner, at the cost of a fake network state.
+
+Also seen and still to fix: the `libdbc` version reply (`0x80001363`; the EE expects `dbcman.irx` 3.20, needed for the controller) and file I/O fn 23 (devctl on `cdrom0:`).
 4. **Stage loading:** `GM_StartLoader("ntmenu2")` works once file I/O and the STGDEC worker run, because the archive/stage format is already understood.
 5. **Graphics (GS/VIF/VU1), sound (SPU2), pad, network** (libeenet → OS sockets; see the Network sections).
 6. **Static recompiler:** translate `MGS3_N.ELF` + the stage overlays to C against this runtime, verified against the interpreter.

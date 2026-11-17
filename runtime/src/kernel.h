@@ -43,6 +43,7 @@ struct Kernel {
     std::vector<Cpu> irq_frames;             // interrupted contexts while a handler runs
     uint64_t irqs_delivered = 0;
     std::map<int, uint64_t> intc_delivered;  // by cause
+    std::map<int, uint64_t> dmac_delivered;  // by DMA channel (excluding SIF0 packets)
     uint64_t idle_skips = 0, idle_cycles = 0;
 
     // Idle: no thread can run and nothing is pending. Fast-forward devices to the

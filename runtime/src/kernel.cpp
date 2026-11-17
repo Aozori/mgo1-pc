@@ -54,6 +54,7 @@ std::string syscall_name(int n) {
         case 0x45: return "PollSema";
         case -0x46: return "iPollSema";
         case 0x47: return "ReferSemaStatus";
+        case -0x48: return "iReferSemaStatus";
         case 0x4A: return "SetOsdConfigParam";
         case 0x4B: return "GetOsdConfigParam";
         case 0x4C: return "GetGsHParam";
@@ -206,7 +207,17 @@ void Kernel::syscall() {
             d << "cause=" << arg(0);
             ret(1);
             break;
-        case 0x11: case 0x13: case 0x16: case 0x17: case -0x1C: case -0x1D:
+        case 0x16: case -0x1C:   // _EnableDmac(channel): D_STAT channel interrupt mask
+            emu.dev->d_stat |= 1u << (16 + (arg(0) & 15));
+            d << "channel=" << arg(0);
+            ret(1);
+            break;
+        case 0x17: case -0x1D:   // _DisableDmac(channel)
+            emu.dev->d_stat &= ~(1u << (16 + (arg(0) & 15)));
+            d << "channel=" << arg(0);
+            ret(1);
+            break;
+        case 0x11: case 0x13:
             d << "a0=" << arg(0);
             ret(1);
             break;
@@ -403,7 +414,7 @@ void Kernel::syscall() {
             d << "id=" << id;
             break;
         }
-        case 0x47: {  // ReferSemaStatus(id, ee_sema_t*)
+        case 0x47: case -0x48: {  // ReferSemaStatus / iReferSemaStatus(id, ee_sema_t*)
             int id = (int)arg(0);
             auto it = semas.find(id);
             if (it == semas.end()) { ret_s(-1); break; }
@@ -516,8 +527,21 @@ bool Kernel::current_runnable() const {
     return s == ThreadState::Running || s == ThreadState::Ready;
 }
 
+// Completed DMA channels (D_STAT status & mask) that have a handler. SIF0 (5) is
+// driven by IOP packets instead (see deliver_irq).
+static uint32_t deliverable_dmac(const Kernel& k, const Devices& dev) {
+    uint32_t pend = dev.d_stat & (dev.d_stat >> 16) & 0x3FF & ~(1u << 5), out = 0;
+    for (int ch = 0; ch < DMA_CHANNELS; ch++) {
+        if (!(pend & (1u << ch))) continue;
+        auto it = k.dmac_handlers.find(ch);
+        if (it != k.dmac_handlers.end() && !it->second.empty()) out |= 1u << ch;
+    }
+    return out;
+}
+
 bool Kernel::irq_pending() const {
     if (emu.dev && deliverable_intc(*this, *emu.dev)) return true;
+    if (emu.dev && deliverable_dmac(*this, *emu.dev)) return true;
     if (!emu.iop || emu.iop->to_ee.empty()) return false;
     auto it = dmac_handlers.find(5);
     return it != dmac_handlers.end() && !it->second.empty() && emu.iop->ee_receive_buffer() != 0;
@@ -539,6 +563,23 @@ void Kernel::deliver_irq() {
         c.branch_pending = false;
         c.pc = h.func;
         intc_delivered[cause]++;
+        return;
+    }
+    // Completed DMA channels with a handler (DMAC interrupt).
+    if (uint32_t pend = emu.dev ? deliverable_dmac(*this, *emu.dev) : 0) {
+        int ch = __builtin_ctz(pend);
+        emu.dev->d_stat &= ~(1u << ch);            // the kernel acknowledges D_STAT
+        const Handler& h = dmac_handlers[ch].front();
+        irq_frames.push_back(emu.cpu);
+        Cpu& c = emu.cpu;
+        c.set32s(4, (uint32_t)ch);
+        c.set32s(5, h.arg);
+        c.set32s(6, 0);
+        c.set32s(29, IRQ_STACK_TOP - 0x400 * (uint32_t)irq_frames.size());
+        c.set32s(31, IRQ_RETURN_MAGIC);
+        c.branch_pending = false;
+        c.pc = h.func;
+        dmac_delivered[ch]++;
         return;
     }
 

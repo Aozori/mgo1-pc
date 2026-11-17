@@ -87,6 +87,14 @@ int main(int argc, char** argv) {
     std::printf("INTC mask 0x%08X; interrupts delivered by cause:", dev.intc_mask);
     for (auto& [cause, cnt] : kernel.intc_delivered) std::printf(" %d:%llu", cause, (unsigned long long)cnt);
     std::printf("\n");
+    std::printf("DMA:");
+    for (int ch = 0; ch < DMA_CHANNELS; ch++)
+        if (dev.dma[ch].transfers)
+            std::printf(" %s %llu transfers/%llu qw;", DMA_CHANNEL_NAME[ch], (unsigned long long)dev.dma[ch].transfers,
+                        (unsigned long long)dev.dma[ch].qwords);
+    std::printf(" DMAC interrupts:");
+    for (auto& [ch, cnt] : kernel.dmac_delivered) std::printf(" %s:%llu", DMA_CHANNEL_NAME[ch], (unsigned long long)cnt);
+    std::printf("\n");
     std::printf("IOP: %llu SIF0 interrupts delivered, %zu packets still queued, %zu RPC servers bound\n",
                 (unsigned long long)kernel.irqs_delivered, iop.to_ee.size(), iop.servers.size());
     std::printf("file I/O: %zu files open, %llu bytes read from the disc\n", iop.files.size(), (unsigned long long)iop.bytes_read);
