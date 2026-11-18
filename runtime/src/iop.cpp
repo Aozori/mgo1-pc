@@ -204,6 +204,13 @@ void Iop::hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_s
         case 0x80001300:   // dbcman control (dbc.cpp)
             dbc_control(fn, in, in_size, out);
             break;
+        case 0x50494C42:   // "BLIP": Logitech lgaud.irx (USB headset audio, voice chat)
+            // lgAudInit (stage code) asks fn 0x10 for the driver version and halts the
+            // game ("wrong version of lgaud.irx! system halted") unless word 2 of the
+            // reply is 0x010A0600 (1.10.6). Everything else answers zeros: no headset.
+            if (fn == 0x10) put32(8, 0x010A0600u);
+            if (trace && ++lgaud_logged <= 16) std::printf("[iop] lgaud fn 0x%X (%u bytes)\n", fn, in_size);
+            break;
         case 0x80001101:   // netcnfif: network configuration (netcnf.cpp)
             netcnfif(fn, in, in_size, out);
             break;

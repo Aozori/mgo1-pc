@@ -8,8 +8,6 @@
 
 namespace {
 constexpr float FMAX = 3.4028235e38f;
-constexpr uint32_t CODE_MASK = 16 * 1024 - 1;
-constexpr uint32_t DATA_QW_MASK = 1024 - 1;   // 16 KB = 1024 quadwords
 
 inline uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 inline float bitsf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
@@ -29,14 +27,17 @@ struct Write {
 };
 }  // namespace
 
-Vu1::Vu1(Gs& g) : gs(g) { vf[0][3] = 1.0f; }
+Vu1::Vu1(Gs& g) : gs(g) {
+    vf[0][3] = 1.0f;
+    attach(gs.vu1_code.data(), (uint32_t)gs.vu1_code.size(), gs.vu1_data.data(), (uint32_t)gs.vu1_data.size(), false);
+}
 
 void Vu1::xgkick(uint32_t addr) {
     kicks++;
     GifPath& path = gs.path[0];
     path = GifPath{};
     for (uint32_t n = 0; n < 65536; n++) {
-        uint8_t* q = &gs.vu1_data[(addr & DATA_QW_MASK) * 16];
+        uint8_t* q = &data_mem[(addr & data_qw_mask) * 16];
         bool tag = !path.in_packet;
         bool eop = tag && ((q[1] >> 7) & 1);   // EOP = bit 15 of the tag
         gs.gif_qword(0, q);
@@ -74,19 +75,19 @@ void Vu1::set_q(float v, int latency) {
 
 void Vu1::run(uint32_t start) {
     programs++;
-    if (start != 0xFFFFFFFFu) pc = start & CODE_MASK;
+    if (start != 0xFFFFFFFFu) pc = start & code_mask;
     bool branch_pending = false, end_pending = false;
     uint32_t branch_target = 0;
-    const uint8_t* code = gs.vu1_code.data();
+    const uint8_t* code = code_mem;
     for (uint32_t steps = 0; steps < 1'000'000; steps++) {
         uint32_t lower, upper;
-        std::memcpy(&lower, code + (pc & CODE_MASK), 4);
-        std::memcpy(&upper, code + ((pc + 4) & CODE_MASK), 4);
+        std::memcpy(&lower, code + (pc & code_mask), 4);
+        std::memcpy(&upper, code + ((pc + 4) & code_mask), 4);
         uint32_t pc_now = pc;
         recent[steps & 31] = pc_now;
         tick++;
         settle(false);
-        pc = (pc + 8) & CODE_MASK;
+        pc = (pc + 8) & code_mask;
         instructions++;
 
         // ---- upper (FMAC) ----
@@ -253,7 +254,7 @@ void Vu1::run(uint32_t start) {
         }
 
         if (branch_pending) { pc = branch_target; branch_pending = false; }
-        if (branch) { branch_pending = true; branch_target = target & CODE_MASK; }
+        if (branch) { branch_pending = true; branch_target = target & code_mask; }
         if (end_pending) { settle(true); return; }
         if (upper & 0x40000000u) end_pending = true;   // E bit: one more pair (delay slot), then stop
     }
@@ -282,7 +283,7 @@ bool Vu1::exec_lower(uint32_t w, uint32_t pc_now, bool& branch, uint32_t& target
     uint32_t ftr = (w >> 16) & 31, fsr = (w >> 11) & 31;
     int32_t imm11 = sext(w & 0x7FF, 11);
     auto setvi = [&](uint32_t r, uint32_t v) { if (r) vi[r] = (uint16_t)v; };
-    auto mem = [&](uint32_t qw) -> uint8_t* { return &gs.vu1_data[(qw & DATA_QW_MASK) * 16]; };
+    auto mem = [&](uint32_t qw) -> uint8_t* { return &data_mem[(qw & data_qw_mask) * 16]; };
     auto first_comp = [&]() { int k = 0; while (k < 3 && !(dest & (8u >> k))) k++; return k; };
     auto bto = [&]() { return (uint32_t)((int32_t)pc_now + 8 + imm11 * 8); };
     switch (op) {
@@ -404,7 +405,7 @@ bool Vu1::exec_lower(uint32_t w, uint32_t pc_now, bool& branch, uint32_t& target
         case 0x64: { float a[4] = {p, p, p, p}; wvf(ftr, a); return true; }                                      // MFP
         case 0x68: setvi(it, gs.vif_top); return true;                                                          // XTOP
         case 0x69: setvi(it, gs.vif_itop); return true;                                                         // XITOP
-        case 0x6C: xgkick(vi[is]); return true;                                                                 // XGKICK
+        case 0x6C: if (!is_vu0) xgkick(vi[is]); return true;                                                                 // XGKICK
         case 0x70: case 0x71: case 0x72: case 0x73: {   // ESADD / ERSADD / ELENG / ERLENG
             const float* s = vf[fsr];
             float d = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];

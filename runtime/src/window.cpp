@@ -2,7 +2,7 @@
 //   arrows = D-pad        I / J / K / L = triangle / square / cross / circle
 //   Enter = START         Backspace or Right Shift = SELECT
 //   Q / E = L1 / R1       1 / 3 = L2 / R2        Z / C = L3 / R3
-//   Tab (hold) = run as fast as possible           F12 = screenshot
+//   Tab (hold) = run as fast as possible           F12 = screenshot   F11 = thread report
 // An XInput controller (Xbox layout) works too: A cross, B circle, X square,
 // Y triangle, Back select, Start start, shoulders L1/R1, triggers L2/R2, sticks.
 #include "window.h"
@@ -38,7 +38,7 @@ const wchar_t* CLASS_NAME = L"mgo1-run-window";
 
 struct Window::Impl {
     HWND hwnd = nullptr;
-    bool closed = false, focused = true, shot = false;
+    bool closed = false, focused = true, shot = false, report = false;
     bool keys[256] = {};
     BITMAPINFO bmi{};
     LARGE_INTEGER freq{}, base{}, last_present{}, title_at{};
@@ -55,6 +55,7 @@ struct Window::Impl {
                 case WM_KILLFOCUS: self->focused = false; std::memset(self->keys, 0, sizeof self->keys); break;
                 case WM_KEYDOWN: case WM_SYSKEYDOWN:
                     if (w == VK_F12 && !(l & (1 << 30))) self->shot = true;
+                    if (w == VK_F11 && !(l & (1 << 30))) self->report = true;
                     if (w < 256) self->keys[w] = true;
                     if (w == VK_SHIFT) self->keys[(GetKeyState(VK_RSHIFT) & 0x8000) ? VK_RSHIFT : VK_LSHIFT] = true;
                     if (m == WM_SYSKEYDOWN && w != VK_F4) return 0;   // keep Alt from opening the menu
@@ -200,4 +201,10 @@ bool Window::screenshot_requested() {
     bool s = impl->shot;
     impl->shot = false;
     return s;
+}
+
+bool Window::report_requested() {
+    bool r = impl->report;
+    impl->report = false;
+    return r;
 }

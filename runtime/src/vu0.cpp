@@ -3,7 +3,7 @@
 // fd = 10..6, funct = 5..0. funct 0x3C..0x3F selects the second table, indexed
 // by ((w >> 6) & 0x1F) << 2 | (w & 3).
 // Not modeled yet: MAC/status flag computation, PS2 float edge cases (no NaN/Inf),
-// microprograms (VCALLMS/VCALLMSR halt).
+// VCALLMS/VCALLMSR run VU0 microprograms through Gs::vu0_run (gs_vif0.cpp).
 #include "vu0.h"
 
 #include <cmath>
@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "emu.h"
+#include "gs.h"
 
 namespace {
 
@@ -340,7 +341,8 @@ void exec_cop2(Emu& e, uint32_t w, uint32_t pc) {
         }
         case 0x34: if (o.id()) v.vi[o.id()] = v.vi[o.is()] & v.vi[o.it()]; return;   // VIAND
         case 0x35: if (o.id()) v.vi[o.id()] = v.vi[o.is()] | v.vi[o.it()]; return;   // VIOR
-        case 0x38: case 0x39: halt_unimpl(e, pc, w, "microprogram call (VCALLMS/VCALLMSR)"); return;
+        case 0x38: if (e.gs) e.gs->vu0_run(((w >> 6) & 0x7FFF) * 8); return;   // VCALLMS imm15 (doublewords)
+        case 0x39: if (e.gs) e.gs->vu0_run(v.cmsar0 * 8); return;              // VCALLMSR: start at CMSAR0
         case 0x3C: case 0x3D: case 0x3E: case 0x3F: exec_special2(e, v, o, pc); return;
         default: halt_unimpl(e, pc, w, "special1"); return;
     }

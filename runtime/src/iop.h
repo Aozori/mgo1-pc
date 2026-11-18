@@ -99,7 +99,7 @@ struct Iop {
     void dbc_send(const uint8_t* in, uint32_t size);
     void dbc_write_status_table();
     void netcnfif(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out);   // netcnf.cpp
-    uint32_t netcnf_logged = 0;
+    uint32_t netcnf_logged = 0, lgaud_logged = 0;
 
     // Pads: scripted input (--pad "VBLANK:button[+button][/frames],...").
     struct PadEvent { uint64_t vblank = 0; uint32_t frames = 10, buttons = 0; };

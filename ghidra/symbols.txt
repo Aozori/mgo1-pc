@@ -487,3 +487,4 @@
 001BE2E0 getsockname f                      # PRU_SOCKADDR (15)
 001BE3E8 getpeername f                      # PRU_PEERADDR (16)
 001BECB0 poll f                             # 8-byte pollfd, timeout in ms (-1 = forever)
+0018E168 eenetctl_GetStatus f                # (ifname, type, int* out); type 2 = link state (3 = up)

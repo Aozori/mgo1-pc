@@ -13,7 +13,9 @@ constexpr int CAUSE_VIF1 = 5;
 uint64_t ld64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 }  // namespace
 
-Gs::Gs(Emu& e) : emu(e) {}
+Gs::Gs(Emu& e) : emu(e) {
+    vu0_micro.attach(vu0_code.data(), (uint32_t)vu0_code.size(), emu.vu0.mem, (uint32_t)sizeof emu.vu0.mem, true);
+}
 
 // ---------------------------------------------------------------------------
 // GS
@@ -357,6 +359,8 @@ bool Gs::hw_write(uint32_t phys, uint64_t v) {
         case 0x10003C20: return true;
         case 0x10003C30: vif_mark = (uint32_t)v; return true;
         // FIFOs: 128-bit stores arrive as two 64-bit writes.
+        case 0x10004000: fifo_lo[2] = v; return true;   // VIF0 FIFO
+        case 0x10004008: { uint8_t q[16]; std::memcpy(q, &fifo_lo[2], 8); std::memcpy(q + 8, &v, 8); vif0_words(q, 16); return true; }
         case 0x10005000: fifo_lo[0] = v; return true;
         case 0x10005008: { uint8_t q[16]; std::memcpy(q, &fifo_lo[0], 8); std::memcpy(q + 8, &v, 8); vif1_words(q, 16); return true; }
         case 0x10006000: fifo_lo[1] = v; return true;

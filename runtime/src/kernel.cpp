@@ -46,6 +46,7 @@ std::string syscall_name(int n) {
         case 0x33: return "WakeupThread";
         case -0x34: return "iWakeupThread";
         case 0x35: return "CancelWakeupThread";
+        case -0x36: return "iCancelWakeupThread";
         case 0x37: return "SuspendThread";
         case 0x39: return "ResumeThread";
         case 0x3C: return "SetupThread";
@@ -62,6 +63,8 @@ std::string syscall_name(int n) {
         case -0x48: return "iReferSemaStatus";
         case 0x4A: return "SetOsdConfigParam";
         case 0x4B: return "GetOsdConfigParam";
+        case 0x6E: return "SetOsdConfigParam2";
+        case 0x6F: return "GetOsdConfigParam2";
         case 0x4C: return "GetGsHParam";
         case 0x4D: return "GetGsVParam";
         case 0x4E: return "SetGsHParam";
@@ -419,7 +422,13 @@ void Kernel::syscall() {
             if (num > 0) reschedule();
             return;
         }
-        case 0x35: ret(0); break;
+        case 0x35: case -0x36: {  // (i)CancelWakeupThread(tid): clears pending wakeups, returns how many there were
+            int tid = (int)arg(0) == 0 ? current : (int)arg(0);
+            if (tid <= 0 || tid >= (int)threads.size()) { ret_s(-1); break; }
+            ret((uint32_t)threads[tid].wakeup_count);
+            threads[tid].wakeup_count = 0;
+            break;
+        }
         case 0x37: case 0x39: ret(0); break;
 
         case 0x40: {  // CreateSema(ee_sema_t*)
@@ -427,7 +436,9 @@ void Kernel::syscall() {
             Semaphore s;
             s.id = next_sema++;
             s.max_count = (int)emu.mem.read32(p + 4);
-            s.count = (int)emu.mem.read32(p + 8);
+            s.count = s.init_count = (int)emu.mem.read32(p + 8);
+            s.attr = emu.mem.read32(p + 0x10);
+            s.option = emu.mem.read32(p + 0x14);
             semas[s.id] = s;
             d << "init=" << s.count << " max=" << s.max_count << " -> id " << s.id;
             ret(s.id);
@@ -473,8 +484,18 @@ void Kernel::syscall() {
             int id = (int)arg(0);
             auto it = semas.find(id);
             if (it == semas.end()) { ret_s(-1); break; }
-            emu.mem.write32(arg(1) + 0, (uint32_t)it->second.count);
-            emu.mem.write32(arg(1) + 4, (uint32_t)it->second.max_count);
+            // ee_sema_t: count, max_count, init_count, wait_threads, attr, option.
+            // The HTTP library's send thread signals "send done" only when
+            // wait_threads > 0, so it has to be the real number of waiters.
+            int waiting = 0;
+            for (auto& t : threads)
+                if (t.state == ThreadState::WaitSema && t.wait_sema == id) waiting++;
+            emu.mem.write32(arg(1) + 0x00, (uint32_t)it->second.count);
+            emu.mem.write32(arg(1) + 0x04, (uint32_t)it->second.max_count);
+            emu.mem.write32(arg(1) + 0x08, (uint32_t)it->second.init_count);
+            emu.mem.write32(arg(1) + 0x0C, (uint32_t)waiting);
+            emu.mem.write32(arg(1) + 0x10, it->second.attr);
+            emu.mem.write32(arg(1) + 0x14, it->second.option);
             ret(id);
             break;
         }
@@ -489,6 +510,17 @@ void Kernel::syscall() {
             break;
         }
         case 0x4A: case 0x4E: case 0x4F: ret(0); break;
+        case 0x6E: case 0x6F: {  // Set/GetOsdConfigParam2(buf, size, offset): the extended settings block
+            // (date/time format, daylight saving, ...). Kept in the kernel; all zero = defaults.
+            uint32_t buf = arg(0), size = arg(1), off = arg(2);
+            for (uint32_t k = 0; k < size && off + k < osd_config2.size(); k++) {
+                if (num == 0x6E) osd_config2[off + k] = emu.mem.read8(buf + k);
+                else emu.mem.write8(buf + k, osd_config2[off + k]);
+            }
+            d << "buf=" << hex(buf) << " size=" << size << " offset=" << off;
+            ret(0);
+            break;
+        }
         case 0x4C: case 0x4D: emu.mem.write32(arg(0), 0); emu.mem.write32(arg(1), 0); ret(0); break;
 
         case 0x04: case 0x06: case 0x07:

@@ -184,6 +184,12 @@ int main(int argc, char** argv) {
             PadInput in = window->input();
             iop.live_buttons = in.buttons;
             std::memcpy(iop.live_sticks, in.sticks, 4);
+            if (window->report_requested()) {
+                std::printf("\n=== F11 report at VBlank %llu, %llu instructions ===\npc 0x%08X  ra 0x%08X  thread %d\n%s",
+                            (unsigned long long)dev.vblanks, (unsigned long long)emu.steps, emu.cpu.pc, emu.cpu.r32(31), kernel.current,
+                            kernel.describe_threads().c_str());
+                std::fflush(stdout);
+            }
             if (window->screenshot_requested()) {
                 char name[96];
                 std::snprintf(name, sizeof name, "disc/shots/window_%03llu_%06llu.png", (unsigned long long)++window_shots, (unsigned long long)dev.vblanks);
@@ -250,6 +256,9 @@ int main(int argc, char** argv) {
                 (unsigned long long)gs.vif_unpack_qwords, (unsigned long long)gs.vif_mpg_bytes, (unsigned long long)gs.vif_direct_qwords,
                 (unsigned long long)gs.vif_mscal);
     for (auto& [c, n] : gs.vif_cmds) std::printf(" %02X:%llu", c, (unsigned long long)n);
+    std::printf("\nVU0 micro: %llu programs (%llu instructions); VIF0: %llu MPG bytes, %llu unpacked qwords, %llu unknown commands",
+                (unsigned long long)gs.vu0_programs, (unsigned long long)gs.vu0_micro.instructions, (unsigned long long)gs.vif0_mpg_bytes,
+                (unsigned long long)gs.vif0_unpack_qwords, (unsigned long long)gs.vif0_errors);
     std::printf("\nVU1: %llu microprograms, %llu instructions, %llu XGKICKs, %llu errors", (unsigned long long)gs.vu1.programs,
                 (unsigned long long)gs.vu1.instructions, (unsigned long long)gs.vu1.kicks, (unsigned long long)gs.vu1.errors);
     std::printf("\n  microprogram starts (byte address:count):");

@@ -24,6 +24,17 @@ struct Vu1 {
     uint64_t programs = 0, instructions = 0, kicks = 0, errors = 0;
 
     void run(uint32_t start_bytes);          // start_bytes = 0xFFFFFFFF: continue (MSCNT)
+
+    // Memories this core runs on: VU1's (16 KB code, 16 KB data) by default; the
+    // second instance is VU0 in micro mode (4 KB code, 4 KB data, no XGKICK).
+    uint8_t* code_mem = nullptr;
+    uint8_t* data_mem = nullptr;
+    uint32_t code_mask = 16 * 1024 - 1;      // bytes
+    uint32_t data_qw_mask = 1024 - 1;        // quadwords
+    bool is_vu0 = false;
+    void attach(uint8_t* code, uint32_t code_bytes, uint8_t* data, uint32_t data_bytes, bool vu0) {
+        code_mem = code; data_mem = data; code_mask = code_bytes - 1; data_qw_mask = data_bytes / 16 - 1; is_vu0 = vu0;
+    }
     std::string hang_dump;                   // write code + data + registers here at the first hang (debugging)
     uint32_t recent[32] = {};                // last executed pcs (ring)
 

@@ -2,6 +2,7 @@
 // Syscall numbers follow the PS2SDK numbering (v1 = number; negative numbers
 // are the interrupt-context "i" variants). Unknown syscalls halt with a report.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -22,7 +23,8 @@ struct Thread {
 };
 
 struct Semaphore {
-    int id = 0, count = 0, max_count = 0;
+    int id = 0, count = 0, max_count = 0, init_count = 0;
+    uint32_t attr = 0, option = 0;
     bool deleted = false;
 };
 
@@ -37,6 +39,7 @@ struct Kernel {
     std::map<int, Semaphore> semas;
     int current = 0;               // running thread id
     int next_sema = 1;
+    std::array<uint8_t, 128> osd_config2{};   // Set/GetOsdConfigParam2 block
     uint32_t heap_start = 0, heap_end = 0;
     std::map<int, uint64_t> syscall_counts;
     std::map<int, uint32_t> user_syscalls;   // installed with SetSyscall(num, handler)

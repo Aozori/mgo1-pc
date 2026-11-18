@@ -246,6 +246,31 @@ void install_net_hooks(Emu& e, Hle& h) {
         Hle::ret(e, 0);
     });
 
+    // eenetctl status query (ifname, type, int* out): the game's in-match network
+    // check (0x0016E0C8) wants type 2 == 3 (interface up), else error 5007
+    // "Disconnected from network. Aborting game." The real code looks the name up in
+    // eenetctl's interface list, which the HLE never fills (-28 = not found).
+    h.install(0x0018E168u, "eenetctl_GetStatus", [](Emu& e) {
+        uint32_t type = Hle::arg(e, 1), out = Hle::arg(e, 2);
+        uint32_t v = type == 2 ? 3 : 0;
+        if (out) e.mem.write32(out, v);
+        static int logged = 0;
+        if (type != 2 && ++logged <= 10) log(e, "eenetctl status type %u asked (answered 0)", type);
+        Hle::ret(e, 0);
+    });
+
+    // eenetctl "interface down" (called by Net_IfDown 0x0016DC08, e.g. after a server
+    // disconnect): the game then sits in state 3 until the event semaphore fires
+    // with flag 0x4 (interface down), and Net_Poll returns to state 1 (idle).
+    h.install(0x0018E030u, "eenetctl_DownInterface", [](Emu& e) {
+        e.mem.write32(NET_EVENT_FLAGS, e.mem.read32(NET_EVENT_FLAGS) | 0x4);
+        int sema = (int)e.mem.read32(0x0028B530u);
+        auto it = e.kernel->semas.find(sema);
+        if (it != e.kernel->semas.end() && it->second.count < it->second.max_count) it->second.count++;
+        log(e, "network interface stopped");
+        Hle::ret(e, 0);
+    });
+
     // errno / h_errno accessors
     h.install(0x001BCC50u, "eenet_errno", [](Emu& e) { Hle::ret(e, ERRNO_ADDR); });
     h.install(0x001BCC88u, "eenet_h_errno", [](Emu& e) { Hle::ret(e, H_ERRNO_ADDR); });
@@ -335,7 +360,12 @@ void install_net_hooks(Emu& e, Hle& h) {
             if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK && !s->nonblocking && wait_ready(s->s, true, 5000))
                 r = ::send(s->s, data.data(), (int)len, 0);
         }
-        if (r < 0) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
+        if (r < 0) {
+            int w = WSAGetLastError();
+            static int send_errors = 0;
+            if (++send_errors <= 30) log(e, "%s(%u, %u bytes) failed: Winsock error %d", to ? "sendto" : "send", Hle::arg(e, 0), len, w);
+            set_errno(e, map_wsa(w)); Hle::ret(e, (uint32_t)-1); return;
+        }
         static int sends_logged = 0;
         if (++sends_logged <= 40)
             log(e, "%s(%u, %u bytes%s%s)", to ? "sendto" : "send", Hle::arg(e, 0), len, to ? " to " : "",
@@ -360,7 +390,17 @@ void install_net_hooks(Emu& e, Hle& h) {
         };
         int r = attempt();
         if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK && !dontwait && wait_ready(s->s, false, 2000)) r = attempt();
-        if (r < 0) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
+        if (r < 0) {
+            int w = WSAGetLastError();
+            static int recv_errors = 0;
+            if (w != WSAEWOULDBLOCK && ++recv_errors <= 30)
+                log(e, "%s(%u) failed: Winsock error %d", from ? "recvfrom" : "recv", Hle::arg(e, 0), w);
+            if (w == WSAEWOULDBLOCK && s->type == 1) {   // TCP polls with nothing to read: first few, then every 1000th
+                static uint64_t tcp_empty = 0;
+                if (++tcp_empty <= 5 || tcp_empty % 1000 == 0) log(e, "recv(%u): nothing yet (%llu such polls)", Hle::arg(e, 0), (unsigned long long)tcp_empty);
+            }
+            set_errno(e, map_wsa(w)); Hle::ret(e, (uint32_t)-1); return;
+        }
         static int recvs_logged = 0;
         if (++recvs_logged <= 40)
             log(e, "%s(%u) -> %d bytes%s%s", from ? "recvfrom" : "recv", Hle::arg(e, 0), r, from ? " from " : "",
@@ -408,6 +448,10 @@ void install_net_hooks(Emu& e, Hle& h) {
         timeval t{ms / 1000, (ms % 1000) * 1000};
         int r = any ? ::select(0, sets[0] ? &hs[0] : nullptr, sets[1] ? &hs[1] : nullptr, sets[2] ? &hs[2] : nullptr, &t) : 0;
         if (r == 0 && ms > 0 && any) note_timeout("select", (int)ms);
+        static int selects_logged = 0;
+        if (++selects_logged <= 30)
+            log(e, "select(nfds %u,%s%s%s timeout %s) -> %d", n, sets[0] ? " read" : "", sets[1] ? " write" : "", sets[2] ? " except" : "",
+                tv ? std::to_string(ms).append(" ms").c_str() : "none", r);
         if (r < 0) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
         for (int k = 0; k < 3; k++) {
             if (!sets[k]) continue;
@@ -560,6 +604,8 @@ void install_net_hooks(Emu& e, Hle& h) {
             if (rev) ready++;
         }
         if (!ready && any && ms > 0) note_timeout("poll", (int)ms);
+        static int polls_logged = 0;
+        if (++polls_logged <= 30) log(e, "poll(%u fds, timeout %d ms) -> %d", n, timeout, ready);
         Hle::ret(e, (uint32_t)ready);
     });
 

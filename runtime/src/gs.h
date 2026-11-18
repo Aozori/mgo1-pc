@@ -100,8 +100,24 @@ struct Gs {
     void vif1_words(const uint8_t* data, size_t bytes);   // DMA / FIFO data (multiple of 4 bytes)
     Vu1 vu1{*this};                     // runs what MSCAL/MSCALF/MSCNT start
 
+    // --- VU0 micro mode + VIF0 (gs_vif0.cpp) ---
+    // VU0 runs microprograms that VIF0 uploads (MPG) or the EE starts with
+    // VCALLMS/VCALLMSR; its registers are the EE's COP2 registers (emu.vu0) and
+    // its data memory is emu.vu0.mem. Programs run to their E-bit at once.
+    std::vector<uint8_t> vu0_code = std::vector<uint8_t>(4 * 1024, 0);
+    Vu1 vu0_micro{*this};               // attached to VU0's memories in the constructor
+    void vu0_run(uint32_t start_bytes); // copies emu.vu0 registers in, runs, copies them back
+    void vif0_words(const uint8_t* data, size_t bytes);
+    uint64_t vu0_programs = 0, vif0_unpack_qwords = 0, vif0_mpg_bytes = 0, vif0_errors = 0;
+    struct Vif0 {
+        uint32_t cycle = 0, mode = 0, mask = 0, mark = 0, code = 0, num = 0, itop = 0, itops = 0;
+        uint32_t row[4]{}, col[4]{};
+        uint32_t cmd = 0, left = 0, addr = 0;
+        std::vector<uint8_t> buf;
+    } vif0;
+
     // FIFOs (128-bit stores arrive as two 64-bit writes)
-    uint64_t fifo_lo[2]{};
+    uint64_t fifo_lo[3]{};              // [0] VIF1, [1] GIF, [2] VIF0
     bool hw_read(uint32_t phys, uint64_t& v);
     bool hw_write(uint32_t phys, uint64_t v);
 

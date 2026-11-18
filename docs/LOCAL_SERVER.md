@@ -40,6 +40,10 @@ server/
   `javac -encoding ISO-8859-1 -classpath "lib/*" -d bin @sources_list.txt`.
   `mgo1.config` (written by hand so it doesn't prompt): `DB_URL=jdbc:mysql://127.0.0.1:3306/mgops`,
   `DB_USER`, `DB_PASS`, `DB_POOL=4`, `DNS=no`, `LOBBIES=12`.
+- **Local patch (My Stats):** `PacketHandler` case `0x4102` answers with the session's own
+  profile and stats records, relabelled `0x4101`→`0x4103` and `0x4104`→`0x4105`. The game
+  waits for both (see `docs/KMSG_COMMANDS.md`); upstream sends a 24-byte `0x4103` only and the
+  game ends with error 1201 and then 800 (disconnected).
 - **Local patch:** `Globals.sendEvent` returns at once. Upstream it sends a
   notice ("X just hosted / joined a game", with the display name) to an external
   SaveMGO site; a local test server must not.
@@ -48,6 +52,19 @@ server/
   `-Djdk.net.unixdomain.tmpdir=E:/mgo1-pc/server/tmp`.
 
 ## Starting it
+
+One command starts whatever isn't running yet (hidden, logs in `server/`) and then the
+game in a live window:
+
+```
+tools\play_local.cmd -Iso "<path to the disc 2 ISO>"
+```
+
+(The `.cmd` wrapper runs the PowerShell script with `-ExecutionPolicy Bypass`; starting
+`.\tools\play_local.ps1` directly fails when script execution is disabled on the PC.)
+
+(`-Iso` can be left out when the `MGO_ISO` environment variable holds the path; `-NoGame`
+starts only the servers.) The servers keep running after the game closes. By hand:
 
 ```
 server/mariadb/bin/mysqld.exe --defaults-file=E:/mgo1-pc/server/data/my.ini --console

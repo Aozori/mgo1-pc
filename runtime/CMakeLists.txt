@@ -19,6 +19,7 @@ add_executable(mgo1-run
   src/jsifman.cpp
   src/gs.cpp
   src/gs_mem.cpp
+  src/gs_vif0.cpp
   src/vu1.cpp
   src/hle.cpp
   src/net.cpp

@@ -18,7 +18,7 @@ constexpr uint32_t D_CTRL = 0x1000E000u, D_STAT = 0x1000E010u, D_PCR = 0x1000E02
                    D_RBSR = 0x1000E040u, D_RBOR = 0x1000E050u, D_STADR = 0x1000E060u;
 constexpr uint32_t D_ENABLER = 0x1000F520u, D_ENABLEW = 0x1000F590u;
 constexpr uint32_t CHCR_STR = 1u << 8, CHCR_TIE = 1u << 7, CHCR_TTE = 1u << 6;
-constexpr int CH_VIF1 = 1, CH_GIF = 2, CH_SPR_FROM = 8, CH_SPR_TO = 9;
+constexpr int CH_VIF0 = 0, CH_VIF1 = 1, CH_GIF = 2, CH_SPR_FROM = 8, CH_SPR_TO = 9;
 constexpr uint32_t MAX_CHAIN_TAGS = 1u << 20;
 }  // namespace
 
@@ -38,11 +38,12 @@ bool Devices::qword_ptr(uint32_t addr, uint8_t*& p) {
 void Devices::dma_move(int ch, uint32_t addr, uint32_t qwc) {
     DmaChannel& c = dma[ch];
     c.qwords += qwc;
-    if (emu.gs && (c.chcr & 1) && (ch == CH_VIF1 || ch == CH_GIF)) {   // to the peripheral (DIR = from memory)
+    if (emu.gs && (c.chcr & 1) && (ch == CH_VIF0 || ch == CH_VIF1 || ch == CH_GIF)) {   // to the peripheral (DIR = from memory)
         for (uint32_t i = 0; i < qwc; i++) {
             uint8_t* q;
             qword_ptr(addr + i * 16, q);
             if (ch == CH_VIF1) emu.gs->vif1_words(q, 16);
+            else if (ch == CH_VIF0) emu.gs->vif0_words(q, 16);
             else emu.gs->gif_qword(2, q);
         }
     }
@@ -87,6 +88,7 @@ void Devices::dma_start(int ch) {
             if (c.chcr & CHCR_TTE) {                    // the tag's upper 64 bits go to the VIF (two VIF codes)
                 c.qwords++;
                 if (emu.gs && ch == CH_VIF1 && (c.chcr & 1)) emu.gs->vif1_words(t + 8, 8);
+                if (emu.gs && ch == CH_VIF0 && (c.chcr & 1)) emu.gs->vif0_words(t + 8, 8);
             }
             bool end = false;
             switch (id) {

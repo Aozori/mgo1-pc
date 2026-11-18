@@ -23,7 +23,8 @@ import hashlib
 import os
 import subprocess
 import sys
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+import socketserver
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -78,49 +79,105 @@ def deluser(q):
     return "0"
 
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "mgo-web-local"
+SHOWN_HEADERS = {"host", "content-length", "content-type", "user-agent", "connection", "accept",
+                 "accept-encoding", "accept-language", "cache-control", "pragma", "transfer-encoding", "expect"}
 
-    def log_message(self, fmt, *a):
-        pass
+
+def outline_params(qs: str) -> str:
+    """name=<len> for each parameter: never the values (they hold passwords)."""
+    out = []
+    for part in qs.split("&"):
+        if not part:
+            continue
+        k, _, v = part.partition("=")
+        out.append(f"{k}=<{len(v)}>")
+    return "&".join(out)
+
+
+class Handler(socketserver.StreamRequestHandler):
+    """A small HTTP/1.x server written for the game's own client: reads with a
+    time limit (a request that never completes is still answered and logged),
+    and logs an outline of each request without any parameter values."""
+
+    timeout = 5
+
+    def read_request(self):
+        data = b""
+        try:
+            while b"\r\n\r\n" not in data and b"\n\n" not in data and len(data) < 65536:
+                chunk = self.connection.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except (socket.timeout, OSError):
+            pass
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in data else (b"\n\n" if b"\n\n" in data else None)
+        head, body = (data.split(sep, 1) if sep else (data, b""))
+        lines = head.decode("latin-1").replace("\r\n", "\n").split("\n")
+        headers = {}
+        for line in lines[1:]:
+            k, _, v = line.partition(":")
+            if k.strip():
+                headers[k.strip().lower()] = v.strip()
+        want = int(headers.get("content-length", "0") or 0) if headers.get("content-length", "0").isdigit() else 0
+        if headers.get("expect", "").lower() == "100-continue" and len(body) < want:
+            # The client holds the body back until the server agrees to take it.
+            try:
+                self.connection.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            except OSError:
+                pass
+        try:
+            while len(body) < want:
+                chunk = self.connection.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+        except (socket.timeout, OSError):
+            pass
+        return lines[0] if lines else "", headers, body, sep is not None, want
 
     def handle(self):
-        try:
-            super().handle()
-        except ConnectionResetError:
-            pass   # the game closes with shutdown() right after reading the answer
-
-    def answer(self, body: bytes, ctype="text/plain"):
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def handle_any(self, extra: bytes = b""):
-        parts = urlsplit(self.path)
-        query = parse_qs(parts.query + ("&" + extra.decode("latin-1") if extra else ""), keep_blank_values=True, encoding="latin-1")
+        self.connection.settimeout(self.timeout)
+        line, headers, body, complete, want = self.read_request()
+        words = line.split()
+        method = words[0] if words else "?"
+        target = words[1] if len(words) > 1 else "/"
+        version = words[2] if len(words) > 2 else "(none)"
+        parts = urlsplit(target)
+        hdrs = ", ".join(f"{k}: {v}" if k in SHOWN_HEADERS else f"{k}: <{len(v)}>" for k, v in headers.items())
+        body_outline = outline_params(body.decode("latin-1")) if "=" in body.decode("latin-1") else f"<{len(body)} bytes>"
+        print(f"[web] {method} {parts.path} {version} query[{outline_params(parts.query)}]"
+              f"{'' if complete else ' (headers incomplete after 5 s)'}", flush=True)
+        if hdrs:
+            print(f"[web]   headers: {hdrs}", flush=True)
+        if body or want:
+            print(f"[web]   body: {body_outline} (content-length {want})", flush=True)
+        query = parse_qs(parts.query + ("&" + body.decode("latin-1") if body else ""), keep_blank_values=True, encoding="latin-1")
         q = {k: v[0] for k, v in query.items()}
         leaf = parts.path.rsplit("/", 1)[-1].split(".", 1)[0].lower()
-        print(f"[web] {self.command} {parts.path} params={sorted(q)}", flush=True)
         try:
-            if "policy" in self.path:
-                body = ARGS.policy.read_bytes() if ARGS.policy.exists() else b"Local test server.\n"
-                return self.answer(body)
-            fn = {"reguser": reguser, "deluser": deluser, "chgpswd": chgpswd}.get(leaf)
-            result = fn(q) if fn else "1"
+            if "policy" in target:
+                answer = ARGS.policy.read_bytes() if ARGS.policy.exists() else b"Local test server.\n"
+            else:
+                fn = {"reguser": reguser, "deluser": deluser, "chgpswd": chgpswd}.get(leaf)
+                result = fn(q) if fn else "1"
+                print(f"[web]   -> {result}", flush=True)
+                answer = result.encode()
         except Exception as e:
             print(f"[web]   error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-            result = "1"
-        print(f"[web]   -> {result}", flush=True)
-        self.answer(result.encode())
+            answer = b"1"
+        reply_version = "HTTP/1.1" if version == "HTTP/1.1" else "HTTP/1.0"
+        head = (f"{reply_version} 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {len(answer)}\r\n"
+                f"Connection: close\r\n\r\n").encode()
+        try:
+            self.connection.sendall(head + answer)
+        except OSError:
+            pass
 
-    def do_GET(self):
-        self.handle_any()
 
-    def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        self.handle_any(self.rfile.read(n) if n else b"")
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = False
 
 
 def main():
@@ -136,7 +193,7 @@ def main():
     ARGS = ap.parse_args()
     ARGS.db_pass = Path(ARGS.password_file).read_text().strip()
     ARGS.mariadb = str(Path(ARGS.mariadb).resolve())   # CreateProcess wants a full path
-    srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
+    srv = Server((ARGS.host, ARGS.port), Handler)
     print(f"[web] listening on {ARGS.host}:{ARGS.port}", flush=True)
     srv.serve_forever()
 

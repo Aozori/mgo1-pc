@@ -24,6 +24,7 @@ public:
     bool vblank(const FrameSource& frame);   // the frame is read only when it will be shown
     PadInput input() const;
     bool screenshot_requested();   // F12 pressed since the last call
+    bool report_requested();       // F11 pressed since the last call (thread report)
     struct Impl;
 private:
     std::unique_ptr<Impl> impl;
