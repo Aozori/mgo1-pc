@@ -133,6 +133,7 @@ static std::string hex(uint32_t v) {
 }
 
 void Kernel::syscall() {
+    if (emu.dev) emu.dev->irq_epoch++;
     Cpu& c = emu.cpu;
     int num = (int)(int32_t)c.r32(3);
     std::string name = syscall_name(num);
@@ -616,6 +617,15 @@ static uint32_t deliverable_intc(const Kernel& k, const Devices& dev) {
 // driven by IOP packets instead (see deliver_irq).
 static uint32_t deliverable_dmac(const Kernel& k, const Devices& dev) {
     return dev.d_stat & (dev.d_stat >> 16) & 0x3FF & ~(1u << 5) & k.dmac_hmask;
+}
+
+bool Kernel::irq_pending_cached() const {
+    if (!emu.dev) return irq_pending();
+    if (emu.dev->irq_epoch != irq_seen || (emu.iop && !emu.iop->to_ee.empty())) {
+        irq_cache = irq_pending();
+        irq_seen = emu.dev->irq_epoch;
+    }
+    return irq_cache;
 }
 
 bool Kernel::irq_pending() const {

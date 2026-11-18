@@ -44,6 +44,10 @@ struct Devices : HwHandler {
     uint64_t dma_errors = 0;
     uint32_t intc_stat = 0, intc_mask = 0;
     uint64_t cycles = 0;                       // EE cycles since boot
+    // Bumped by anything that can change whether an interrupt is deliverable
+    // (device time, register accesses, syscalls, HLE calls, kernel entry/exit):
+    // the kernel caches irq_pending() until it changes.
+    uint64_t irq_epoch = 0;
     // NTSC: 294.912 MHz / 59.94 Hz; VBlank lasts ~22.5 of 262.5 lines.
     static constexpr uint64_t VBLANK_PERIOD = 4920152;
     static constexpr uint64_t VBLANK_LENGTH = 421727;

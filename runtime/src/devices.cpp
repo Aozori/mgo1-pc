@@ -161,6 +161,7 @@ void Devices::step_timer(int n, uint64_t inc) {
 
 void Devices::advance(uint64_t n) {
     cycles += n;
+    irq_epoch++;
     for (int i = 0; i < 4; i++) {
         EeTimer& t = timer[i];
         if (!(t.mode & CUE)) continue;
@@ -208,6 +209,7 @@ uint64_t Devices::cycles_to_next_irq() const {
 }
 
 bool Devices::hw_read(uint32_t phys, uint64_t& v) {
+    irq_epoch++;
     if (emu.gs && emu.gs->hw_read(phys, v)) return true;
     switch (phys) {
         case D_CTRL: v = d_ctrl; return true;
@@ -249,6 +251,7 @@ bool Devices::hw_read(uint32_t phys, uint64_t& v) {
 }
 
 bool Devices::hw_write(uint32_t phys, uint64_t value) {
+    irq_epoch++;
     if (emu.gs && emu.gs->hw_write(phys, value)) return true;
     uint32_t v = (uint32_t)value;
     switch (phys) {

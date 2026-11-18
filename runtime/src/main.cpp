@@ -273,44 +273,53 @@ int main(int argc, char** argv) {
                 std::printf("screenshot: %s%s\n", name, gs.screenshot(name) ? "" : " (failed)");
             }
         }
-        if ((emu.steps & 1023) == 0) hot[emu.cpu.pc]++;
-        if (!trace_calls.empty()) {
-            uint32_t pc = emu.cpu.pc;
-            for (size_t k = active_calls.size(); k-- > 0;) {
-                ActiveCall& ac = active_calls[k];
-                if (pc == ac.ra && emu.cpu.r32(29) == ac.sp && kernel.current == ac.thread) {
-                    std::printf("  <- 0x%08X returns v0=0x%08X (%g as float, f0=%g)\n", ac.func, emu.cpu.r32(2),
-                                [&] { float f; uint32_t u = emu.cpu.r32(2); std::memcpy(&f, &u, 4); return (double)f; }(), (double)emu.cpu.fpr[0]);
-                    active_calls.erase(active_calls.begin() + (long)k);
-                    break;
+        // Instructions until the next device step (or a VBlank from an idle skip):
+        // nothing checked above can change in between.
+        const uint64_t batch_vblanks = dev.vblanks;
+        const bool per_step = !trace_calls.empty() || !watch_pcs.empty() || watch_mem;   // (debugging: look at every instruction)
+        do {
+            if ((emu.steps & 1023) == 0) hot[emu.cpu.pc]++;
+            if (!trace_calls.empty()) {
+                uint32_t pc = emu.cpu.pc;
+                for (size_t k = active_calls.size(); k-- > 0;) {
+                    ActiveCall& ac = active_calls[k];
+                    if (pc == ac.ra && emu.cpu.r32(29) == ac.sp && kernel.current == ac.thread) {
+                        std::printf("  <- 0x%08X returns v0=0x%08X (%g as float, f0=%g)\n", ac.func, emu.cpu.r32(2),
+                                    [&] { float f; uint32_t u = emu.cpu.r32(2); std::memcpy(&f, &u, 4); return (double)f; }(), (double)emu.cpu.fpr[0]);
+                        active_calls.erase(active_calls.begin() + (long)k);
+                        break;
+                    }
+                }
+                auto tc = trace_calls.find(pc);
+                if (tc != trace_calls.end() && tc->second > 0 && !emu.cpu.branch_pending) {
+                    tc->second--;
+                    std::printf("-> 0x%08X(a0=%08X a1=%08X a2=%08X a3=%08X t0=%08X t1=%08X  f12=%g f13=%g) ra=%08X VBlank %llu\n", pc,
+                                emu.cpu.r32(4), emu.cpu.r32(5), emu.cpu.r32(6), emu.cpu.r32(7), emu.cpu.r32(8), emu.cpu.r32(9),
+                                (double)emu.cpu.fpr[12], (double)emu.cpu.fpr[13], emu.cpu.r32(31), (unsigned long long)dev.vblanks);
+                    active_calls.push_back({pc, emu.cpu.r32(31), emu.cpu.r32(29), kernel.current});
                 }
             }
-            auto tc = trace_calls.find(pc);
-            if (tc != trace_calls.end() && tc->second > 0 && !emu.cpu.branch_pending) {
-                tc->second--;
-                std::printf("-> 0x%08X(a0=%08X a1=%08X a2=%08X a3=%08X t0=%08X t1=%08X  f12=%g f13=%g) ra=%08X VBlank %llu\n", pc,
-                            emu.cpu.r32(4), emu.cpu.r32(5), emu.cpu.r32(6), emu.cpu.r32(7), emu.cpu.r32(8), emu.cpu.r32(9),
-                            (double)emu.cpu.fpr[12], (double)emu.cpu.fpr[13], emu.cpu.r32(31), (unsigned long long)dev.vblanks);
-                active_calls.push_back({pc, emu.cpu.r32(31), emu.cpu.r32(29), kernel.current});
+            if (!watch_pcs.empty()) {
+                auto w = watch_pcs.find(emu.cpu.pc);
+                if (w != watch_pcs.end()) { w->second.hits++; w->second.callers[emu.cpu.r32(31)]++; }
             }
-        }
-        if (!watch_pcs.empty()) {
-            auto w = watch_pcs.find(emu.cpu.pc);
-            if (w != watch_pcs.end()) { w->second.hits++; w->second.callers[emu.cpu.r32(31)]++; }
-        }
-        uint64_t before = emu.steps;
-        uint32_t step_pc = emu.cpu.pc, step_ra = emu.cpu.r32(31);
-        ee_step(emu);
-        // 1 EE cycle per executed instruction; advance devices in small batches.
-        if (emu.steps != before && (emu.steps & 15) == 0) dev.advance(16);
-        if (watch_mem) {
-            uint32_t v = emu.mem.read32(watch_mem);
-            if (v != watch_val) {
-                std::printf("[watch-mem] 0x%08X: 0x%08X -> 0x%08X at pc 0x%08X (ra 0x%08X, thread %d, step %llu)\n", watch_mem,
-                            watch_val, v, step_pc, step_ra, kernel.current, (unsigned long long)emu.steps);
-                watch_val = v;
+            uint64_t before = emu.steps;
+            uint32_t step_pc = emu.cpu.pc, step_ra = emu.cpu.r32(31);
+            if (per_step) ee_step(emu);
+            else ee_run(emu, std::min<uint64_t>(16 - (emu.steps & 15), max_steps - emu.steps));
+            // 1 EE cycle per executed instruction; advance devices in small batches.
+            const bool tick = emu.steps != before && (emu.steps & 15) == 0;
+            if (tick) dev.advance(16);
+            if (watch_mem) {
+                uint32_t v = emu.mem.read32(watch_mem);
+                if (v != watch_val) {
+                    std::printf("[watch-mem] 0x%08X: 0x%08X -> 0x%08X at pc 0x%08X (ra 0x%08X, thread %d, step %llu)\n", watch_mem,
+                                watch_val, v, step_pc, step_ra, kernel.current, (unsigned long long)emu.steps);
+                    watch_val = v;
+                }
             }
-        }
+            if (tick) break;
+        } while (!emu.halted && emu.steps < max_steps && dev.vblanks == batch_vblanks);
     }
 
     gs.gs_sync();   // the drawing thread finishes before the report reads its counters

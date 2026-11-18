@@ -107,6 +107,9 @@ struct Gs {
         uint32_t dbg_path, dbg_prog; uint64_t dbg_run;                   // where the primitive came from (traces)
     };
     DrawCtx draw_ctx() const;
+    // draw_ctx() of the last primitive, kept until a register other than vertex data is written.
+    DrawCtx dctx_cache{};
+    bool dctx_dirty = true;
     uint32_t sample_texture(const DrawCtx& d, float u, float v) const;
     void tex_coords(const DrawCtx& d, const Vertex& v, float& u, float& t) const;
     void shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v);
@@ -131,9 +134,11 @@ struct Gs {
         std::vector<uint8_t> data;        // IMAGE qwords
     };
     void gs_sync() const;                 // wait until every queued command has run (before reading VRAM)
-    void trx_unband() { trx_banded = false; }
+    // After loading a state: any open transfer continues on one worker (its cursor
+    // is `trx`), and the cached DrawCtx is decoded again.
+    void state_loaded() { trx_banded = false; dctx_dirty = true; }
     bool rast_stats = false;              // MGO_GS_STATS=1: time the drawing workers spend per draw mode (report)
-    void print_rast_stats() const;   // after loading a state: any open transfer continues on one worker (its cursor is `trx`)
+    void print_rast_stats() const;
     void submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c);
     void trx_data(const uint8_t* q);      // IMAGE qword from the GIF (staged, then queued)
     bool threaded = false;
@@ -243,6 +248,7 @@ struct Gs {
     mutable PageSpan trx_span{};
     mutable uint32_t trx_owner = 0;
     mutable bool trx_banded = false;                // IMAGE data goes to every worker (each writes its rows)
+    mutable uint64_t tail_seen = 0;                 // a recent min_tail() (producer side)
     static PageSpan page_span(uint32_t base_block, uint32_t bw, uint32_t psm, uint32_t xmax, uint32_t ymax);
     void hazard_reset() const;
     void barrier() const;

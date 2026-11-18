@@ -69,6 +69,11 @@ struct Kernel {
 
     bool in_irq() const { return !irq_frames.empty(); }
     bool irq_pending() const;                // an IOP packet is waiting and a SIF0 handler exists
+    // irq_pending(), recomputed only when Devices::irq_epoch moved (or while an IOP
+    // packet waits: its receive buffer pointer is in RAM, which any store can change).
+    bool irq_pending_cached() const;
+    mutable uint64_t irq_seen = ~0ull;
+    mutable bool irq_cache = false;
     void deliver_irq();                      // run the SIF0 DMA handler for the next IOP packet
     void irq_return();                       // pc reached IRQ_RETURN_MAGIC
     bool current_runnable() const {   // (checked every instruction)

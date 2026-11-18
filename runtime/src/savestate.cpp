@@ -45,6 +45,7 @@ template <class IO> void kernel_io(IO& io, Kernel& k) {
     io.vec(k.irq_frames);
     io_map_pod(io, k.alarms);
     k.alarm_min_ok = false;
+    k.irq_seen = ~0ull;   // (recompute irq_pending after a load)
 }
 
 template <class IO> void devices_io(IO& io, Devices& d) {

@@ -41,6 +41,8 @@ void Gs::vblank() {
 void Gs::gs_write(uint32_t addr, uint64_t data) {
     if (addr >= reg.size()) return;
     reg[addr] = data;
+    // RGBAQ, ST, UV, XYZF2/XYZ2, FOG, XYZF3/XYZ3: vertex data, not part of DrawCtx.
+    if (addr > 0x0D || !((0x343Eu >> addr) & 1)) dctx_dirty = true;
     gs_writes[addr]++;
     switch (addr) {
         case 0x00: prim_reset(); break;                                       // PRIM: new primitive

@@ -57,3 +57,6 @@ struct Emu {
 
 // interp.cpp: execute one instruction at cpu.pc (handles delay slots).
 void ee_step(Emu& emu);
+// Up to `budget` instructions, with ee_step's per-instruction checks skipped while
+// they can't change (same results as calling ee_step that many times).
+void ee_run(Emu& emu, uint64_t budget);

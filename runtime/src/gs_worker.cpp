@@ -127,9 +127,12 @@ void Gs::submit(GsCmd&& c) const {
     Gs& g = const_cast<Gs&>(*this);
     if (!threaded) { if (c.kind != 5) g.exec(c, rasters[0]); return; }
     uint64_t h = head.load(std::memory_order_relaxed);
-    if (h - min_tail() >= RING_SIZE) {   // queue full
-        full_waits++;
-        while (h - min_tail() >= RING_SIZE) std::this_thread::yield();
+    if (h - tail_seen >= RING_SIZE) {   // (the slowest worker was at least here: reload only when that looks full)
+        tail_seen = min_tail();
+        if (h - tail_seen >= RING_SIZE) {   // queue full
+            full_waits++;
+            while (h - (tail_seen = min_tail()) >= RING_SIZE) std::this_thread::yield();
+        }
     }
     ring[h % RING_SIZE] = std::move(c);   // (frees the old slot's data: every worker is past it)
     head.store(h + 1, std::memory_order_seq_cst);
@@ -225,7 +228,8 @@ void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c
     flush_stage();
     GsCmd cmd;
     cmd.kind = (uint8_t)kind;
-    cmd.d = draw_ctx();
+    if (dctx_dirty) { dctx_cache = draw_ctx(); dctx_dirty = false; }
+    cmd.d = dctx_cache;
     cmd.d.dbg_path = cur_path; cmd.d.dbg_prog = last_mscal; cmd.d.dbg_run = vu1.programs;
     cmd.v[0] = a; cmd.v[1] = b; cmd.v[2] = c;
     if (threaded && nworkers > 1) {

@@ -9,6 +9,7 @@
 #include "devices.h"
 #include "emu.h"
 #include "hle.h"
+#include "iop.h"
 #include "kernel.h"
 
 namespace {
@@ -430,36 +431,10 @@ void exec_cop1(Emu& e, Ins i, uint32_t pc) {
 
 }  // namespace
 
-void ee_step(Emu& e) {
-    Cpu& c = e.cpu;
-    Memory& m = e.mem;
-    // (Only while the thread still runs: after the trap, with no other thread ready,
-    // its context stays loaded and must idle below instead of trapping again forever.)
-    if (c.pc == THREAD_EXIT_MAGIC && e.kernel->current_runnable()) { e.kernel->thread_exit_trap(); return; }
-    if (c.pc == SYSCALL_RETURN_MAGIC) { e.kernel->user_syscall_return(); return; }
-    if (c.pc == IRQ_RETURN_MAGIC) { e.kernel->irq_return(); return; }
-    // Deliver a pending IOP packet (SIF0 DMA interrupt) between instructions,
-    // unless a handler or a user syscall is already running.
-    if (!e.kernel->in_irq() && e.kernel->syscall_frames.empty() && e.kernel->irq_pending()) {
-        e.kernel->deliver_irq();
-        return;
-    }
-    if (!e.kernel->in_irq() && !e.kernel->current_runnable()) {
-        // Every thread waits: skip ahead to the next timer/VBlank interrupt.
-        if (e.kernel->idle_skip()) return;
-        e.halt("all threads are blocked and no interrupt can wake them\n" + e.kernel->describe_threads());
-        return;
-    }
-
-    uint32_t pc = c.pc;
-    if (e.hle && !c.branch_pending && e.hle->hooked(pc) && e.hle->call(e, pc)) { e.steps++; return; }
-    if (!m.ptr(pc) || (pc & 3)) {
-        char b[96];
-        std::snprintf(b, sizeof b, "instruction fetch from unmapped/unaligned address 0x%08X", pc);
-        e.halt(b);
-        return;
-    }
-    Ins i{m.read32(pc)};
+namespace {
+// One instruction at pc (fetched word iw): decode, execute, count, finish a delay slot.
+inline void execute(Emu& e, Cpu& c, Memory& m, uint32_t pc, uint32_t iw) {
+    Ins i{iw};
     bool in_delay = c.branch_pending;
     uint32_t delay_target = c.branch_target;
     c.branch_pending = false;
@@ -688,4 +663,87 @@ void ee_step(Emu& e) {
     // Complete a branch whose delay slot just executed. (If a syscall switched
     // threads, emu.cpu now belongs to another thread and its own state applies.)
     if (in_delay && !e.halted && c.pc == pc + 4) c.pc = delay_target;
+}
+}  // namespace
+
+void ee_step(Emu& e) {
+    Cpu& c = e.cpu;
+    Memory& m = e.mem;
+    // (Only while the thread still runs: after the trap, with no other thread ready,
+    // its context stays loaded and must idle below instead of trapping again forever.)
+    // (Kernel entry/exit paths may change what is deliverable: they bump the epoch.)
+    auto bump = [&] { if (e.dev) e.dev->irq_epoch++; };
+    if (c.pc == THREAD_EXIT_MAGIC && e.kernel->current_runnable()) { e.kernel->thread_exit_trap(); bump(); return; }
+    if (c.pc == SYSCALL_RETURN_MAGIC) { e.kernel->user_syscall_return(); bump(); return; }
+    if (c.pc == IRQ_RETURN_MAGIC) { e.kernel->irq_return(); bump(); return; }
+    // Deliver a pending IOP packet (SIF0 DMA interrupt) between instructions,
+    // unless a handler or a user syscall is already running.
+    Kernel& k = *e.kernel;
+    const bool kernel_idle = !k.in_irq() && k.syscall_frames.empty();
+    if (kernel_idle && (e.dev && e.iop && e.dev->irq_epoch == k.irq_seen && e.iop->to_ee.empty() ? k.irq_cache : k.irq_pending_cached())) {
+        e.kernel->deliver_irq();
+        bump();
+        return;
+    }
+    if (!e.kernel->in_irq() && !e.kernel->current_runnable()) {
+        // Every thread waits: skip ahead to the next timer/VBlank interrupt.
+        bool skipped = e.kernel->idle_skip();
+        bump();
+        if (skipped) return;
+        e.halt("all threads are blocked and no interrupt can wake them\n" + e.kernel->describe_threads());
+        return;
+    }
+
+    uint32_t pc = c.pc;
+    if (e.hle && !c.branch_pending && e.hle->hooked(pc)) {
+        bool done = e.hle->call(e, pc);
+        bump();
+        if (done) { e.steps++; return; }
+    }
+    const uint8_t* fetch = m.ptr(pc);
+    if (!fetch || (pc & 3)) {
+        char b[96];
+        std::snprintf(b, sizeof b, "instruction fetch from unmapped/unaligned address 0x%08X", pc);
+        e.halt(b);
+        return;
+    }
+    uint32_t iw;
+    std::memcpy(&iw, fetch, 4);
+    execute(e, c, m, pc, iw);
+}
+
+// Runs up to `budget` instructions (at least the first through ee_step's full
+// checks). After a plain instruction, ee_step's checks give the same answer again
+// as long as nothing bumped Devices::irq_epoch (no register access, syscall, HLE
+// call or kernel entry/exit) and no IOP packet waits (its receive buffer is in
+// RAM): magic return addresses aren't fetchable and HLE hooks are tested here,
+// so those instructions run without the checks. Anything else goes back to
+// ee_step for the next instruction.
+void ee_run(Emu& e, uint64_t budget) {
+    Cpu& c = e.cpu;
+    Memory& m = e.mem;
+    const uint64_t target = e.steps + budget;
+    while (!e.halted && e.steps < target) {
+        const uint64_t s0 = e.steps;
+        const uint64_t ep = e.dev ? e.dev->irq_epoch : 0;
+        ee_step(e);
+        if (e.steps == s0 || e.halted) return;   // interrupt delivered, idle skip, ...: one call each, as before
+        if (!e.dev || !e.iop || e.dev->irq_epoch != ep || !e.iop->to_ee.empty()) continue;
+        uint32_t page = 0xFFFFFFFFu;
+        const uint8_t* base = nullptr;
+        while (e.steps < target) {
+            const uint32_t pc = c.pc;
+            if (pc & 3) break;
+            if (e.hle && !c.branch_pending && e.hle->hooked(pc)) break;
+            if ((pc & ~0xFFFu) != page) {
+                base = m.ptr(pc & ~0xFFFu);
+                if (!base) break;   // (magic return addresses, bad fetches: ee_step)
+                page = pc & ~0xFFFu;
+            }
+            uint32_t iw;
+            std::memcpy(&iw, base + (pc & 0xFFF), 4);
+            execute(e, c, m, pc, iw);
+            if (e.halted || e.dev->irq_epoch != ep) break;
+        }
+    }
 }
