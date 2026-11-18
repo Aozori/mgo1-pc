@@ -59,9 +59,13 @@ python -I tools/mgo_web.py --mariadb server/mariadb/bin/mariadb.exe --password-f
 Then the game:
 
 ```
-runtime/build/mgo1-run.exe disc/MGS3_N.unpacked.bin --iso <disc 2 ISO> --quiet \
-    --resolve "*=127.0.0.1" --web-base http://127.0.0.1/us/mgs3/ --pad <script>
+runtime/build/mgo1-run.exe disc/MGS3_N.unpacked.bin --iso <disc 2 ISO> --quiet --window \
+    --resolve "*=127.0.0.1" --web-base http://127.0.0.1/us/mgs3/
 ```
+
+With `--window` you play with the keyboard (see `runtime/README.md`; circle = L, cross = K)
+and type on the game's on-screen keyboard; `--pad <script>` replays scripted presses instead
+(or as well).
 
 ## Accounts
 

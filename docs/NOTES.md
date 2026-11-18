@@ -490,7 +490,9 @@ set MGO_PROG=stage_ntmenu2.bin & ghidra\run_script.cmd ApplyOverlayHeader.java
 - **Then the web part:** HTTP GET `<web base>text/policy_us_en.txt` (180-byte request, plain HTTP/1.x on port 80, connection closed with shutdown after reading) → **"View Online Mode Terms of Use"** shows the text (2 pages, cursor on DISAGREE).
 - libeenet calls identified from their pr_usrreq numbers: getsockname (PRU_SOCKADDR 15, `0x001BE2E0`, used by mrdUPnP after bind), getpeername (16, `0x001BE3E8`), getsockopt `0x001BE0B0`, listen `0x001BD0E0`, accept `0x001BD170`, shutdown `0x001BDF10`, poll `0x001BECB0` (8-byte pollfd); sendmsg/recvmsg (`0x001BD708`/`0x001BDB60`) are not emulated.
 
-**Next:** agree to the terms and follow the account screens (login / create account, software keyboard) to the gateway (`mgs3sgate02`, TCP 5731, KMsg) and lobby. A window with live input is needed for typing.
+**Live window** (`--window`): frame display, keyboard/XInput as pad 1, real-time pacing. Checked: a key press posted to the window moves the Start Menu on to the DNAS EULA. Speed on the menus is 7-16 VBlanks/s (12-27%) while the EE idles ~90% of the emulated time, so GS drawing (software rasterizer) is the main cost; a GPU renderer or a faster rasterizer is the fix.
+
+**Next:** create an account on the game's on-screen keyboard (live window), then follow the login to the gateway (`mgs3sgate02`, TCP 5731, KMsg) and lobby against local mgops.
 
 5. **Graphics:** VIF1/GIF/GS/VU1 core done (no depth test, lines, fog; 1x software output). Then **network adapter presence, pad, sound (SPU2), network** (libeenet → OS sockets; see the Network sections).
 6. **Static recompiler:** translate `MGS3_N.ELF` + the stage overlays to C against this runtime, verified against the interpreter.

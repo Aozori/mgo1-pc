@@ -106,6 +106,8 @@ struct Iop {
     std::vector<PadEvent> pad_script;
     uint64_t vblanks_seen = 0;
     uint32_t pad_seq = 0, pad_last_held = 0;
+    uint32_t live_buttons = 0;                             // --window: keyboard / controller, merged with the script
+    uint8_t live_sticks[4] = {0x80, 0x80, 0x80, 0x80};     // RX RY LX LY
     bool parse_pad_script(const std::string& spec);
     void pad_vblank(uint64_t vblank);   // refresh every pad socket's records
 

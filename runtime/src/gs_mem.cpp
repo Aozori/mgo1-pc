@@ -484,21 +484,34 @@ bool write_png(const std::string& path, uint32_t w, uint32_t h, const std::vecto
 }
 
 // The frame the display circuits show: read circuit 1 (or 2) through DISPFB/DISPLAY.
-bool Gs::screenshot(const std::string& path) const {
+// The displayed frame (DISPFB/DISPLAY of the enabled read circuit) as 0x00BBGGRR pixels.
+void Gs::display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const {
     bool en1 = priv[0] & 1;
     uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];
     uint32_t fbp = (dispfb & 0x1FF) * 32, fbw = (dispfb >> 9) & 0x3F, psm = (dispfb >> 15) & 0x1F;
     uint32_t dbx = (dispfb >> 32) & 0x7FF, dby = (dispfb >> 43) & 0x7FF;
     uint32_t magh = ((display >> 23) & 0xF) + 1, dw = ((display >> 32) & 0xFFF) + 1, dh = ((display >> 44) & 0x7FF) + 1;
-    uint32_t w = std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640)), h = std::max(1u, std::min(dh, 1024u));
-    std::vector<uint8_t> rgb((size_t)w * h * 3);
+    w = std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640));
+    h = std::max(1u, std::min(dh, 1024u));
+    out.resize((size_t)w * h);
+    bool c16 = psm == 0x02 || psm == 0x0A;
+    uint32_t rpsm = c16 ? psm : (psm == 1 ? 1 : 0);
     for (uint32_t y = 0; y < h; y++)
         for (uint32_t x = 0; x < w; x++) {
-            uint32_t c = read_pixel(fbp, fbw, psm == 0x02 || psm == 0x0A ? psm : (psm == 1 ? 1 : 0), dbx + x, dby + y);
-            if (psm == 0x02 || psm == 0x0A) c = c16to32(c);
-            uint8_t* p = &rgb[((size_t)y * w + x) * 3];
-            p[0] = c & 0xFF; p[1] = (c >> 8) & 0xFF; p[2] = (c >> 16) & 0xFF;
+            uint32_t c = read_pixel(fbp, fbw, rpsm, dbx + x, dby + y);
+            if (c16) c = c16to32(c);
+            out[(size_t)y * w + x] = c & 0xFFFFFF;
         }
+}
+
+bool Gs::screenshot(const std::string& path) const {
+    std::vector<uint32_t> px;
+    uint32_t w = 0, h = 0;
+    display_frame(px, w, h);
+    std::vector<uint8_t> rgb((size_t)w * h * 3);
+    for (size_t k = 0; k < px.size(); k++) {
+        rgb[k * 3] = px[k] & 0xFF; rgb[k * 3 + 1] = (px[k] >> 8) & 0xFF; rgb[k * 3 + 2] = (px[k] >> 16) & 0xFF;
+    }
     return write_png(path, w, h, rgb);
 }
 

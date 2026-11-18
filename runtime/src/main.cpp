@@ -6,6 +6,8 @@
 //   --entry HEX      entry point (default 0x00100024)
 //   --max-steps N    stop after N instructions (default 50,000,000)
 //   --max-vblanks N  stop after N VBlanks (frames), whichever limit comes first
+//   --window         live window: frame display, keyboard/controller as pad 1, real-time pacing
+//                    (no step limit unless --max-steps is given; closing the window ends the run)
 //   --trace          print every executed pc
 //   --trace-hw       print hardware register accesses
 //   --quiet          don't print syscalls as they happen (network calls are still logged)
@@ -31,12 +33,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "devices.h"
 #include "gs.h"
 #include "hle.h"
+#include "window.h"
 #include "emu.h"
 #include "iop.h"
 #include "kernel.h"
@@ -50,6 +54,7 @@ int main(int argc, char** argv) {
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     uint64_t max_vblanks = 0;   // 0 = no frame limit
+    bool max_steps_given = false, use_window = false;
     std::string iso_path;
     std::string pad_spec, shots_spec;            // --pad scripted input, --shots DIR:EVERY_N_VBLANKS
     std::string memcard_path = "disc/memcard0.ps2";   // --memcard: 8 MB .ps2 image for slot 1 ("" = no card)
@@ -65,7 +70,8 @@ int main(int argc, char** argv) {
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--entry" && i + 1 < argc) entry = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
-        else if (a == "--max-steps" && i + 1 < argc) max_steps = std::strtoull(argv[++i], nullptr, 10);
+        else if (a == "--max-steps" && i + 1 < argc) { max_steps = std::strtoull(argv[++i], nullptr, 10); max_steps_given = true; }
+        else if (a == "--window") use_window = true;
         else if (a == "--max-vblanks" && i + 1 < argc) max_vblanks = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--trace") emu.trace = true;
         else if (a == "--trace-hw") emu.mem.trace_hw = true;
@@ -157,9 +163,33 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    std::unique_ptr<Window> window;
+    if (use_window) {
+        window.reset(new Window);
+        if (!window->open("mgo1-run", 960, 720)) { std::fprintf(stderr, "cannot open the window\n"); return 1; }
+        if (!max_steps_given) max_steps = UINT64_MAX;   // run until the window is closed
+        std::printf("window: arrows = D-pad, I/J/K/L = triangle/square/cross/circle, Enter = START, Backspace = SELECT,\n"
+                    "        Q/E = L1/R1, 1/3 = L2/R2, Z/C = L3/R3, hold Tab = fast, F12 = screenshot (disc/shots/)\n");
+    }
+    uint64_t window_vblank = 0, window_shots = 0;
+    const char* stop_reason = "step limit reached";
+    auto frame_source = [&gs](std::vector<uint32_t>& px, uint32_t& w, uint32_t& h) { gs.display_frame(px, w, h); };
+
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
     while (!emu.halted && emu.steps < max_steps) {
-        if (max_vblanks && dev.vblanks >= max_vblanks) break;
+        if (max_vblanks && dev.vblanks >= max_vblanks) { stop_reason = "VBlank limit reached"; break; }
+        if (window && dev.vblanks != window_vblank) {
+            window_vblank = dev.vblanks;
+            if (!window->vblank(frame_source)) { stop_reason = "window closed"; break; }
+            PadInput in = window->input();
+            iop.live_buttons = in.buttons;
+            std::memcpy(iop.live_sticks, in.sticks, 4);
+            if (window->screenshot_requested()) {
+                char name[96];
+                std::snprintf(name, sizeof name, "disc/shots/window_%03llu_%06llu.png", (unsigned long long)++window_shots, (unsigned long long)dev.vblanks);
+                std::printf("screenshot: %s%s\n", name, gs.screenshot(name) ? "" : " (failed)");
+            }
+        }
         if ((emu.steps & 1023) == 0) hot[emu.cpu.pc]++;
         if (!watch_pcs.empty()) {
             auto w = watch_pcs.find(emu.cpu.pc);
@@ -181,7 +211,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("\n=== stopped after %llu instructions ===\n", (unsigned long long)emu.steps);
-    std::printf("reason: %s\n", emu.halted ? emu.halt_reason.c_str() : "step limit reached");
+    std::printf("reason: %s\n", emu.halted ? emu.halt_reason.c_str() : stop_reason);
     std::printf("pc 0x%08X  ra 0x%08X  sp 0x%08X  thread %d\n", emu.cpu.pc, emu.cpu.r32(31), emu.cpu.r32(29), kernel.current);
     std::printf("threads:\n%s", kernel.describe_threads().c_str());
 

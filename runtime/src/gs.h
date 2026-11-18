@@ -79,6 +79,7 @@ struct Gs {
     void draw_sprite(const Vertex& a, const Vertex& b);
     void draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c);
     bool screenshot(const std::string& path) const;   // the displayed frame as PNG
+    void display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;   // displayed frame, 0x00BBGGRR
     bool vram_png(const std::string& path) const;     // all of VRAM as a 1024x1024 CT32 PNG
     uint64_t local_copies = 0, trx_pixels = 0, pixels_drawn = 0, sprites_drawn = 0, triangles_drawn = 0;
 

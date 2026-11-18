@@ -14,6 +14,8 @@ runtime\build\mgo1-run.exe disc\stage_ntmenu2.bin              # executable + on
 
 Options: `--iso PATH` (the disc image, used for `cdrom0:` files), `--memcard PATH` (memory card 1 as an 8 MB PCSX2 `.ps2` image; default `disc/memcard0.ps2`, created formatted if missing; `--no-memcard` for an empty slot), `--max-steps N` (default 50M), `--max-vblanks N` (stop after N frames), `--entry HEX` (default `0x00100024`), `--trace` (every pc), `--trace-hw` (hardware register accesses), `--quiet` (no live syscall log; network calls are still logged, `--no-net-log` hides them).
 
+**Live window** (`--window`, `src/window.*`): shows the displayed frame (4:3, letterboxed, resizable), feeds input to pad 1 and paces emulation to 59.94 VBlanks per second; there is no step limit unless `--max-steps` is given, and closing the window ends the run (with the usual report). The title shows the speed. Keyboard: arrows = D-pad, **I / J / K / L = triangle / square / cross / circle**, Enter = START, Backspace or Right Shift = SELECT, Q / E = L1 / R1, 1 / 3 = L2 / R2, Z / C = L3 / R3, **hold Tab = run as fast as possible**, F12 = screenshot to `disc/shots/`. An XInput (Xbox-layout) controller also works, sticks included. `--pad` scripts still work and are merged with live input. NTSC-U menus confirm with circle (L).
+
 Debugging options:
 - `--watch-pc HEX` (repeatable): count how often execution reaches HEX, grouped by return address.
 - `--watch-mem HEX`: print every change of that word, with pc, thread and step.
@@ -51,6 +53,7 @@ The run ends with a report: halt reason, registers, every thread's state, syscal
 | `src/devices.*` | **DMA controller:** 10 channels (CHCR/MADR/QWC/TADR/ASR/SADR), D_CTRL/D_STAT (status write-1-clear, mask write-1-toggle)/D_PCR/enable registers. A transfer runs completely when CHCR is written with STR: normal mode and source chain mode (refe/cnt/next/ref/refs/call/ret/end, TTE, IRQ+TIE stop, call/ret stack). Scratchpad channels (8/9) really copy; VIF1 and GIF data go to `src/gs.*` (IPU data is only counted). Completion clears STR, sets D_STAT, and raises the channel's DMAC interrupt if enabled. **Timing:** EE timers T0–T3 (COUNT/MODE/COMP/HOLD, write-1-to-clear flags, compare/overflow events, zero-return), INTC_STAT/INTC_MASK, and a VBlank generator (NTSC 59.94 Hz, causes 2/3). Clocked at 1 EE cycle per instruction (bus = cycles/2) and can report the cycles until the next enabled interrupt (for idle skipping) |
 | `src/kernel.*` | HLE kernel (PS2SDK syscall numbering): threads with a priority scheduler (no time slicing), semaphores, SetupThread/SetupHeap, ReferThreadStatus, OSD config, interrupt delivery (INTC, DMAC, SIF0 packets), **kernel alarms** (SetAlarm/ReleaseAlarm and the SDK-patched `0xFC`–`0xFF`, in HSYNC units), SIF syscalls routed to the IOP, and **user-installed syscalls** (SetSyscall) run like the real kernel (own stack, caller registers restored except v0) |
 | `src/main.cpp` | loader (flat image at `0x00100000`) and report |
+| `src/window.*` | **Live window** (`--window`): Win32 window showing the displayed frame (GDI, 4:3), keyboard and XInput controller as pad 1 (merged with `--pad` scripts), 59.94 Hz pacing, Tab fast-forward, F12 screenshots |
 
 ### How the SDK's kernel patching is supported
 
@@ -126,7 +129,7 @@ How the IOP replies get in: the kernel delivers each queued IOP packet between i
 - IOP RPC servers are stubs except LOADFILE and FILEIO (open/close/read/lseek only; `cdrom0:` only). Results are zeroed elsewhere, which is "success" for many calls but not real data (CD/DVD `sceCdRead`, pad, sound, network all to do).
 - DMA, VU1 programs and drawing all complete instantly (no timing). Destination-chain mode (SPR_FROM with tags) and local→host transfers aren't implemented. The rasterizer is basic: no lines, fog or dithering; texture clamp modes and CLUT caching are approximated; output is 1x. A wide diagonal band drawn over the menu screens covers part of the text (an effect drawn wrongly, cause not found yet).
 - No LoadExecPS2 (running another executable, e.g. the disc's network configuration utility): the run stops.
-- Input is scripted only (no window yet).
+- The window shows frames through the software rasterizer, so it is slow: about 7-16 frames per second (12-27%) on the menus, although the EE idles about 90% of the time; most of the cost is GS drawing (a few hundred thousand pixels per frame through swizzled VRAM).
 - Sockets: no IPv6, no raw sockets, no sendmsg/recvmsg (they fail with EBADF and are logged). Blocking calls wait in real time for a bounded period (the emulator has one thread); waits that time out are logged.
 - The IOP never calls RPC servers the EE registers (IOP → EE RPC): no network interface ever appears (the game behaves as with no cable). Pad servers answer with zeros (no controller input yet).
 - `jsifman` covers what the boot uses so far: stream sub-ops 3 and 0xB are acknowledged without effect, and only `cdrom` paths open. The sound driver ignores everything except bank loads.
