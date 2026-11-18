@@ -44,6 +44,7 @@
 #include "devices.h"
 #include "gs.h"
 #include "hle.h"
+#include "profiler.h"
 #include "savestate.h"
 #include "window.h"
 #include "emu.h"
@@ -223,6 +224,7 @@ int main(int argc, char** argv) {
     const char* stop_reason = "step limit reached";
     auto frame_source = [&gs](std::vector<uint32_t>& px, uint32_t& w, uint32_t& h) { gs.display_frame(px, w, h); };
 
+    if (std::getenv("MGO_PROFILE")) profiler_start();   // debugging: sample where the emulator spends its time
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
     while (!emu.halted && emu.steps < max_steps) {
         if (max_vblanks && dev.vblanks >= max_vblanks) { stop_reason = "VBlank limit reached"; break; }
@@ -310,6 +312,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    gs.gs_sync();   // the drawing thread finishes before the report reads its counters
+    if (std::getenv("MGO_PROFILE")) profiler_stop(std::getenv("MGO_PROFILE_OUT") ? std::getenv("MGO_PROFILE_OUT") : "profile.txt");
     std::printf("\n=== stopped after %llu instructions ===\n", (unsigned long long)emu.steps);
     std::printf("reason: %s\n", emu.halted ? emu.halt_reason.c_str() : stop_reason);
     std::printf("pc 0x%08X  ra 0x%08X  sp 0x%08X  thread %d\n", emu.cpu.pc, emu.cpu.r32(31), emu.cpu.r32(29), kernel.current);
@@ -344,6 +348,7 @@ int main(int argc, char** argv) {
                 (unsigned long long)gs.priv[9], (unsigned long long)gs.priv[10], (unsigned long long)gs.priv[2],
                 (unsigned long long)gs.reg[0x4C]);
     std::printf("  drawing: %llu sprites, %llu triangles, %llu pixels; %llu pixels uploaded, %llu local copies\n", (unsigned long long)gs.sprites_drawn, (unsigned long long)gs.triangles_drawn, (unsigned long long)gs.pixels_drawn, (unsigned long long)gs.trx_pixels, (unsigned long long)gs.local_copies);
+    if (gs.threaded) std::printf("  GS workers: %d, %llu barriers, %llu whole-primitive commands\n", gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds);
     std::printf("  GS register writes:");
     for (auto& [r, n] : gs.gs_writes) std::printf(" %02X:%llu", r, (unsigned long long)n);
     std::printf("\nVIF1: %llu unpacked qwords, %llu MPG bytes, %llu DIRECT qwords, %llu MSCAL; commands:",

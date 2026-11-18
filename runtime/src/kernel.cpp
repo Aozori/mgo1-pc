@@ -148,6 +148,7 @@ void Kernel::syscall() {
             while (alarms.count(id)) id++;
             Alarm a{id, emu.dev->cycles + (uint64_t)(arg(0) & 0xFFFF) * HSYNC_CYCLES, arg(1), arg(2)};
             alarms[id] = a;
+            alarm_min_ok = false;
             d << "hsyncs=" << (arg(0) & 0xFFFF) << " cb=" << hex(arg(1)) << " arg=" << hex(arg(2)) << " -> " << id;
             note(num, num >= 0xFC ? (num == 0xFC ? "SetAlarm (SDK patch)" : "iSetAlarm (SDK patch)") : name, d.str());
             ret_s(id);
@@ -156,6 +157,7 @@ void Kernel::syscall() {
         case 0x19: case -0x1F: case 0xFD: case 0xFF: {   // ReleaseAlarm(id)
             int id = (int)arg(0);
             bool found = alarms.erase(id) > 0;
+            alarm_min_ok = false;
             d << "id=" << id << (found ? "" : " (not set)");
             note(num, num >= 0xFC ? (num == 0xFD ? "ReleaseAlarm (SDK patch)" : "iReleaseAlarm (SDK patch)") : name, d.str());
             ret_s(found ? id : -1);
@@ -235,6 +237,7 @@ void Kernel::syscall() {
             auto& table = num == 0x12 ? dmac_handlers : intc_handlers;
             auto& list = table[(int)arg(0)];
             list.push_back(Handler{arg(1), arg(3)});
+            refresh_handler_masks();
             d << "cause=" << arg(0) << " handler=" << hex(arg(1)) << " arg=" << hex(arg(3));
             // Log every registration (only the first call per syscall is logged otherwise).
             if (emu.trace_syscalls && syscall_counts[num] > 0)
@@ -599,31 +602,20 @@ bool Kernel::idle_skip() {
 }
 
 // Enabled + raised INTC causes that have a handler.
-static uint32_t deliverable_intc(const Kernel& k, const Devices& dev) {
-    uint32_t pend = dev.intc_stat & dev.intc_mask, out = 0;
-    for (int cause = 0; cause < 32; cause++) {
-        if (!(pend & (1u << cause))) continue;
-        auto it = k.intc_handlers.find(cause);
-        if (it != k.intc_handlers.end() && !it->second.empty()) out |= 1u << cause;
-    }
-    return out;
+void Kernel::refresh_handler_masks() {
+    intc_hmask = dmac_hmask = 0;
+    for (auto& [cause, list] : intc_handlers) if (!list.empty() && cause >= 0 && cause < 32) intc_hmask |= 1u << cause;
+    for (auto& [ch, list] : dmac_handlers) if (!list.empty() && ch >= 0 && ch < 32) dmac_hmask |= 1u << ch;
 }
 
-bool Kernel::current_runnable() const {
-    ThreadState s = threads[current].state;
-    return s == ThreadState::Running || s == ThreadState::Ready;
+static uint32_t deliverable_intc(const Kernel& k, const Devices& dev) {
+    return dev.intc_stat & dev.intc_mask & k.intc_hmask;
 }
 
 // Completed DMA channels (D_STAT status & mask) that have a handler. SIF0 (5) is
 // driven by IOP packets instead (see deliver_irq).
 static uint32_t deliverable_dmac(const Kernel& k, const Devices& dev) {
-    uint32_t pend = dev.d_stat & (dev.d_stat >> 16) & 0x3FF & ~(1u << 5), out = 0;
-    for (int ch = 0; ch < DMA_CHANNELS; ch++) {
-        if (!(pend & (1u << ch))) continue;
-        auto it = k.dmac_handlers.find(ch);
-        if (it != k.dmac_handlers.end() && !it->second.empty()) out |= 1u << ch;
-    }
-    return out;
+    return dev.d_stat & (dev.d_stat >> 16) & 0x3FF & ~(1u << 5) & k.dmac_hmask;
 }
 
 bool Kernel::irq_pending() const {
@@ -631,8 +623,7 @@ bool Kernel::irq_pending() const {
     if (emu.dev && deliverable_dmac(*this, *emu.dev)) return true;
     if (due_alarm()) return true;
     if (!emu.iop || emu.iop->to_ee.empty()) return false;
-    auto it = dmac_handlers.find(5);
-    return it != dmac_handlers.end() && !it->second.empty() && emu.iop->ee_receive_buffer() != 0;
+    return (dmac_hmask & (1u << 5)) && emu.iop->ee_receive_buffer() != 0;
 }
 
 void Kernel::deliver_irq() {
@@ -649,6 +640,7 @@ void Kernel::deliver_irq() {
     if (const Alarm* a = due_alarm()) {
         Alarm al = *a;
         alarms.erase(al.id);
+        alarm_min_ok = false;
         enter_handler(al.func, (uint32_t)al.id, (uint32_t)((emu.dev->cycles / HSYNC_CYCLES) & 0xFFFF), al.arg);
         alarms_fired++;
         return;
@@ -691,7 +683,13 @@ void Kernel::enter_handler(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2)
 }
 
 const Alarm* Kernel::due_alarm() const {
-    if (!emu.dev) return nullptr;
+    if (!emu.dev || alarms.empty()) return nullptr;
+    if (!alarm_min_ok) {
+        alarm_min = UINT64_MAX;
+        for (auto& [id, a] : alarms) alarm_min = std::min(alarm_min, a.due);
+        alarm_min_ok = true;
+    }
+    if (alarm_min > emu.dev->cycles) return nullptr;
     const Alarm* best = nullptr;
     for (auto& [id, a] : alarms)
         if (a.due <= emu.dev->cycles && (!best || a.due < best->due)) best = &a;

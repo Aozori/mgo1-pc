@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "gs.h"
+#include "gs_psm.h"
 
 namespace {
 const uint8_t blockTable32[4][8] = {
@@ -79,8 +80,6 @@ const uint16_t columnTable4[16][32] = {
     {401, 409, 433, 441, 465, 473, 497, 505, 403, 411, 435, 443, 467, 475, 499, 507, 405, 413, 437, 445, 469, 477, 501, 509, 407, 415, 439, 447, 471, 479, 503, 511}};
 
 constexpr uint32_t VRAM_BLOCKS = 16384;   // 4 MB / 256 bytes
-constexpr uint32_t PSMCT32 = 0x00, PSMCT24 = 0x01, PSMCT16 = 0x02, PSMCT16S = 0x0A, PSMT8 = 0x13, PSMT4 = 0x14,
-                   PSMT8H = 0x1B, PSMT4HL = 0x24, PSMT4HH = 0x2C, PSMZ32 = 0x30, PSMZ24 = 0x31, PSMZ16 = 0x32, PSMZ16S = 0x3A;
 
 inline uint32_t addr32(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {   // word address
     uint32_t block = (bp + (y >> 5) * bw * 32 + (x >> 6) * 32 + blockTable32[(y >> 3) & 3][(x >> 3) & 7]) % VRAM_BLOCKS;
@@ -98,16 +97,6 @@ inline uint32_t addr8(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {   // b
 inline uint32_t addr4(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y) {   // nibble address
     uint32_t block = (bp + (y >> 7) * (bw >> 1) * 32 + (x >> 7) * 32 + blockTable4[(y >> 4) & 7][(x >> 5) & 3]) % VRAM_BLOCKS;
     return block * 512 + columnTable4[y & 15][x & 31];
-}
-inline uint32_t bits_per_pixel(uint32_t psm) {
-    switch (psm) {
-        case PSMCT32: case PSMZ32: case PSMT8H: case PSMT4HL: case PSMT4HH: return 32;
-        case PSMCT24: case PSMZ24: return 24;
-        case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: return 16;
-        case PSMT8: return 8;
-        case PSMT4: return 4;
-        default: return 32;
-    }
 }
 inline uint32_t c16to32(uint32_t c) {
     return ((c & 0x1F) << 3) | (((c >> 5) & 0x1F) << 11) | (((c >> 10) & 0x1F) << 19) | ((c & 0x8000) ? 0x80000000u : 0);
@@ -159,8 +148,7 @@ void Gs::write_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_
 // ---------------------------------------------------------------------------
 // Transfers (BITBLTBUF 0x50, TRXPOS 0x51, TRXREG 0x52, TRXDIR 0x53)
 
-void Gs::trx_start(uint32_t dir) {
-    uint64_t bb = reg[0x50], pos = reg[0x51], rr = reg[0x52];
+void Gs::trx_start_exec(uint32_t dir, uint64_t bb, uint64_t pos, uint64_t rr) {
     uint32_t sbp = bb & 0x3FFF, sbw = (bb >> 16) & 0x3F, spsm = (bb >> 24) & 0x3F;
     uint32_t dbp = (bb >> 32) & 0x3FFF, dbw = (bb >> 48) & 0x3F, dpsm = (bb >> 56) & 0x3F;
     uint32_t ssax = pos & 0x7FF, ssay = (pos >> 16) & 0x7FF, dsax = (pos >> 32) & 0x7FF, dsay = (pos >> 48) & 0x7FF;
@@ -224,213 +212,222 @@ void Gs::vertex_kick(bool draw) {
     else { verts[0] = verts[1]; verts[1] = verts[2]; verts[2] = v; }   // strips keep the last two
     auto need = [&](uint32_t n) { return nverts >= n; };
     switch (type) {
-        case 0: if (draw) draw_point(verts[0]); nverts = 0; break;
+        case 0: if (draw) submit_draw(0, verts[0], verts[0], verts[0]); nverts = 0; break;
         case 1: if (need(2)) { nverts = 0; } break;                     // lines: not drawn yet
         case 2: if (need(2)) { verts[0] = verts[1]; nverts = 1; } break;
-        case 3: if (need(3)) { if (draw) draw_triangle(verts[0], verts[1], verts[2]); nverts = 0; } break;
-        case 4: if (need(3)) { if (draw) draw_triangle(verts[0], verts[1], verts[2]); nverts = 3; } break;
+        case 3: if (need(3)) { if (draw) submit_draw(2, verts[0], verts[1], verts[2]); nverts = 0; } break;
+        case 4: if (need(3)) { if (draw) submit_draw(2, verts[0], verts[1], verts[2]); nverts = 3; } break;
         case 5:
             if (nverts == 1) fan0 = verts[0];
-            if (need(3)) { if (draw) draw_triangle(fan0, verts[1], verts[2]); verts[1] = verts[2]; nverts = 2; verts[0] = fan0; }
+            if (need(3)) { if (draw) submit_draw(2, fan0, verts[1], verts[2]); verts[1] = verts[2]; nverts = 2; verts[0] = fan0; }
             break;
-        case 6: if (need(2)) { if (draw) draw_sprite(verts[0], verts[1]); nverts = 0; } break;
+        case 6: if (need(2)) { if (draw) submit_draw(1, verts[0], verts[1], verts[1]); nverts = 0; } break;
         default: nverts = 0; break;
     }
 }
 
 void Gs::prim_reset() { nverts = 0; }
 
-uint32_t Gs::sample_texture(float u, float v) const {
-    uint64_t tex0 = reg[ctx() ? 0x07 : 0x06];
-    uint32_t tbp = tex0 & 0x3FFF, tbw = (tex0 >> 14) & 0x3F, psm = (tex0 >> 20) & 0x3F;
-    uint32_t tw = 1u << ((tex0 >> 26) & 0xF), th = 1u << ((tex0 >> 30) & 0xF);
-    uint32_t cbp = (tex0 >> 37) & 0x3FFF, cpsm = (tex0 >> 51) & 0xF, csa = (tex0 >> 56) & 0x1F;
+Gs::DrawCtx Gs::draw_ctx() const {
+    DrawCtx d{};
+    uint32_t c = ctx();
+    uint64_t sc = reg[c ? 0x41 : 0x40];
+    d.scax0 = sc & 0x7FF; d.scax1 = (sc >> 16) & 0x7FF; d.scay0 = (sc >> 32) & 0x7FF; d.scay1 = (sc >> 48) & 0x7FF;
+    uint64_t test = reg[c ? 0x48 : 0x47];
+    d.ate = test & 1; d.atst = (test >> 1) & 7; d.aref = (test >> 4) & 0xFF; d.afail = (test >> 12) & 3;
+    d.zte = (test & 0x10000) != 0; d.ztst = (test >> 17) & 3;
+    uint64_t frame = reg[c ? 0x4D : 0x4C];
+    d.fbp = (frame & 0x1FF) * 32; d.fbw = (frame >> 16) & 0x3F; d.psm = (frame >> 24) & 0x3F; d.fbmsk = (uint32_t)(frame >> 32);
+    d.fb16 = d.psm == PSMCT16 || d.psm == PSMCT16S;
+    uint64_t zbuf = reg[c ? 0x4F : 0x4E];
+    d.zbp = (zbuf & 0x1FF) * 32; d.zpsm = 0x30 | ((zbuf >> 24) & 0xF); d.zwrite = !((zbuf >> 32) & 1);
+    d.zmax = d.zpsm == 0x30 ? 0xFFFFFFFFu : d.zpsm == 0x31 ? 0xFFFFFFu : 0xFFFFu;
+    uint32_t prim = (uint32_t)reg[0x00];
+    d.abe = (prim & 0x40) != 0;
+    uint64_t al = reg[c ? 0x43 : 0x42];
+    d.sa = al & 3; d.sb = (al >> 2) & 3; d.sc = (al >> 4) & 3; d.sd = (al >> 6) & 3; d.fix = (al >> 32) & 0xFF;
+    d.tme = (prim & 0x10) != 0; d.fst = (prim & 0x100) != 0;
+    uint64_t tex0 = reg[c ? 0x07 : 0x06];
+    d.tbp = tex0 & 0x3FFF; d.tbw = (tex0 >> 14) & 0x3F; d.tpsm = (tex0 >> 20) & 0x3F;
+    d.tw = 1u << ((tex0 >> 26) & 0xF); d.th = 1u << ((tex0 >> 30) & 0xF);
+    d.cbp = (tex0 >> 37) & 0x3FFF; d.cpsm = (tex0 >> 51) & 0xF; d.csa = (tex0 >> 56) & 0x1F;
+    d.tfx = (tex0 >> 35) & 3; d.tcc = (tex0 >> 34) & 1;
+    d.four = d.tpsm == PSMT4 || d.tpsm == PSMT4HL || d.tpsm == PSMT4HH;
+    uint64_t clamp = reg[c ? 0x09 : 0x08];
+    d.wms = clamp & 3; d.wmt = (clamp >> 2) & 3;
+    d.texa = reg[0x3B];
+    d.prim = prim;
+    uint64_t of = reg[c ? 0x19 : 0x18];
+    d.ofx16 = (int)(of & 0xFFFF); d.ofy16 = (int)((of >> 32) & 0xFFFF);
+    d.gouraud = (prim & 0x08) != 0;
+    d.twf = (float)d.tw; d.thf = (float)d.th;
+    return d;
+}
+
+uint32_t Gs::sample_texture(const DrawCtx& d, float u, float v) const {
     int iu = (int)std::floor(u), iv = (int)std::floor(v);
-    uint64_t clamp = reg[ctx() ? 0x09 : 0x08];
-    uint32_t wms = clamp & 3, wmt = (clamp >> 2) & 3;
     auto wrap = [](int c, uint32_t size, uint32_t mode) -> uint32_t {
         if (mode == 1 || mode == 3) return (uint32_t)std::min(std::max(c, 0), (int)size - 1);   // clamp (region clamp approximated)
         return (uint32_t)c & (size - 1);
     };
-    uint32_t x = wrap(iu, tw, wms), y = wrap(iv, th, wmt);
-    uint32_t t = read_pixel(tbp, tbw, psm, x, y);
-    uint64_t texa = reg[0x3B];
+    uint32_t x = wrap(iu, d.tw, d.wms), y = wrap(iv, d.th, d.wmt);
+    uint32_t t = read_pixel(d.tbp, d.tbw, d.tpsm, x, y);
     auto expand16 = [&](uint32_t c) {
         uint32_t o = c16to32(c) & 0xFFFFFF;
-        uint32_t a = (c & 0x8000) ? (uint32_t)((texa >> 32) & 0xFF) : (uint32_t)(texa & 0xFF);
+        uint32_t a = (c & 0x8000) ? (uint32_t)((d.texa >> 32) & 0xFF) : (uint32_t)(d.texa & 0xFF);
         return o | (a << 24);
     };
     // CLUT in CSM1 layout, read straight from memory (the real GS caches it on TEX0 writes).
     // 8-bit: 16x16 entries with bits 3 and 4 of the index swapped. 4-bit: 8x2 entries;
     // CSA picks the 16-entry group.
-    bool four = psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH;
     auto clut = [&](uint32_t idx) -> uint32_t {
         uint32_t cx, cy;
-        if (four) { cx = (idx & 7) + (csa & 1) * 8; cy = ((idx >> 3) & 1) + ((csa >> 1) & 7) * 2; }
+        if (d.four) { cx = (idx & 7) + (d.csa & 1) * 8; cy = ((idx >> 3) & 1) + ((d.csa >> 1) & 7) * 2; }
         else { uint32_t i = (idx & 0xE7) | ((idx & 0x08) << 1) | ((idx & 0x10) >> 1); cx = i & 15; cy = i >> 4; }
-        if (cpsm == PSMCT32 || cpsm == PSMCT24) return read_pixel(cbp, 1, PSMCT32, cx, cy);
-        return expand16(read_pixel(cbp, 1, cpsm == PSMCT16S ? PSMCT16S : PSMCT16, cx, cy));
+        if (d.cpsm == PSMCT32 || d.cpsm == PSMCT24) return read_pixel(d.cbp, 1, PSMCT32, cx, cy);
+        return expand16(read_pixel(d.cbp, 1, d.cpsm == PSMCT16S ? PSMCT16S : PSMCT16, cx, cy));
     };
-    switch (psm) {
+    switch (d.tpsm) {
         case PSMCT32: return t;
-        case PSMCT24: return (t & 0xFFFFFF) | ((uint32_t)(texa & 0xFF) << 24);
+        case PSMCT24: return (t & 0xFFFFFF) | ((uint32_t)(d.texa & 0xFF) << 24);
         case PSMCT16: case PSMCT16S: return expand16(t);
         case PSMT8: case PSMT8H: case PSMT4: case PSMT4HL: case PSMT4HH: return clut(t);
         default: return t;
     }
 }
 
-void Gs::put_pixel(int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
-    uint32_t c = ctx();
-    uint64_t sc = reg[c ? 0x41 : 0x40];
-    int scax0 = sc & 0x7FF, scax1 = (sc >> 16) & 0x7FF, scay0 = (sc >> 32) & 0x7FF, scay1 = (sc >> 48) & 0x7FF;
-    if (x < scax0 || x > scax1 || y < scay0 || y > scay1) return;
-    uint64_t test = reg[c ? 0x48 : 0x47];
-    if (test & 1) {   // alpha test
-        uint32_t atst = (test >> 1) & 7, aref = (test >> 4) & 0xFF, afail = (test >> 12) & 3;
+void Gs::put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return;
+    if (d.ate) {   // alpha test
         bool pass = true;
-        switch (atst) {
+        switch (d.atst) {
             case 0: pass = false; break;
             case 1: pass = true; break;
-            case 2: pass = a < aref; break;
-            case 3: pass = a <= aref; break;
-            case 4: pass = a == aref; break;
-            case 5: pass = a >= aref; break;
-            case 6: pass = a > aref; break;
-            case 7: pass = a != aref; break;
+            case 2: pass = a < d.aref; break;
+            case 3: pass = a <= d.aref; break;
+            case 4: pass = a == d.aref; break;
+            case 5: pass = a >= d.aref; break;
+            case 6: pass = a > d.aref; break;
+            case 7: pass = a != d.aref; break;
         }
-        if (!pass && afail != 1 && afail != 3) return;   // KEEP / ZB_ONLY: no colour write
+        if (!pass && d.afail != 1 && d.afail != 3) return;   // KEEP / ZB_ONLY: no colour write
     }
-    uint64_t frame = reg[c ? 0x4D : 0x4C];
-    uint32_t fbp = (frame & 0x1FF) * 32, fbw = (frame >> 16) & 0x3F, psm = (frame >> 24) & 0x3F;
-    uint32_t fbmsk = (uint32_t)(frame >> 32);
     // Depth test (TEST.ZTE / ZTST) against ZBUF (ZBP, PSM Z32/Z24/Z16/Z16S, ZMSK).
-    uint64_t zbuf = reg[c ? 0x4F : 0x4E];
-    uint32_t zbp = (zbuf & 0x1FF) * 32, zpsm = 0x30 | ((zbuf >> 24) & 0xF);
-    bool zwrite = !((zbuf >> 32) & 1);
-    uint32_t zmax = zpsm == 0x30 ? 0xFFFFFFFFu : zpsm == 0x31 ? 0xFFFFFFu : 0xFFFFu;
-    uint32_t z = std::min(pix_z, zmax);
-    if (test & 0x10000) {
-        uint32_t ztst = (test >> 17) & 3;
-        if (ztst == 0) return;
-        if (ztst >= 2) {
-            uint32_t zd = read_pixel(zbp, fbw, zpsm, (uint32_t)x, (uint32_t)y);
-            if (ztst == 2 ? z < zd : z <= zd) return;
+    uint32_t z = std::min(rs.z, d.zmax);
+    if (d.zte) {
+        if (d.ztst == 0) return;
+        if (d.ztst >= 2) {
+            uint32_t zd = read_pixel(d.zbp, d.fbw, d.zpsm, (uint32_t)x, (uint32_t)y);
+            if (d.ztst == 2 ? z < zd : z <= zd) return;
         }
     }
-    uint32_t dst = read_pixel(fbp, fbw, psm, (uint32_t)x, (uint32_t)y);
-    if (psm == PSMCT16 || psm == PSMCT16S) dst = c16to32(dst);
-    uint32_t prim = (uint32_t)reg[0x00];
-    if (prim & 0x40) {   // ABE: ((A - B) * C >> 7) + D
-        uint64_t al = reg[c ? 0x43 : 0x42];
-        uint32_t sa = al & 3, sb = (al >> 2) & 3, sc2 = (al >> 4) & 3, sd = (al >> 6) & 3, fix = (al >> 32) & 0xFF;
+    uint32_t dst = read_pixel(d.fbp, d.fbw, d.psm, (uint32_t)x, (uint32_t)y);
+    if (d.fb16) dst = c16to32(dst);
+    if (d.abe) {   // ((A - B) * C >> 7) + D
         int cs[3] = {(int)r, (int)g, (int)b}, cd[3] = {(int)(dst & 0xFF), (int)((dst >> 8) & 0xFF), (int)((dst >> 16) & 0xFF)};
-        int alpha = sc2 == 0 ? (int)a : sc2 == 1 ? (int)(dst >> 24) : (int)fix;
+        int alpha = d.sc == 0 ? (int)a : d.sc == 1 ? (int)(dst >> 24) : (int)d.fix;
         int out[3];
         for (int k = 0; k < 3; k++) {
-            int A = sa == 0 ? cs[k] : sa == 1 ? cd[k] : 0;
-            int B = sb == 0 ? cs[k] : sb == 1 ? cd[k] : 0;
-            int D = sd == 0 ? cs[k] : sd == 1 ? cd[k] : 0;
+            int A = d.sa == 0 ? cs[k] : d.sa == 1 ? cd[k] : 0;
+            int B = d.sb == 0 ? cs[k] : d.sb == 1 ? cd[k] : 0;
+            int D = d.sd == 0 ? cs[k] : d.sd == 1 ? cd[k] : 0;
             out[k] = std::min(std::max(((A - B) * alpha >> 7) + D, 0), 255);
         }
         r = out[0]; g = out[1]; b = out[2];
     }
     uint32_t col = r | (g << 8) | (b << 16) | (std::min(a, 255u) << 24);
-    col = (col & ~fbmsk) | (dst & fbmsk);
-    if (psm == PSMCT16 || psm == PSMCT16S) col = c32to16(col);
-    write_pixel(fbp, fbw, psm, (uint32_t)x, (uint32_t)y, col);
-    if ((test & 0x10000) && zwrite) write_pixel(zbp, fbw, zpsm, (uint32_t)x, (uint32_t)y, z);
-    pixels_drawn++;
+    col = (col & ~d.fbmsk) | (dst & d.fbmsk);
+    if (d.fb16) col = c32to16(col);
+    write_pixel(d.fbp, d.fbw, d.psm, (uint32_t)x, (uint32_t)y, col);
+    if (d.zte && d.zwrite) write_pixel(d.zbp, d.fbw, d.zpsm, (uint32_t)x, (uint32_t)y, z);
+    rs.pixels++;
 }
 
-void Gs::shade(int x, int y, float r, float g, float b, float a, float u, float v) {
-    uint32_t prim = (uint32_t)reg[0x00];
+void Gs::shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v) {
     uint32_t R = (uint32_t)std::max(0.0f, r), G = (uint32_t)std::max(0.0f, g), B = (uint32_t)std::max(0.0f, b), A = (uint32_t)std::max(0.0f, a);
-    if (prim & 0x10) {   // TME
-        uint32_t t = sample_texture(u, v);
-        uint64_t tex0 = reg[ctx() ? 0x07 : 0x06];
-        uint32_t tfx = (tex0 >> 35) & 3, tcc = (tex0 >> 34) & 1;
+    if (d.tme) {
+        uint32_t t = sample_texture(d, u, v);
         uint32_t tr = t & 0xFF, tg = (t >> 8) & 0xFF, tb = (t >> 16) & 0xFF, ta = t >> 24;
-        switch (tfx) {
-            case 0: R = std::min(tr * R >> 7, 255u); G = std::min(tg * G >> 7, 255u); B = std::min(tb * B >> 7, 255u); if (tcc) A = std::min(ta * A >> 7, 255u); break;
-            case 1: R = tr; G = tg; B = tb; if (tcc) A = ta; break;
-            default: R = std::min((tr * R >> 7) + A, 255u); G = std::min((tg * G >> 7) + A, 255u); B = std::min((tb * B >> 7) + A, 255u); if (tcc) A = tfx == 2 ? std::min(ta + A, 255u) : ta; break;
+        switch (d.tfx) {
+            case 0: R = std::min(tr * R >> 7, 255u); G = std::min(tg * G >> 7, 255u); B = std::min(tb * B >> 7, 255u); if (d.tcc) A = std::min(ta * A >> 7, 255u); break;
+            case 1: R = tr; G = tg; B = tb; if (d.tcc) A = ta; break;
+            default: R = std::min((tr * R >> 7) + A, 255u); G = std::min((tg * G >> 7) + A, 255u); B = std::min((tb * B >> 7) + A, 255u); if (d.tcc) A = d.tfx == 2 ? std::min(ta + A, 255u) : ta; break;
         }
     }
-    put_pixel(x, y, R, G, B, A);
+    put_pixel(d, rs, x, y, R, G, B, A);
 }
 
-void Gs::tex_coords(const Vertex& v, float& u, float& t) const {
-    uint32_t prim = (uint32_t)reg[0x00];
-    if (prim & 0x100) { u = v.u; t = v.v; return; }   // FST: UV
-    uint64_t tex0 = reg[ctx() ? 0x07 : 0x06];
-    float tw = (float)(1u << ((tex0 >> 26) & 0xF)), th = (float)(1u << ((tex0 >> 30) & 0xF));
+void Gs::tex_coords(const DrawCtx& d, const Vertex& v, float& u, float& t) const {
+    if (d.fst) { u = v.u; t = v.v; return; }   // FST: UV
     float q = v.q != 0.0f ? v.q : 1.0f;
-    u = v.s / q * tw; t = v.t / q * th;
+    u = v.s / q * d.twf; t = v.t / q * d.thf;
 }
 
-void Gs::draw_point(const Vertex& v) {
-    uint64_t of = reg[ctx() ? 0x19 : 0x18];
-    int x = (v.x - (int)(of & 0xFFFF)) >> 4, y = (v.y - (int)((of >> 32) & 0xFFFF)) >> 4;
+void Gs::draw_point(const DrawCtx& d, Raster& rs, const Vertex& v) {
+    int x = (v.x - d.ofx16) >> 4, y = (v.y - d.ofy16) >> 4;
+    if (!owns_row(rs, y)) return;
     float u, t;
-    tex_coords(v, u, t);
-    pix_z = v.z;
-    shade(x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t);
+    tex_coords(d, v, u, t);
+    rs.z = v.z;
+    shade(d, rs, x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t);
 }
 
-void Gs::draw_sprite(const Vertex& a, const Vertex& b) {
-    if (skip_source && skip_source == source_id()) return;
-    sprites_drawn++;
-    uint64_t of = reg[ctx() ? 0x19 : 0x18];
-    int ox = (int)(of & 0xFFFF), oy = (int)((of >> 32) & 0xFFFF);
-    int x0 = a.x - ox, y0 = a.y - oy, x1 = b.x - ox, y1 = b.y - oy;   // 12.4 window coordinates
-    if (prim_log && prim_logged < prim_log) {
+void Gs::draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b) {
+    if (rs.band == 0) sprites_drawn++;
+    int x0 = a.x - d.ofx16, y0 = a.y - d.ofy16, x1 = b.x - d.ofx16, y1 = b.y - d.ofy16;   // 12.4 window coordinates
+    if (rs.band == 0 && prim_log && prim_logged < prim_log) {
         prim_logged++;
-        std::printf("spr path%u prog 0x%X prim 0x%03X  (%.1f,%.1f)-(%.1f,%.1f) z%u\n", cur_path, last_mscal, (uint32_t)reg[0x00] & 0x7FF,
+        std::printf("spr path%u prog 0x%X prim 0x%03X  (%.1f,%.1f)-(%.1f,%.1f) z%u\n", d.dbg_path, d.dbg_prog, d.prim & 0x7FF,
                     x0 / 16.0, y0 / 16.0, x1 / 16.0, y1 / 16.0, b.z);
     }
     float u0, v0, u1, v1;
-    tex_coords(a, u0, v0);
-    tex_coords(b, u1, v1);
+    tex_coords(d, a, u0, v0);
+    tex_coords(d, b, u1, v1);
     if (x0 > x1) { std::swap(x0, x1); std::swap(u0, u1); }
     if (y0 > y1) { std::swap(y0, y1); std::swap(v0, v1); }
     int px0 = (x0 + 15) >> 4, px1 = (x1 + 15) >> 4, py0 = (y0 + 15) >> 4, py1 = (y1 + 15) >> 4;   // [start, end)
     px0 = std::max(px0, 0); py0 = std::max(py0, 0); px1 = std::min(px1, 2048); py1 = std::min(py1, 2048);
     float dx = (float)(x1 - x0) / 16.0f, dy = (float)(y1 - y0) / 16.0f;
     for (int y = py0; y < py1; y++) {
+        if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
         float fy = dy > 0 ? ((float)y - y0 / 16.0f) / dy : 0.0f;
         for (int x = px0; x < px1; x++) {
             float fx = dx > 0 ? ((float)x - x0 / 16.0f) / dx : 0.0f;
-            pix_z = b.z;
-            shade(x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
+            rs.z = b.z;
+            shade(d, rs, x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
         }
     }
 }
 
-void Gs::draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c) {
-    if (skip_source && skip_source == source_id()) return;
-    triangles_drawn++;
-    uint64_t of = reg[ctx() ? 0x19 : 0x18];
-    float ox = (float)(of & 0xFFFF) / 16.0f, oy = (float)((of >> 32) & 0xFFFF) / 16.0f;
+void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b, const Vertex& c) {
+    if (rs.band == 0) triangles_drawn++;
+    float ox = (float)d.ofx16 / 16.0f, oy = (float)d.ofy16 / 16.0f;
     const Vertex* v[3] = {&a, &b, &c};
     float X[3], Y[3], U[3], T[3];
-    for (int i = 0; i < 3; i++) { X[i] = v[i]->x / 16.0f - ox; Y[i] = v[i]->y / 16.0f - oy; tex_coords(*v[i], U[i], T[i]); }
-    if (prim_log && prim_logged < prim_log) {
+    for (int i = 0; i < 3; i++) { X[i] = v[i]->x / 16.0f - ox; Y[i] = v[i]->y / 16.0f - oy; tex_coords(d, *v[i], U[i], T[i]); }
+    if (rs.band == 0 && prim_log && prim_logged < prim_log) {
         prim_logged++;
         std::printf("tri run%llu path%u prog 0x%X prim 0x%03X  (%.1f,%.1f z%u) (%.1f,%.1f z%u) (%.1f,%.1f z%u)\n",
-                    (unsigned long long)vu1.programs, cur_path, last_mscal,
-                    (uint32_t)reg[0x00] & 0x7FF, X[0], Y[0], v[0]->z, X[1], Y[1], v[1]->z, X[2], Y[2], v[2]->z);
+                    (unsigned long long)d.dbg_run, d.dbg_path, d.dbg_prog,
+                    d.prim & 0x7FF, X[0], Y[0], v[0]->z, X[1], Y[1], v[1]->z, X[2], Y[2], v[2]->z);
     }
     float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
     if (std::fabs(area) < 1e-6f) return;
     int minx = std::max(0, (int)std::floor(std::min({X[0], X[1], X[2]}))), maxx = std::min(2047, (int)std::ceil(std::max({X[0], X[1], X[2]})));
     int miny = std::max(0, (int)std::floor(std::min({Y[0], Y[1], Y[2]}))), maxy = std::min(2047, (int)std::ceil(std::max({Y[0], Y[1], Y[2]})));
-    bool gouraud = (reg[0x00] & 0x08) != 0;
+    bool gouraud = d.gouraud;
+    // Edge functions: w0 = E0 / area with E0 = A0*px + B0*py + C0 (and the same for
+    // w1); stepping one pixel right adds A, so the loop has no division. Sums in
+    // double keep the error far below a pixel even for large coordinates.
+    const double inv_area = 1.0 / (double)area;
+    const double A0 = (double)Y[1] - Y[2], B0 = (double)X[2] - X[1], C0 = (double)X[1] * Y[2] - (double)X[2] * Y[1];
+    const double A1 = (double)Y[2] - Y[0], B1 = (double)X[0] - X[2], C1 = (double)X[2] * Y[0] - (double)X[0] * Y[2];
     for (int y = miny; y <= maxy; y++) {
-        for (int x = minx; x <= maxx; x++) {
-            float px = x + 0.5f, py = y + 0.5f;   // sample at pixel centre (approximation of the GS rules)
-            float w0 = ((X[1] - px) * (Y[2] - py) - (X[2] - px) * (Y[1] - py)) / area;
-            float w1 = ((X[2] - px) * (Y[0] - py) - (X[0] - px) * (Y[2] - py)) / area;
+        if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
+        double py = y + 0.5;
+        double e0 = A0 * (minx + 0.5) + B0 * py + C0, e1 = A1 * (minx + 0.5) + B1 * py + C1;
+        for (int x = minx; x <= maxx; x++, e0 += A0, e1 += A1) {
+            float w0 = (float)(e0 * inv_area), w1 = (float)(e1 * inv_area);
             float w2 = 1.0f - w0 - w1;
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
             float r, g, bb, al;
@@ -438,8 +435,8 @@ void Gs::draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c) {
                 r = w0 * a.r + w1 * b.r + w2 * c.r; g = w0 * a.g + w1 * b.g + w2 * c.g;
                 bb = w0 * a.b + w1 * b.b + w2 * c.b; al = w0 * a.a + w1 * b.a + w2 * c.a;
             } else { r = (float)c.r; g = (float)c.g; bb = (float)c.b; al = (float)c.a; }
-            pix_z = (uint32_t)std::min(4294967295.0, std::max(0.0, (double)w0 * a.z + (double)w1 * b.z + (double)w2 * c.z));
-            shade(x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
+            rs.z = (uint32_t)std::min(4294967295.0, std::max(0.0, (double)w0 * a.z + (double)w1 * b.z + (double)w2 * c.z));
+            shade(d, rs, x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
         }
     }
 }
@@ -499,6 +496,7 @@ bool write_png(const std::string& path, uint32_t w, uint32_t h, const std::vecto
 // The frame the display circuits show: read circuit 1 (or 2) through DISPFB/DISPLAY.
 // The displayed frame (DISPFB/DISPLAY of the enabled read circuit) as 0x00BBGGRR pixels.
 void Gs::display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const {
+    gs_sync();
     bool en1 = priv[0] & 1;
     uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];
     uint32_t fbp = (dispfb & 0x1FF) * 32, fbw = (dispfb >> 9) & 0x3F, psm = (dispfb >> 15) & 0x1F;
@@ -530,6 +528,7 @@ bool Gs::screenshot(const std::string& path) const {
 
 // All 4 MB viewed as a 1024 x 1024 PSMCT32 buffer (debugging: where things are).
 bool Gs::vram_png(const std::string& path) const {
+    gs_sync();
     const uint32_t w = 1024, h = 1024;
     std::vector<uint8_t> rgb((size_t)w * h * 3);
     for (uint32_t y = 0; y < h; y++)

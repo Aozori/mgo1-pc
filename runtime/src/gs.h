@@ -19,8 +19,12 @@
 //          toggles per field.
 #pragma once
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 #include <map>
 #include <string>
 #include <vector>
@@ -43,6 +47,7 @@ struct GifPath {
 struct Gs {
     Emu& emu;
     explicit Gs(Emu& e);
+    ~Gs() { gs_stop_worker(); }
 
     // --- GS ---
     std::array<uint64_t, 0x64> reg{};   // general registers (A+D addresses)
@@ -65,26 +70,61 @@ struct Gs {
         uint32_t bp = 0, bw = 0, psm = 0, x0 = 0, y0 = 0, w = 0, h = 0, x = 0, y = 0;
         std::vector<uint8_t> pend;   // bytes not yet consumed (24-bit pixels straddle qwords)
     } trx;
-    void trx_start(uint32_t dir);
-    void trx_qword(const uint8_t* q);
+    void trx_start(uint32_t dir);         // TRXDIR written: queue the transfer
+    void trx_start_exec(uint32_t dir, uint64_t bb, uint64_t pos, uint64_t rr);
+    void trx_qword(const uint8_t* q);     // (drawing thread) one IMAGE qword into VRAM
     struct Vertex { int32_t x = 0, y = 0; uint32_t z = 0, r = 0, g = 0, b = 0, a = 0; float s = 0, t = 0, q = 1, u = 0, v = 0; };
-    uint32_t pix_z = 0;                 // depth of the pixel being shaded (set by the draw loops)
+    // Per drawing worker: which rows it owns (8-row bands, band % nbands), the depth
+    // of the pixel being shaded, and its pixel count (merged in gs_sync).
+    struct alignas(64) Raster { int band = 0, nbands = 1; uint32_t z = 0; uint64_t pixels = 0; };
+    static bool owns_row(const Raster& r, int y) { return r.nbands == 1 || ((y >> 3) % r.nbands) == r.band; }
     Vertex verts[3], fan0;
     uint32_t nverts = 0, last_xyz_reg = 0x05;
     uint32_t ctx() const { return ((uint32_t)reg[0x00] >> 9) & 1; }
     void vertex_kick(bool draw);
     void prim_reset();
-    uint32_t sample_texture(float u, float v) const;
-    void tex_coords(const Vertex& v, float& u, float& t) const;
-    void shade(int x, int y, float r, float g, float b, float a, float u, float v);
-    void put_pixel(int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a);
-    void draw_point(const Vertex& v);
-    void draw_sprite(const Vertex& a, const Vertex& b);
-    void draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c);
+    // Register state a primitive draws with, decoded once per primitive (the
+    // registers can't change in the middle of one) instead of once per pixel.
+    struct DrawCtx {
+        int scax0, scax1, scay0, scay1;
+        bool ate; uint32_t atst, aref, afail;
+        bool zte; uint32_t ztst;
+        uint32_t fbp, fbw, psm, fbmsk; bool fb16;
+        uint32_t zbp, zpsm, zmax; bool zwrite;
+        bool abe; uint32_t sa, sb, sc, sd, fix;
+        bool tme, fst; uint32_t tbp, tbw, tpsm, tw, th, wms, wmt, cbp, cpsm, csa, tfx, tcc; bool four; uint64_t texa;
+        uint32_t prim; int ofx16, ofy16; bool gouraud; float twf, thf;   // PRIM, XYOFFSET (12.4), texture size for STQ
+        uint32_t dbg_path, dbg_prog; uint64_t dbg_run;                   // where the primitive came from (traces)
+    };
+    DrawCtx draw_ctx() const;
+    uint32_t sample_texture(const DrawCtx& d, float u, float v) const;
+    void tex_coords(const DrawCtx& d, const Vertex& v, float& u, float& t) const;
+    void shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v);
+    void put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a);
+    void draw_point(const DrawCtx& d, Raster& rs, const Vertex& v);
+    void draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b);
+    void draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b, const Vertex& c);
+
+    // --- drawing thread (gs_worker.cpp) ---
+    struct GsCmd {
+        uint8_t kind = 0;                 // 0 point, 1 sprite, 2 triangle, 3 transfer start, 4 transfer data, 5 barrier
+        bool excl = false;                // run by worker 0 alone (whole primitive), not split into bands
+        DrawCtx d{};
+        Vertex v[3];
+        uint64_t bb = 0, pos = 0, rr = 0; // BITBLTBUF / TRXPOS / TRXREG at the TRXDIR write
+        uint32_t dir = 0;
+        std::vector<uint8_t> data;        // IMAGE qwords
+    };
+    void gs_sync() const;                 // wait until every queued command has run (before reading VRAM)
+    void submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c);
+    void trx_data(const uint8_t* q);      // IMAGE qword from the GIF (staged, then queued)
+    bool threaded = false;
     bool screenshot(const std::string& path) const;   // the displayed frame as PNG
     void display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;   // displayed frame, 0x00BBGGRR
     bool vram_png(const std::string& path) const;     // all of VRAM as a 1024x1024 CT32 PNG
     uint64_t local_copies = 0, trx_pixels = 0, pixels_drawn = 0, sprites_drawn = 0, triangles_drawn = 0;
+    mutable uint64_t barriers = 0, excl_cmds = 0;   // drawing workers: hazard barriers, whole-primitive commands
+    int gs_workers() const { return nworkers; }
 
     // --- GIF ---
     GifPath path[3];                    // PATH1 (VU1), PATH2 (VIF1 DIRECT), PATH3 (GIF DMA / FIFO)
@@ -146,6 +186,48 @@ struct Gs {
     uint32_t source_id() const { return cur_path == 1 ? 0x10000 | last_mscal : cur_path << 24; }   // path1: program; path2/3: 0x2000000/0x3000000
 
   private:
+    static constexpr uint64_t RING_SIZE = 8192;
+    static constexpr int MAX_WORKERS = 16;
+    struct alignas(64) Tail { std::atomic<uint64_t> v{0}; };
+    mutable std::vector<GsCmd> ring;
+    mutable std::atomic<uint64_t> head{0};
+    mutable Tail tails[MAX_WORKERS];
+    mutable std::atomic<uint64_t> barrier_arrive{0};
+    mutable Raster rasters[MAX_WORKERS];
+    int nworkers = 0;
+    mutable std::vector<uint8_t> trx_stage;
+    mutable std::mutex wake_mtx;
+    mutable std::condition_variable wake_cv;
+    mutable std::atomic<int> sleepers{0};
+    mutable std::atomic<bool> wake_sent{false};
+    std::atomic<bool> stop_worker{false};
+    std::vector<std::thread> workers;
+    void gs_start_worker();
+    void gs_stop_worker();
+    void worker_loop(int k);
+    void submit(GsCmd&& c) const;
+    void flush_stage() const;
+    void exec(GsCmd& c, Raster& rs);
+    uint64_t min_tail() const;
+
+    // Hazards between workers, tracked per 8 KB VRAM page since the last barrier:
+    // which layout last wrote a page (frame/Z buffer base, width and format, or a
+    // whole-primitive command) and whether a texture/CLUT/copy source read it.
+    // A command that reads a page written since the barrier, writes a page read
+    // since then, or writes it with another layout gets a barrier first.
+    struct PageSpan { uint32_t first = 0, count = 0; };
+    mutable uint32_t pg_epoch = 1, pg_wr[512]{}, pg_rd[512]{}, pg_owner[512]{};
+    mutable uint32_t excl_ids = 0;
+    uint32_t last_key[13]{}, last_key_epoch = 0; bool last_key_excl = false;   // buffers of the previous primitive
+    mutable uint64_t trx_left_bytes = 0;            // IMAGE bytes the open host->local transfer still expects
+    mutable PageSpan trx_span{};
+    mutable uint32_t trx_owner = 0;
+    static PageSpan page_span(uint32_t base_block, uint32_t bw, uint32_t psm, uint32_t xmax, uint32_t ymax);
+    void hazard_reset() const;
+    void barrier() const;
+    bool span_conflicts(PageSpan s, uint32_t owner, bool write) const;
+    void span_mark(PageSpan s, uint32_t owner, bool write) const;
+
     // VIF command in progress: data words still expected for it.
     uint32_t vif_cmd = 0, vif_left = 0;         // words of data left for the current command
     uint32_t vif_addr = 0;                      // UNPACK destination (qwords) / MPG destination (bytes)

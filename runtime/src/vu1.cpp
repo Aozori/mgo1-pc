@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <emmintrin.h>
 
 #include "gs.h"
 
@@ -11,20 +12,197 @@ constexpr float FMAX = 3.4028235e38f;
 
 inline uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 inline float bitsf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
-inline float clampf(float x) { return std::isfinite(x) ? x : (std::signbit(x) ? -FMAX : FMAX); }
+inline float clampf(float x) {
+    uint32_t u = fbits(x);
+    if ((u & 0x7F800000u) != 0x7F800000u) return x;   // finite
+    return (u >> 31) ? -FMAX : FMAX;                  // inf/NaN: +-max by sign
+}
 inline float safe_div(float a, float b) {
     if (b != 0.0f) return clampf(a / b);
     return (std::signbit(a) != std::signbit(b)) ? -FMAX : FMAX;
 }
 inline int32_t sext(uint32_t v, int bits) { return (int32_t)(v << (32 - bits)) >> (32 - bits); }
 
-// A pending upper-op result: written after the lower op of the same pair has run.
-struct Write {
-    int target = -1;    // vf index, 32 = ACC, -1 = none
-    uint32_t mask = 0;  // dest bits: 8 = x, 4 = y, 2 = z, 1 = w
-    float v[4] = {};
-    bool flags = false; // update MAC/status from this result
-};
+// Four lanes at once (SSE2): IEEE single add/sub/mul give the same results as the
+// scalar code, MAXPS/MINPS are defined as (a > b ? a : b) / (a < b ? a : b), and
+// there is no FMA. Non-finite results become +-FLT_MAX by sign (VU has no inf/NaN).
+inline __m128 clamp4(__m128 x) {
+    __m128i bits = _mm_castps_si128(x);
+    __m128i nonfin = _mm_cmpeq_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7F800000)), _mm_set1_epi32(0x7F800000));
+    __m128i repl = _mm_or_si128(_mm_and_si128(bits, _mm_set1_epi32((int)0x80000000u)), _mm_set1_epi32(0x7F7FFFFF));
+    return _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(nonfin, repl), _mm_andnot_si128(nonfin, bits)));
+}
+
+// Upper arithmetic, specialised per operand kind and operation.
+// Kind: 0 ft, 1 broadcast ft.bc, 2 Q, 3 I. Op: 0 add 1 sub 2 madd 3 msub 4 mul 5 max 6 min.
+template <int Kind, int Op, bool ToAcc>
+void up_arith(Vu1& u, uint32_t upper, uint32_t, Vu1::Write& wr) {
+    uint32_t dest = (upper >> 21) & 15, ft = (upper >> 16) & 31, fs = (upper >> 11) & 31, fd = (upper >> 6) & 31;
+    __m128 b;
+    if (Kind == 0) b = _mm_loadu_ps(u.vf[ft]);
+    else if (Kind == 1) b = _mm_set1_ps(u.vf[ft][upper & 3]);
+    else if (Kind == 2) b = _mm_set1_ps(u.q);
+    else b = _mm_set1_ps(u.i);
+    __m128 a = _mm_loadu_ps(u.vf[fs]);
+    __m128 x;
+    if (Op == 0) x = _mm_add_ps(a, b);
+    else if (Op == 1) x = _mm_sub_ps(a, b);
+    else if (Op == 2) x = _mm_add_ps(_mm_loadu_ps(u.acc), _mm_mul_ps(a, b));
+    else if (Op == 3) x = _mm_sub_ps(_mm_loadu_ps(u.acc), _mm_mul_ps(a, b));
+    else if (Op == 4) x = _mm_mul_ps(a, b);
+    else if (Op == 5) x = _mm_max_ps(a, b);
+    else x = _mm_min_ps(a, b);
+    _mm_storeu_ps(wr.v, clamp4(x));
+    wr.target = ToAcc ? 32 : (int)fd;
+    wr.mask = dest;
+    wr.flags = Op <= 4;
+}
+
+// dest field (x = bit 3 ... w = bit 0) <-> SSE lane order (x = lane 0).
+constexpr uint8_t REV4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+inline __m128i dest_lanes(uint32_t dest) {
+    return _mm_set_epi32((dest & 1) ? -1 : 0, (dest & 2) ? -1 : 0, (dest & 4) ? -1 : 0, (dest & 8) ? -1 : 0);
+}
+
+// ---- upper ops as handlers (decoded once per instruction word) ----
+using Write = Vu1::Write;
+
+void up_opmsub(Vu1& u, uint32_t upper, uint32_t, Write& wr) {
+    uint32_t dest = (upper >> 21) & 15, ft = (upper >> 16) & 31, fs = (upper >> 11) & 31, fd = (upper >> 6) & 31;
+    const float* s = u.vf[fs]; const float* t = u.vf[ft];
+    float v[4] = {u.acc[0] - s[1] * t[2], u.acc[1] - s[2] * t[0], u.acc[2] - s[0] * t[1], 0};
+    for (int k = 0; k < 4; k++) wr.v[k] = clampf(v[k]);
+    wr.target = (int)fd; wr.mask = dest; wr.flags = true;
+}
+
+void up_opmula(Vu1& u, uint32_t upper, uint32_t, Write& wr) {
+    uint32_t dest = (upper >> 21) & 15, ft = (upper >> 16) & 31, fs = (upper >> 11) & 31;
+    const float* s = u.vf[fs]; const float* t = u.vf[ft];
+    float v[4] = {s[1] * t[2], s[2] * t[0], s[0] * t[1], u.acc[3]};
+    for (int k = 0; k < 4; k++) wr.v[k] = clampf(v[k]);
+    wr.target = 32; wr.mask = dest; wr.flags = true;
+}
+
+template <int Sc>
+void up_itof(Vu1& u, uint32_t upper, uint32_t, Write& wr) {   // ITOF0/4/12/15
+    static const float sc[4] = {1.0f, 1.0f / 16, 1.0f / 4096, 1.0f / 32768};
+    uint32_t dest = (upper >> 21) & 15, ft = (upper >> 16) & 31, fs = (upper >> 11) & 31;
+    for (int k = 0; k < 4; k++) wr.v[k] = (float)(int32_t)fbits(u.vf[fs][k]) * sc[Sc];
+    wr.target = (int)ft; wr.mask = dest;
+}
+
+template <int Sc>
+void up_ftoi(Vu1& u, uint32_t upper, uint32_t, Write& wr) {   // FTOI0/4/12/15
+    static const double sc[4] = {1.0, 16.0, 4096.0, 32768.0};
+    uint32_t dest = (upper >> 21) & 15, ft = (upper >> 16) & 31, fs = (upper >> 11) & 31;
+    for (int k = 0; k < 4; k++) {
+        double x = (double)u.vf[fs][k] * sc[Sc];
+        int32_t n = x >= 2147483647.0 ? INT32_MAX : (x <= -2147483648.0 ? INT32_MIN : (int32_t)x);
+        wr.v[k] = bitsf((uint32_t)n);
+    }
+    wr.target = (int)ft; wr.mask = dest;
+}
+
+void up_abs(Vu1& u, uint32_t upper, uint32_t, Write& wr) {
+    uint32_t dest = (upper >> 21) & 15, ft = (upper >> 16) & 31, fs = (upper >> 11) & 31;
+    for (int k = 0; k < 4; k++) wr.v[k] = std::fabs(u.vf[fs][k]);
+    wr.target = (int)ft; wr.mask = dest;
+}
+
+void up_clip(Vu1& u, uint32_t upper, uint32_t, Write&) {   // CLIPw
+    uint32_t ft = (upper >> 16) & 31, fs = (upper >> 11) & 31;
+    float w = std::fabs(u.vf[ft][3]);
+    const float* s = u.vf[fs];
+    uint32_t f = 0;
+    if (s[0] > w) f |= 0x01;
+    if (s[0] < -w) f |= 0x02;
+    if (s[1] > w) f |= 0x04;
+    if (s[1] < -w) f |= 0x08;
+    if (s[2] > w) f |= 0x10;
+    if (s[2] < -w) f |= 0x20;
+    u.clip_shadow = ((u.clip_shadow << 6) | f) & 0xFFFFFF;
+    u.push_clip(u.clip_shadow);
+}
+
+void up_nop(Vu1&, uint32_t, uint32_t, Write&) {}
+
+void up_unknown(Vu1& u, uint32_t upper, uint32_t pc_now, Write&) {
+    u.errors++;
+    if (u.errors <= 5) std::printf("[vu1] unknown upper op 0x%08X at 0x%04X\n", upper, pc_now);
+}
+
+inline void exec_upper(Vu1& u, uint32_t upper, uint32_t pc_now, Write& wr) {
+    uint32_t fn = upper & 63;
+    if (fn < 0x3C) {
+        switch (fn) {
+            case 0x00: case 0x01: case 0x02: case 0x03: return up_arith<1, 0, false>(u, upper, pc_now, wr);
+            case 0x04: case 0x05: case 0x06: case 0x07: return up_arith<1, 1, false>(u, upper, pc_now, wr);
+            case 0x08: case 0x09: case 0x0A: case 0x0B: return up_arith<1, 2, false>(u, upper, pc_now, wr);
+            case 0x0C: case 0x0D: case 0x0E: case 0x0F: return up_arith<1, 3, false>(u, upper, pc_now, wr);
+            case 0x10: case 0x11: case 0x12: case 0x13: return up_arith<1, 5, false>(u, upper, pc_now, wr);
+            case 0x14: case 0x15: case 0x16: case 0x17: return up_arith<1, 6, false>(u, upper, pc_now, wr);
+            case 0x18: case 0x19: case 0x1A: case 0x1B: return up_arith<1, 4, false>(u, upper, pc_now, wr);
+            case 0x1C: return up_arith<2, 4, false>(u, upper, pc_now, wr);
+            case 0x1D: return up_arith<3, 5, false>(u, upper, pc_now, wr);
+            case 0x1E: return up_arith<3, 4, false>(u, upper, pc_now, wr);
+            case 0x1F: return up_arith<3, 6, false>(u, upper, pc_now, wr);
+            case 0x20: return up_arith<2, 0, false>(u, upper, pc_now, wr);
+            case 0x21: return up_arith<2, 2, false>(u, upper, pc_now, wr);
+            case 0x22: return up_arith<3, 0, false>(u, upper, pc_now, wr);
+            case 0x23: return up_arith<3, 2, false>(u, upper, pc_now, wr);
+            case 0x24: return up_arith<2, 1, false>(u, upper, pc_now, wr);
+            case 0x25: return up_arith<2, 3, false>(u, upper, pc_now, wr);
+            case 0x26: return up_arith<3, 1, false>(u, upper, pc_now, wr);
+            case 0x27: return up_arith<3, 3, false>(u, upper, pc_now, wr);
+            case 0x28: return up_arith<0, 0, false>(u, upper, pc_now, wr);
+            case 0x29: return up_arith<0, 2, false>(u, upper, pc_now, wr);
+            case 0x2A: return up_arith<0, 4, false>(u, upper, pc_now, wr);
+            case 0x2B: return up_arith<0, 5, false>(u, upper, pc_now, wr);
+            case 0x2C: return up_arith<0, 1, false>(u, upper, pc_now, wr);
+            case 0x2D: return up_arith<0, 3, false>(u, upper, pc_now, wr);
+            case 0x2E: return up_opmsub(u, upper, pc_now, wr);
+            case 0x2F: return up_arith<0, 6, false>(u, upper, pc_now, wr);
+            default: return up_unknown(u, upper, pc_now, wr);
+        }
+    }
+    uint32_t op2 = (((upper >> 6) & 0x1F) << 2) | (upper & 3);
+    switch (op2) {
+        case 0x00: case 0x01: case 0x02: case 0x03: return up_arith<1, 0, true>(u, upper, pc_now, wr);
+        case 0x04: case 0x05: case 0x06: case 0x07: return up_arith<1, 1, true>(u, upper, pc_now, wr);
+        case 0x08: case 0x09: case 0x0A: case 0x0B: return up_arith<1, 2, true>(u, upper, pc_now, wr);
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: return up_arith<1, 3, true>(u, upper, pc_now, wr);
+        case 0x10: return up_itof<0>(u, upper, pc_now, wr);
+        case 0x11: return up_itof<1>(u, upper, pc_now, wr);
+        case 0x12: return up_itof<2>(u, upper, pc_now, wr);
+        case 0x13: return up_itof<3>(u, upper, pc_now, wr);
+        case 0x14: return up_ftoi<0>(u, upper, pc_now, wr);
+        case 0x15: return up_ftoi<1>(u, upper, pc_now, wr);
+        case 0x16: return up_ftoi<2>(u, upper, pc_now, wr);
+        case 0x17: return up_ftoi<3>(u, upper, pc_now, wr);
+        case 0x18: case 0x19: case 0x1A: case 0x1B: return up_arith<1, 4, true>(u, upper, pc_now, wr);
+        case 0x1C: return up_arith<2, 4, true>(u, upper, pc_now, wr);
+        case 0x1D: return up_abs(u, upper, pc_now, wr);
+        case 0x1E: return up_arith<3, 4, true>(u, upper, pc_now, wr);
+        case 0x1F: return up_clip(u, upper, pc_now, wr);
+        case 0x20: return up_arith<2, 0, true>(u, upper, pc_now, wr);
+        case 0x21: return up_arith<2, 2, true>(u, upper, pc_now, wr);
+        case 0x22: return up_arith<3, 0, true>(u, upper, pc_now, wr);
+        case 0x23: return up_arith<3, 2, true>(u, upper, pc_now, wr);
+        case 0x24: return up_arith<2, 1, true>(u, upper, pc_now, wr);
+        case 0x25: return up_arith<2, 3, true>(u, upper, pc_now, wr);
+        case 0x26: return up_arith<3, 1, true>(u, upper, pc_now, wr);
+        case 0x27: return up_arith<3, 3, true>(u, upper, pc_now, wr);
+        case 0x28: return up_arith<0, 0, true>(u, upper, pc_now, wr);
+        case 0x29: return up_arith<0, 2, true>(u, upper, pc_now, wr);
+        case 0x2A: return up_arith<0, 4, true>(u, upper, pc_now, wr);
+        case 0x2C: return up_arith<0, 1, true>(u, upper, pc_now, wr);
+        case 0x2D: return up_arith<0, 3, true>(u, upper, pc_now, wr);
+        case 0x2E: return up_opmula(u, upper, pc_now, wr);
+        case 0x2F: case 0x2B: return up_nop(u, upper, pc_now, wr);
+        default: return up_unknown(u, upper, pc_now, wr);
+    }
+}
+
 }  // namespace
 
 Vu1::Vu1(Gs& g) : gs(g) {
@@ -47,16 +225,20 @@ void Vu1::xgkick(uint32_t addr) {
 }
 
 void Vu1::settle(bool all) {
-    // Due results in issue order; an FSSET (kind 2) lands after the FMAC flags due
-    // at the same time, so the FMAC paired with it doesn't leak into the cleared
-    // sticky bits (the HZD collision microcode relies on that).
-    size_t keep = 0;
-    uint32_t fsset = 0;
-    bool have_fsset = false;
-    uint64_t fsset_at = 0;
-    for (size_t k = 0; k < pending.size(); k++) {
-        Pending& e = pending[k];
-        if (all || e.at <= tick) {
+    // (Called every instruction.) Results are queued in issue order and all land
+    // issue + 4, so the due ones are a prefix of the queue.
+    size_t n = pending.n, due = 0;
+    if (all) due = n;
+    else while (due < n && pending.e[due].at <= tick) due++;
+    if (due) {
+        // Due results in issue order; an FSSET (kind 2) lands after the FMAC flags due
+        // at the same time, so the FMAC paired with it doesn't leak into the cleared
+        // sticky bits (the HZD collision microcode relies on that).
+        uint32_t fsset = 0;
+        bool have_fsset = false;
+        uint64_t fsset_at = 0;
+        for (size_t k = 0; k < due; k++) {
+            const Pending& e = pending.e[k];
             if (have_fsset && e.at > fsset_at) { status = (status & 0x3F) | fsset; have_fsset = false; }
             if (e.kind == 0) {
                 mac = e.value;
@@ -67,12 +249,14 @@ void Vu1::settle(bool all) {
             } else {
                 fsset = e.value; have_fsset = true; fsset_at = e.at;
             }
-        } else {
-            pending[keep++] = e;
         }
+        if (have_fsset) status = (status & 0x3F) | fsset;
+        for (size_t k = due; k < n; k++) pending.e[k - due] = pending.e[k];
+        pending.n = (uint32_t)(n - due);
     }
-    if (have_fsset) status = (status & 0x3F) | fsset;
-    pending.resize(keep);
+    // Ring: the slot due now, or (all) everything still in flight, in landing order.
+    if (all) for (uint64_t t = tick; t <= tick + 4; t++) { Slot& sl = ring[t & 7]; if (sl.has) apply_slot(sl); }
+    else { Slot& sl = ring[tick & 7]; if (sl.has) apply_slot(sl); }
     if (q_pending && (all || tick >= q_ready)) { q = q_next; q_pending = false; }
 }
 
@@ -101,7 +285,12 @@ void Vu1::run(uint32_t start) {
         recent[steps & 31] = pc_now;
         if (tracing) { std::memcpy(snap_vf, vf, sizeof vf); std::memcpy(snap_vi, vi, sizeof vi); snap_q = q; }
         tick++;
-        settle(false);
+        if (pending.n) settle(false);   // (entries from an older savestate)
+        else {
+            Slot& sl = ring[tick & 7];
+            if (sl.has) apply_slot(sl);
+            if (q_pending && tick >= q_ready) { q = q_next; q_pending = false; }
+        }
         // WAITQ stalls the whole instruction pair until Q is ready, so an upper
         // MULQ/ADDQ/... beside it already sees the new Q (the clipper's output loop
         // does "mulq + waitq" right after each DIV; the old Q gave wild vertices).
@@ -111,165 +300,31 @@ void Vu1::run(uint32_t start) {
 
         // ---- upper (FMAC) ----
         Write wr;
-        uint32_t dest = (upper >> 21) & 15, ft = (upper >> 16) & 31, fs = (upper >> 11) & 31, fd = (upper >> 6) & 31;
-        uint32_t fn = upper & 63;
-        auto bsrc = [&](int kind, float out[4]) {   // 0 ft, 1 bc, 2 q, 3 i
-            for (int k = 0; k < 4; k++)
-                out[k] = kind == 0 ? vf[ft][k] : kind == 1 ? vf[ft][upper & 3] : kind == 2 ? q : i;
-        };
-        auto arith = [&](int kind, int op, bool to_acc) {   // op: 0 add 1 sub 2 madd 3 msub 4 mul 5 max 6 min
-            float b[4];
-            bsrc(kind, b);
-            const float* a = vf[fs];
-            for (int k = 0; k < 4; k++) {
-                float x;
-                switch (op) {
-                    case 0: x = a[k] + b[k]; break;
-                    case 1: x = a[k] - b[k]; break;
-                    case 2: x = acc[k] + a[k] * b[k]; break;
-                    case 3: x = acc[k] - a[k] * b[k]; break;
-                    case 4: x = a[k] * b[k]; break;
-                    case 5: x = a[k] > b[k] ? a[k] : b[k]; break;
-                    default: x = a[k] < b[k] ? a[k] : b[k]; break;
-                }
-                wr.v[k] = clampf(x);
-            }
-            wr.target = to_acc ? 32 : (int)fd;
-            wr.mask = dest;
-            wr.flags = op <= 4;
-        };
-        if (fn < 0x3C) {
-            switch (fn) {
-                case 0x00: case 0x01: case 0x02: case 0x03: arith(1, 0, false); break;
-                case 0x04: case 0x05: case 0x06: case 0x07: arith(1, 1, false); break;
-                case 0x08: case 0x09: case 0x0A: case 0x0B: arith(1, 2, false); break;
-                case 0x0C: case 0x0D: case 0x0E: case 0x0F: arith(1, 3, false); break;
-                case 0x10: case 0x11: case 0x12: case 0x13: arith(1, 5, false); break;
-                case 0x14: case 0x15: case 0x16: case 0x17: arith(1, 6, false); break;
-                case 0x18: case 0x19: case 0x1A: case 0x1B: arith(1, 4, false); break;
-                case 0x1C: arith(2, 4, false); break;
-                case 0x1D: arith(3, 5, false); break;
-                case 0x1E: arith(3, 4, false); break;
-                case 0x1F: arith(3, 6, false); break;
-                case 0x20: arith(2, 0, false); break;
-                case 0x21: arith(2, 2, false); break;
-                case 0x22: arith(3, 0, false); break;
-                case 0x23: arith(3, 2, false); break;
-                case 0x24: arith(2, 1, false); break;
-                case 0x25: arith(2, 3, false); break;
-                case 0x26: arith(3, 1, false); break;
-                case 0x27: arith(3, 3, false); break;
-                case 0x28: arith(0, 0, false); break;
-                case 0x29: arith(0, 2, false); break;
-                case 0x2A: arith(0, 4, false); break;
-                case 0x2B: arith(0, 5, false); break;
-                case 0x2C: arith(0, 1, false); break;
-                case 0x2D: arith(0, 3, false); break;
-                case 0x2E: {   // OPMSUB
-                    const float* s = vf[fs]; const float* t = vf[ft];
-                    float v[4] = {acc[0] - s[1] * t[2], acc[1] - s[2] * t[0], acc[2] - s[0] * t[1], 0};
-                    for (int k = 0; k < 4; k++) wr.v[k] = clampf(v[k]);
-                    wr.target = (int)fd; wr.mask = dest; wr.flags = true;
-                    break;
-                }
-                case 0x2F: arith(0, 6, false); break;
-                default:
-                    errors++;
-                    if (errors <= 5) std::printf("[vu1] unknown upper op 0x%08X at 0x%04X\n", upper, pc_now);
-                    break;
-            }
-        } else {
-            uint32_t op2 = (((upper >> 6) & 0x1F) << 2) | (upper & 3);
-            switch (op2) {
-                case 0x00: case 0x01: case 0x02: case 0x03: arith(1, 0, true); break;
-                case 0x04: case 0x05: case 0x06: case 0x07: arith(1, 1, true); break;
-                case 0x08: case 0x09: case 0x0A: case 0x0B: arith(1, 2, true); break;
-                case 0x0C: case 0x0D: case 0x0E: case 0x0F: arith(1, 3, true); break;
-                case 0x10: case 0x11: case 0x12: case 0x13: {   // ITOF0/4/12/15
-                    static const float sc[4] = {1.0f, 1.0f / 16, 1.0f / 4096, 1.0f / 32768};
-                    for (int k = 0; k < 4; k++) wr.v[k] = (float)(int32_t)fbits(vf[fs][k]) * sc[op2 & 3];
-                    wr.target = (int)ft; wr.mask = dest;
-                    break;
-                }
-                case 0x14: case 0x15: case 0x16: case 0x17: {   // FTOI0/4/12/15
-                    static const double sc[4] = {1.0, 16.0, 4096.0, 32768.0};
-                    for (int k = 0; k < 4; k++) {
-                        double x = (double)vf[fs][k] * sc[op2 & 3];
-                        int32_t n = x >= 2147483647.0 ? INT32_MAX : (x <= -2147483648.0 ? INT32_MIN : (int32_t)x);
-                        wr.v[k] = bitsf((uint32_t)n);
-                    }
-                    wr.target = (int)ft; wr.mask = dest;
-                    break;
-                }
-                case 0x18: case 0x19: case 0x1A: case 0x1B: arith(1, 4, true); break;
-                case 0x1C: arith(2, 4, true); break;
-                case 0x1D: for (int k = 0; k < 4; k++) wr.v[k] = std::fabs(vf[fs][k]); wr.target = (int)ft; wr.mask = dest; break;   // ABS
-                case 0x1E: arith(3, 4, true); break;
-                case 0x1F: {   // CLIPw
-                    float w = std::fabs(vf[ft][3]);
-                    const float* s = vf[fs];
-                    uint32_t f = 0;
-                    if (s[0] > w) f |= 0x01;
-                    if (s[0] < -w) f |= 0x02;
-                    if (s[1] > w) f |= 0x04;
-                    if (s[1] < -w) f |= 0x08;
-                    if (s[2] > w) f |= 0x10;
-                    if (s[2] < -w) f |= 0x20;
-                    clip_shadow = ((clip_shadow << 6) | f) & 0xFFFFFF;
-                    pending.push_back({tick + 4, 1, clip_shadow});
-                    break;
-                }
-                case 0x20: arith(2, 0, true); break;
-                case 0x21: arith(2, 2, true); break;
-                case 0x22: arith(3, 0, true); break;
-                case 0x23: arith(3, 2, true); break;
-                case 0x24: arith(2, 1, true); break;
-                case 0x25: arith(2, 3, true); break;
-                case 0x26: arith(3, 1, true); break;
-                case 0x27: arith(3, 3, true); break;
-                case 0x28: arith(0, 0, true); break;
-                case 0x29: arith(0, 2, true); break;
-                case 0x2A: arith(0, 4, true); break;
-                case 0x2C: arith(0, 1, true); break;
-                case 0x2D: arith(0, 3, true); break;
-                case 0x2E: {   // OPMULA
-                    const float* s = vf[fs]; const float* t = vf[ft];
-                    float v[4] = {s[1] * t[2], s[2] * t[0], s[0] * t[1], acc[3]};
-                    for (int k = 0; k < 4; k++) wr.v[k] = clampf(v[k]);
-                    wr.target = 32; wr.mask = dest; wr.flags = true;
-                    break;
-                }
-                case 0x2F: case 0x2B: break;   // NOP
-                default:
-                    errors++;
-                    if (errors <= 5) std::printf("[vu1] unknown upper op 0x%08X at 0x%04X\n", upper, pc_now);
-                    break;
-            }
-        }
+        exec_upper(*this, upper, pc_now, wr);
 
         // ---- lower (or the I-register immediate) ----
         bool branch = false;
         uint32_t target = 0;
         if (upper & 0x80000000u) {
             i = bitsf(lower);   // LOI
-        } else if (!exec_lower(lower, pc_now, branch, target)) {
+        } else if (lower != 0x8000033Cu && !exec_lower(lower, pc_now, branch, target)) {   // (0x8000033C = NOP)
             return;
         }
 
         // ---- commit the upper result ----
-        if (wr.target >= 0 && wr.target != 0) {
-            float* dst = wr.target == 32 ? acc : vf[wr.target];
-            for (int k = 0; k < 4; k++) if (wr.mask & (8u >> k)) dst[k] = wr.v[k];
-        }
-        if (wr.flags) {
-            uint32_t m = 0;
-            for (int k = 0; k < 4; k++) {
-                if (!(wr.mask & (8u >> k))) continue;
-                uint32_t bit = 3 - k;   // x = bit 3 ... w = bit 0
-                if (wr.v[k] == 0.0f) m |= 1u << bit;
-                if (std::signbit(wr.v[k]) && wr.v[k] != 0.0f) m |= 1u << (bit + 4);
+        if (wr.target > 0 || wr.flags) {
+            __m128i v = _mm_castps_si128(_mm_loadu_ps(wr.v));
+            if (wr.target > 0) {
+                float* dst = wr.target == 32 ? acc : vf[wr.target];
+                __m128i m = dest_lanes(wr.mask), old = _mm_castps_si128(_mm_loadu_ps(dst));
+                _mm_storeu_ps(dst, _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(m, v), _mm_andnot_si128(m, old))));
             }
-            pending.push_back({tick + 4, 0, m});
+            if (wr.flags) {   // MAC: zero (either sign) in bits 0-3, negative non-zero in 4-7; x = bit 3
+                __m128i zero = _mm_cmpeq_epi32(_mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128());
+                uint32_t zm = REV4[_mm_movemask_ps(_mm_castsi128_ps(zero))];
+                uint32_t sm = REV4[_mm_movemask_ps(_mm_castsi128_ps(v))] & ~zm;
+                push_mac(((zm & wr.mask) | ((sm & wr.mask) << 4)));
+            }
         }
 
         if (tracing) {
@@ -287,6 +342,7 @@ void Vu1::run(uint32_t start) {
         if (end_pending) { settle(true); return; }
         if (upper & 0x40000000u) end_pending = true;   // E bit: one more pair (delay slot), then stop
     }
+    settle(true);   // (don't leave results in flight for the next program)
     errors++;
     if (errors <= 3) {
         std::printf("[vu1] microprogram did not end (started at 0x%04X); last pcs:", start);
@@ -351,7 +407,7 @@ bool Vu1::exec_lower(uint32_t w, uint32_t pc_now, bool& branch, uint32_t& target
         case 0x14: case 0x15: case 0x16: case 0x17: {
             uint32_t imm12 = ((w >> 10) & 0x800) | (w & 0x7FF);
             if (op == 0x14) setvi(it, (status & 0xFFF) == imm12);                                     // FSEQ
-            else if (op == 0x15) pending.push_back({tick + 4, 2, imm12 & 0xFC0u});                   // FSSET: lands with the FMAC flags
+            else if (op == 0x15) push_fsset(imm12 & 0xFC0u);                   // FSSET: lands with the FMAC flags
             else if (op == 0x16) setvi(it, status & imm12);                                           // FSAND
             else setvi(it, ((status | imm12) & 0xFFF) == 0xFFF);                                      // FSOR
             return true;

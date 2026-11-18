@@ -44,6 +44,7 @@ template <class IO> void kernel_io(IO& io, Kernel& k) {
     io_map(io, k.intc_handlers, [&](std::vector<Kernel::Handler>& v) { io.vec(v); });
     io.vec(k.irq_frames);
     io_map_pod(io, k.alarms);
+    k.alarm_min_ok = false;
 }
 
 template <class IO> void devices_io(IO& io, Devices& d) {
@@ -109,6 +110,7 @@ bool load_state(Emu& e, const std::string& path, std::string& error) {
     if (version != VERSION) { error = path + " was saved by another version of the runtime"; std::fclose(f); return false; }
     emu_io(r, e);
     kernel_io(r, *e.kernel);
+    e.kernel->refresh_handler_masks();
     devices_io(r, *e.dev);
     bool ok = r.ok && gs_state_load(*e.gs, r);
     if (ok) e.iop->state_io(r);

@@ -110,10 +110,17 @@ void Gs::vif0_words(const uint8_t* data, size_t bytes) {
         if (!cl || !wl) cl = wl = 1;
         uint32_t qaddr = v.addr;
         size_t bitpos = 0;
-        auto bit = [&](size_t b) { return (b / 8) < v.buf.size() && ((v.buf[b / 8] >> (b % 8)) & 1); };
-        auto take = [&](uint32_t width) -> uint32_t {
+        // Fields are 8, 16 or 32 bits (byte-aligned); bytes past the data read as zero.
+        auto take_raw = [&](uint32_t width) -> uint32_t {
             uint32_t x = 0;
-            for (uint32_t b = 0; b < width; b++, bitpos++) if (bit(bitpos)) x |= 1u << b;
+            size_t byte = bitpos / 8, nb = width / 8, size = v.buf.size();
+            if (byte + nb <= size) std::memcpy(&x, v.buf.data() + byte, nb);
+            else if (byte < size) std::memcpy(&x, v.buf.data() + byte, size - byte);
+            bitpos += width;
+            return x;
+        };
+        auto take = [&](uint32_t width) -> uint32_t {
+            uint32_t x = take_raw(width);
             if (!usn && width < 32 && (x >> (width - 1)) & 1) x |= ~0u << width;
             return x;
         };
@@ -124,8 +131,7 @@ void Gs::vif0_words(const uint8_t* data, size_t bytes) {
             bool have[4] = {false, false, false, false};
             if (from_data) {
                 if (vl == 3) {   // V4-5
-                    uint32_t p = 0;
-                    for (uint32_t b = 0; b < 16; b++, bitpos++) if (bit(bitpos)) p |= 1u << b;
+                    uint32_t p = take_raw(16);
                     val[0] = (p & 0x1F) << 3; val[1] = ((p >> 5) & 0x1F) << 3; val[2] = ((p >> 10) & 0x1F) << 3; val[3] = ((p >> 15) & 1) << 7;
                     have[0] = have[1] = have[2] = have[3] = true;
                 } else {

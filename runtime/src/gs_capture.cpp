@@ -22,6 +22,20 @@
 namespace {
 constexpr uint32_t CAP_VERSION = 1;
 
+// The VU result queue keeps the file format of the std::vector it replaced
+// (u32 count, then entries), so existing captures and savestates still load.
+template <class IO> void pending_io(IO& io, Vu1::PendingQueue& q) {
+    if constexpr (IO::writing) {
+        io.count(q.n);
+        io.raw(q.e, q.n * sizeof(Vu1::Pending));
+    } else {
+        size_t n = io.count();
+        if (n > 32) { io.ok = false; return; }
+        q.n = (uint32_t)n;
+        io.raw(q.e, n * sizeof(Vu1::Pending));
+    }
+}
+
 // One function lists the state for both directions, so save and load can't drift apart.
 template <class IO> void state_io(Gs& g, IO& io) {
     io.pod(g.reg); io.raw(g.priv, sizeof g.priv);
@@ -40,7 +54,7 @@ template <class IO> void state_io(Gs& g, IO& io) {
     Vu1& v = g.vu1;
     io.raw(v.vf, sizeof v.vf); io.raw(v.vi, sizeof v.vi); io.raw(v.acc, sizeof v.acc);
     io.pod(v.q); io.pod(v.p); io.pod(v.i); io.pod(v.r); io.pod(v.status); io.pod(v.mac); io.pod(v.clip); io.pod(v.pc);
-    io.vec(v.pending); io.pod(v.tick); io.pod(v.clip_shadow); io.pod(v.q_next); io.pod(v.q_ready); io.pod(v.q_pending);
+    pending_io(io, v.pending); io.pod(v.tick); io.pod(v.clip_shadow); io.pod(v.q_next); io.pod(v.q_ready); io.pod(v.q_pending);
 }
 }  // namespace
 
@@ -52,15 +66,16 @@ template <class IO> void Gs::capture_private_io(IO& io) {
 template <class IO> static void full_state_io(Gs& g, IO& io) {
     state_io(g, io);
     io.vec(g.vu0_code);
-    io.pod(g.vu0_micro.pc); io.vec(g.vu0_micro.pending); io.pod(g.vu0_micro.tick);
+    io.pod(g.vu0_micro.pc); pending_io(io, g.vu0_micro.pending); io.pod(g.vu0_micro.tick);
     io.pod(g.vu0_micro.q_next); io.pod(g.vu0_micro.q_ready); io.pod(g.vu0_micro.q_pending);
     Gs::Vif0& v = g.vif0;
     io.pod(v.cycle); io.pod(v.mode); io.pod(v.mask); io.pod(v.mark); io.pod(v.code); io.pod(v.num); io.pod(v.itop); io.pod(v.itops);
     io.raw(v.row, sizeof v.row); io.raw(v.col, sizeof v.col); io.pod(v.cmd); io.pod(v.left); io.pod(v.addr); io.vec(v.buf);
     io.pod(g.frames_displayed);
 }
-void gs_state_save(Gs& g, Writer& w) { full_state_io(g, w); }
+void gs_state_save(Gs& g, Writer& w) { g.gs_sync(); full_state_io(g, w); }
 bool gs_state_load(Gs& g, Reader& r) {
+    g.gs_sync();
     full_state_io(g, r);
     g.vu1.attach(g.vu1_code.data(), (uint32_t)g.vu1_code.size(), g.vu1_data.data(), (uint32_t)g.vu1_data.size(), false);
     g.vu0_micro.attach(g.vu0_code.data(), (uint32_t)g.vu0_code.size(), g.emu.vu0.mem, (uint32_t)sizeof g.emu.vu0.mem, true);
@@ -69,6 +84,7 @@ bool gs_state_load(Gs& g, Reader& r) {
 
 bool Gs::capture_start(const std::string& path, uint32_t vblanks) {
     if (cap) return false;
+    gs_sync();
     cap = std::fopen(path.c_str(), "wb");
     if (!cap) return false;
     Writer w{cap};
@@ -143,6 +159,7 @@ int gs_replay(Gs& g, const std::string& path, const std::string& out_dir) {
         }
     }
     std::fclose(f);
+    g.gs_sync();
     if (const char* v = std::getenv("MGO_VRAM_PNG")) g.vram_png(v);   // debugging: all of GS memory at the end
     std::printf("replayed %u frames from %s (%llu triangles, %llu sprites, %llu pixels drawn)\n", frames, path.c_str(),
                 (unsigned long long)g.triangles_drawn, (unsigned long long)g.sprites_drawn, (unsigned long long)g.pixels_drawn);

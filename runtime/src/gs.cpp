@@ -14,6 +14,7 @@ uint64_t ld64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 }  // namespace
 
 Gs::Gs(Emu& e) : emu(e) {
+    gs_start_worker();
     vu0_micro.attach(vu0_code.data(), (uint32_t)vu0_code.size(), emu.vu0.mem, (uint32_t)sizeof emu.vu0.mem, true);
 }
 
@@ -142,7 +143,7 @@ void Gs::gif_qword(int p, const uint8_t* q) {
         }
         default:    // IMAGE (and the disabled format, treated as IMAGE): host -> local transfer data
             image_qwords++;
-            trx_qword(q);
+            trx_data(q);
             if (--g.nloop == 0) g.in_packet = false;
             break;
     }
@@ -153,11 +154,31 @@ void Gs::gif_qword(int p, const uint8_t* q) {
 
 void Gs::vif1_words(const uint8_t* data, size_t bytes) {
     if (cap) capture_record(1, data, (uint32_t)bytes);
-    for (size_t i = 0; i + 4 <= bytes; i += 4) {
+    for (size_t i = 0; i + 4 <= bytes;) {
+        // Bulk paths: whole DIRECT qwords straight to the GIF, UNPACK data in one copy.
+        if (vif_left && (vif_cmd == 0x50 || vif_cmd == 0x51) && vif_buf.empty()) {
+            bool any = false;
+            while (vif_left >= 4 && i + 16 <= bytes) {
+                vif_left -= 4;
+                vif_direct_qwords++;
+                gif_qword(1, data + i);
+                i += 16;
+                any = true;
+            }
+            if (any) continue;
+        } else if (vif_left && vif_cmd >= 0x60) {
+            size_t n = std::min<size_t>(vif_left, (bytes - i) / 4);
+            vif_buf.insert(vif_buf.end(), data + i, data + i + n * 4);
+            vif_left -= (uint32_t)n;
+            i += n * 4;
+            if (!vif_left) vif_unpack_flush(true);
+            continue;
+        }
         uint32_t w;
         std::memcpy(&w, data + i, 4);
         if (vif_left) vif_data_word(w);
         else vif_start(w);
+        i += 4;
     }
 }
 
@@ -258,12 +279,20 @@ void Gs::vif_unpack_flush(bool) {
     if (!cl || !wl) cl = wl = 1;
     uint32_t qaddr = vif_addr;
     size_t bitpos = 0;
-    auto take = [&](uint32_t width) -> uint32_t {
+    // Fields are 8, 16 or 32 bits, so they always start on a byte; bytes past the
+    // data read as zero.
+    const uint8_t* buf = vif_buf.data();
+    const size_t buf_size = vif_buf.size();
+    auto take_raw = [&](uint32_t width) -> uint32_t {
         uint32_t v = 0;
-        for (uint32_t b = 0; b < width; b++, bitpos++) {
-            size_t byte = bitpos / 8;
-            if (byte < vif_buf.size() && (vif_buf[byte] >> (bitpos % 8)) & 1) v |= 1u << b;
-        }
+        size_t byte = bitpos / 8, nb = width / 8;
+        if (byte + nb <= buf_size) std::memcpy(&v, buf + byte, nb);
+        else if (byte < buf_size) std::memcpy(&v, buf + byte, buf_size - byte);
+        bitpos += width;
+        return v;
+    };
+    auto take = [&](uint32_t width) -> uint32_t {
+        uint32_t v = take_raw(width);
         if (!usn && width < 32 && (v >> (width - 1)) & 1) v |= ~0u << width;   // sign-extend
         return v;
     };
@@ -274,9 +303,7 @@ void Gs::vif_unpack_flush(bool) {
         bool have[4] = {false, false, false, false};
         if (from_data) {
             if (vl == 3) {   // V4-5: RGBA 5-5-5-1
-                uint32_t p = 0;
-                for (uint32_t b = 0; b < 16; b++, bitpos++)
-                    if ((bitpos / 8) < vif_buf.size() && (vif_buf[bitpos / 8] >> (bitpos % 8)) & 1) p |= 1u << b;
+                uint32_t p = take_raw(16);
                 v[0] = (p & 0x1F) << 3; v[1] = ((p >> 5) & 0x1F) << 3; v[2] = ((p >> 10) & 0x1F) << 3; v[3] = ((p >> 15) & 1) << 7;
                 have[0] = have[1] = have[2] = have[3] = true;
             } else {

@@ -49,6 +49,8 @@ struct Kernel {
     std::map<int, std::vector<Handler>> dmac_handlers;   // AddDmacHandler, by channel
     std::map<int, std::vector<Handler>> intc_handlers;   // AddIntcHandler, by cause
     std::vector<Cpu> irq_frames;             // interrupted contexts while a handler runs
+    uint32_t intc_hmask = 0, dmac_hmask = 0;   // causes / channels that have handlers (cached: checked every instruction)
+    void refresh_handler_masks();
     uint64_t irqs_delivered = 0;
     std::map<int, uint64_t> intc_delivered;  // by cause
     std::map<int, uint64_t> dmac_delivered;  // by DMA channel (excluding SIF0 packets)
@@ -56,6 +58,8 @@ struct Kernel {
     std::map<int, Alarm> alarms;             // by id
     uint64_t alarms_fired = 0;
     const Alarm* due_alarm() const;
+    mutable bool alarm_min_ok = false;       // earliest alarm due time is cached (checked every instruction)
+    mutable uint64_t alarm_min = 0;
     uint64_t cycles_to_next_alarm() const;
     void enter_handler(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2);
 
@@ -67,7 +71,10 @@ struct Kernel {
     bool irq_pending() const;                // an IOP packet is waiting and a SIF0 handler exists
     void deliver_irq();                      // run the SIF0 DMA handler for the next IOP packet
     void irq_return();                       // pc reached IRQ_RETURN_MAGIC
-    bool current_runnable() const;
+    bool current_runnable() const {   // (checked every instruction)
+        ThreadState s = threads[current].state;
+        return s == ThreadState::Running || s == ThreadState::Ready;
+    }
     std::vector<std::string> log;  // first occurrence of each syscall
 
     explicit Kernel(Emu& e);

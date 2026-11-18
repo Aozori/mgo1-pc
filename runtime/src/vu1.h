@@ -36,6 +36,15 @@ struct Vu1 {
     void attach(uint8_t* code, uint32_t code_bytes, uint8_t* data, uint32_t data_bytes, bool vu0) {
         code_mem = code; data_mem = data; code_mask = code_bytes - 1; data_qw_mask = data_bytes / 16 - 1; is_vu0 = vu0;
     }
+
+    // A pending upper-op result: written after the lower op of the same pair has run.
+    struct Write {
+        int target = -1;    // vf index, 32 = ACC, -1 = none
+        uint32_t mask = 0;  // dest bits: 8 = x, 4 = y, 2 = z, 1 = w
+        float v[4] = {};
+        bool flags = false; // update MAC/status from this result
+    };
+
     std::string hang_dump;                   // write code + data + registers here at the first hang (debugging)
     uint32_t recent[32] = {};                // last executed pcs (ring)
 
@@ -43,7 +52,17 @@ struct Vu1 {
     // 4 instructions after the FMAC op that produced them; Q 7 (DIV/SQRT) or 13
     // (RSQRT) instructions after issue, or at WAITQ. Microcode relies on this.
     struct Pending { uint64_t at; int kind; uint32_t value; };   // kind 0 = MAC (+status), 1 = clip, 2 = FSSET sticky bits
-    std::vector<Pending> pending;
+    // At most a few results are in flight (4-instruction latency), so a small
+    // fixed queue (plain data: savestates/captures store it as is).
+    struct PendingQueue {
+        Pending e[32];
+        uint32_t n = 0;
+        void push_back(const Pending& p) { if (n < 32) e[n++] = p; }
+        size_t size() const { return n; }
+        Pending& operator[](size_t k) { return e[k]; }
+        void resize(size_t k) { n = (uint32_t)k; }
+        void clear() { n = 0; }
+    } pending;
     uint64_t tick = 0;
     uint32_t clip_shadow = 0;                // clip including not-yet-visible CLIP results
     float q_next = 0;
@@ -51,6 +70,25 @@ struct Vu1 {
     bool q_pending = false;
     void settle(bool all);
     void set_q(float v, int latency);
+
+    // While a program runs, results in flight live in a ring indexed by the
+    // instruction count they land at (always issue + 4); `pending` above only
+    // carries entries from older savestates. Both are empty between programs.
+    struct Slot { uint32_t has = 0, mac = 0, clip = 0, fsset = 0; };   // has: 1 MAC, 2 clip, 4 FSSET
+    Slot ring[8];
+    void apply_slot(Slot& s) {
+        if (s.has & 1) {
+            mac = s.mac;
+            uint32_t st = (s.mac & 0xF ? 1u : 0) | (s.mac & 0xF0 ? 2u : 0);
+            status = (status & 0xFC0) | st | (st << 6);
+        }
+        if (s.has & 2) clip = s.clip;
+        if (s.has & 4) status = (status & 0x3F) | s.fsset;   // after the FMAC flags of the same instruction
+        s.has = 0;
+    }
+    void push_mac(uint32_t v) { Slot& s = ring[(tick + 4) & 7]; s.has |= 1; s.mac = v; }
+    void push_clip(uint32_t v) { Slot& s = ring[(tick + 4) & 7]; s.has |= 2; s.clip = v; }
+    void push_fsset(uint32_t v) { Slot& s = ring[(tick + 4) & 7]; s.has |= 4; s.fsset = v; }
 
   private:
     bool exec_lower(uint32_t w, uint32_t pc_now, bool& branch, uint32_t& target);
