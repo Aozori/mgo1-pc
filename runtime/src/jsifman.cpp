@@ -169,6 +169,7 @@ void Iop::jsifman(uint32_t cid, uint32_t opt, const std::vector<uint8_t>& pkt) {
 //   0x4C  load a sound bank (a = destination/ID, b, c = disc position | sequence):
 //         the EE polls 0x4D until it has seen the driver busy and then idle again.
 void Iop::vblank() {
+    pad_vblank(++vblanks_seen);
     if (!snd_queue || !snd_status) return;
     if (snd_busy_frames > 0 && --snd_busy_frames == 0) emu.mem.write32(snd_status + 0x80, 2);
     uint32_t head = emu.mem.read32(snd_queue) & 0xFF;

@@ -204,6 +204,9 @@ void Iop::hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_s
         case 0x80001300:   // dbcman control (dbc.cpp)
             dbc_control(fn, in, in_size, out);
             break;
+        case 0x80001101:   // netcnfif: network configuration (netcnf.cpp)
+            netcnfif(fn, in, in_size, out);
+            break;
         case 0x8000131C:   // dbcman send: device operations (dbc.cpp)
             dbc_send(in, in_size);
             break;

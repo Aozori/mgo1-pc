@@ -462,7 +462,20 @@ set MGO_PROG=stage_ntmenu2.bin & ghidra\run_script.cmd ApplyOverlayHeader.java
   - The game's card manager (`0x00384480` struct `0x00645640`) queries SIO2 ports 2 and 3 with 0x8000131D and calls `sceMc2CreateSocket` (`0x005991B8`) when nothing is open yet.
 - **Result:** the card image is an 8 MB PCSX2 `.ps2` file (528-byte pages with ECC). A fresh card is created formatted; a PCSX2 card copy works too. On a blank card the game shows **"No valid 'Your Network Configuration File' exists. Create one now? YES / NO"**.
 
-**Next:** either controller input (libpad2 over the dbcman sockets, server `0x8000131E/1F` for pad data), or an HLE netcnfif that reports one Ethernet/DHCP configuration so the PC port never needs the PS2 network setup. Probably both: input is needed anyway. Also seen: a wide diagonal band drawn across these menu screens, a rendering bug to look at.
+**Pads and network configuration: done to the online Start Menu.**
+- **libpad2** (main executable `0x001834A8`-`0x00183D38`, game side `0x00123328` / `0x00123448`):
+  - **Sockets:** each pad is a dbcman socket (type 1, SIO2 port 0/1). Its receive buffer holds two 0x80-byte records `{u8 connected, u8, u8 data_len, u8 profile_len, u32 valid, ..., data @+0x1C, profile after it, u32 sequence @+0x7C}`, and the newer one is read.
+  - **Profile:** 40 button ids. 0x00-0x0F are digital (active-low bits: select, L3, R3, start, up, right, down, left, L2, R2, L1, R1, triangle, circle, cross, square), 0x10-0x13 sticks, 0x14-0x1F pressures (right, left, up, down, triangle, circle, cross, square, L1, R1, L2, R2), giving 18 bytes.
+  - **Access:** the game reads buttons through `scePad2GetButton` (`0x001838F0`), and the pressure ids per digital bit come from the table at `0x0023A630`. Activation goes through libdbc fn 0x80001303; records are used once their sequence word is non-zero, with fn 0x8000131A as the fallback query.
+  - **In the menus:** NTSC-U menus confirm with **circle**.
+- **Answering YES** to "No valid 'Your Network Configuration File' exists" runs **`LoadExecPS2("cdrom0:\NTCNF\MAIN.ELF")`**, Sony's network configuration utility on the disc.
+- **netcnfif HLE** (`runtime/src/netcnf.cpp`):
+  - Request = `sceNetcnfifArg_t {data, f_no_decode, type, addr, fname[256], usr_name[256], new_usr_name[256]}`. Types: 0 combination, 1 interface, 2 device. List entries are 0x240 bytes `{type, stat, sys_name @+8, usr_name @+0x108}`. Loaded data is `sceNetcnfifData_t` (0x1340 bytes: 19 strings of 256, then ifc_type @0x1300, mtu, idle, dev_type @0x130C, phy_config, ..., dhcp @0x1320).
+  - The game's load helper (`0x00606360`) does: count/list the type 1/2 entries, find the one by user name, list the combinations, load each and match `attach_ifc`/`attach_dev` to the entry's sys_name, then load the match. `NewNetConfLoad` then uses fn 100 (address in reply word 3) + `sceSifGetOtherData` and fn 103.
+  - With one combination ("Combination1": `ifc000.cnf` Ethernet/DHCP + `dev000.cnf` network adaptor) reported, **the boot reaches MGO's online Start Menu** (FIRST TIME / PLAY WITH ... SETTINGS / PLAY USING ... SETTINGS).
+- **Rendering:** a depth test was added. A large diagonal band still covers part of the menu text; the cause is still to find (blend/alpha/texture details of that effect).
+
+**Next: going online.** Map libeenet's game-facing calls (six UDP calls plus KMsg's `connect`/`send`/`recv`/`select`/`gethostbyname`) onto PC sockets through HLE hooks, then test against a local **mgops** server (`github.com/curi0us/mgops`). A window with keyboard/controller input will also be needed for interactive use.
 
 5. **Graphics:** VIF1/GIF/GS/VU1 core done (no depth test, lines, fog; 1x software output). Then **network adapter presence, pad, sound (SPU2), network** (libeenet → OS sockets; see the Network sections).
 6. **Static recompiler:** translate `MGS3_N.ELF` + the stage overlays to C against this runtime, verified against the interpreter.

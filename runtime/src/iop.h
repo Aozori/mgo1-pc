@@ -98,6 +98,16 @@ struct Iop {
     void dbc_control(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out);
     void dbc_send(const uint8_t* in, uint32_t size);
     void dbc_write_status_table();
+    void netcnfif(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out);   // netcnf.cpp
+    uint32_t netcnf_logged = 0;
+
+    // Pads: scripted input (--pad "VBLANK:button[+button][/frames],...").
+    struct PadEvent { uint64_t vblank = 0; uint32_t frames = 10, buttons = 0; };
+    std::vector<PadEvent> pad_script;
+    uint64_t vblanks_seen = 0;
+    uint32_t pad_seq = 0, pad_last_held = 0;
+    bool parse_pad_script(const std::string& spec);
+    void pad_vblank(uint64_t vblank);   // refresh every pad socket's records
 
     explicit Iop(Emu& e);
 

@@ -450,3 +450,14 @@
 001848A0 sceDbcFindSocket_maybe f           # fn 0x8000131D (type, port, slot) -> id / -1
 00184598 sceDbcGetConnection_maybe f        # status table copy: 1 = connected, else 3
 00184DD0 sceDbcSendData f                   # RPC 0x8000131C, no-wait: {socket, op, len, params}
+# --- libpad2 (pads over libdbc sockets; runtime HLE refreshes the records every VBlank) ---
+001834A8 scePad2CreateSocket f              # (params, 64-byte-aligned buffer: two 0x80 records)
+00183608 scePad2Read f                      # newest record: data @+0x1C, length @+2
+001836E0 scePad2GetButtonProfile f          # profile bitmap after the data
+001837B0 scePad2GetState f                  # 1 = connected
+001838F0 scePad2GetButton_maybe f           # (socket, data, id): digital active-low / analog byte
+00183A48 scePad2_Activate_maybe f           # libdbc fn 0x80001303
+00183BD0 scePad2_BuildButtonTable f         # 40 ids: 0x10-0x1F and 0x23-0x26 analog
+00123328 Pad_Init f                         # two pad sockets at 0x00284880 / 0x00284980
+00123448 Pad_Poll f                         # per frame: connection, profile, read, decode (0x00123198)
+00123198 Pad_Decode f

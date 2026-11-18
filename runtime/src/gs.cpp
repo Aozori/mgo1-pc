@@ -26,6 +26,11 @@ void Gs::event(uint32_t bit) {
 void Gs::vblank() {
     csr ^= 1ull << 13;   // FIELD
     frames_displayed++;
+    if (shot_every && !shot_dir.empty() && frames_displayed % shot_every == 0) {
+        char name[64];
+        std::snprintf(name, sizeof name, "/frame_%06llu.png", (unsigned long long)frames_displayed);
+        screenshot(shot_dir + name);
+    }
     event(3);            // VSINT
 }
 

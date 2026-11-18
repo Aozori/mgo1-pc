@@ -24,6 +24,7 @@ add_executable(mgo1-run
   src/net.cpp
   src/mc.cpp
   src/dbc.cpp
+  src/netcnf.cpp
 )
 target_include_directories(mgo1-run PRIVATE src)
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)

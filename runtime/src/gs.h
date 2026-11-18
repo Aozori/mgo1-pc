@@ -49,6 +49,8 @@ struct Gs {
     uint64_t siglblid = 0;              // SIGID (low 32) / LBLID (high 32)
     uint64_t rgbaq = 0;                 // packed RGBAQ assembly (Q from ST)
     void vblank();                      // VSINT + FIELD toggle (called at VBlank start)
+    std::string shot_dir;               // --shots: write the displayed frame every shot_every VBlanks
+    uint32_t shot_every = 0;
     void event(uint32_t bit);           // set a CSR event; raise the GS interrupt if unmasked
 
     // --- local memory, transfers, rasterizer (gs_mem.cpp) ---
@@ -62,7 +64,8 @@ struct Gs {
     } trx;
     void trx_start(uint32_t dir);
     void trx_qword(const uint8_t* q);
-    struct Vertex { int32_t x = 0, y = 0; uint32_t r = 0, g = 0, b = 0, a = 0; float s = 0, t = 0, q = 1, u = 0, v = 0; };
+    struct Vertex { int32_t x = 0, y = 0; uint32_t z = 0, r = 0, g = 0, b = 0, a = 0; float s = 0, t = 0, q = 1, u = 0, v = 0; };
+    uint32_t pix_z = 0;                 // depth of the pixel being shaded (set by the draw loops)
     Vertex verts[3], fan0;
     uint32_t nverts = 0, last_xyz_reg = 0x05;
     uint32_t ctx() const { return ((uint32_t)reg[0x00] >> 9) & 1; }

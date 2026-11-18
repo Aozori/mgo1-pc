@@ -9,6 +9,8 @@
 //   --trace-hw       print hardware register accesses
 //   --quiet          don't print syscalls as they happen
 //   --iso PATH       the disc image; serves cdrom0: to the game's file I/O
+//   --pad SCRIPT     scripted pad 1 input: "VBLANK:button[+button][/frames],..." (e.g. 2400:cross,2600:start/30)
+//   --shots DIR:N    write the displayed frame to DIR every N VBlanks
 //   --memcard PATH   memory card 1 as an 8 MB PCSX2 .ps2 image (default disc/memcard0.ps2, created
 //                    formatted if missing); --no-memcard: slot empty
 //   --call HEX A0 A1 A2 A3   (debugging) run one function with 64-bit args, print v0/v1, exit
@@ -42,6 +44,7 @@ int main(int argc, char** argv) {
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     std::string iso_path;
+    std::string pad_spec, shots_spec;            // --pad scripted input, --shots DIR:EVERY_N_VBLANKS
     std::string memcard_path = "disc/memcard0.ps2";   // --memcard: 8 MB .ps2 image for slot 1 ("" = no card)
     std::vector<std::pair<uint32_t, uint32_t>> peeks;
     std::string dump_path;   // --dump-ram: write the 32 MB of EE RAM at the end
@@ -62,6 +65,8 @@ int main(int argc, char** argv) {
         else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
         else if (a == "--memcard" && i + 1 < argc) memcard_path = argv[++i];
         else if (a == "--no-memcard") memcard_path.clear();
+        else if (a == "--pad" && i + 1 < argc) pad_spec = argv[++i];
+        else if (a == "--shots" && i + 1 < argc) shots_spec = argv[++i];
         else if (a == "--call" && i + 5 < argc) {
             call_func = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
             for (int k = 0; k < 4; k++) call_args[k] = std::strtoull(argv[++i], nullptr, 0);
@@ -108,6 +113,12 @@ int main(int argc, char** argv) {
     emu.hle = &hle;
     install_net_hooks(emu, hle);
     gs.trace = emu.trace_syscalls;
+    if (!pad_spec.empty() && !iop.parse_pad_script(pad_spec)) { std::fprintf(stderr, "bad --pad script\n"); return 1; }
+    if (!shots_spec.empty()) {
+        size_t colon = shots_spec.rfind(':');
+        gs.shot_dir = shots_spec.substr(0, colon);
+        gs.shot_every = colon == std::string::npos ? 60 : (uint32_t)std::strtoul(shots_spec.c_str() + colon + 1, nullptr, 10);
+    }
     gs.vu1.hang_dump = vu1_dump;
     kernel.boot_main_thread(entry);
     auto print_peeks = [&] {

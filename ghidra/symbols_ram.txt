@@ -130,3 +130,5 @@
 00385F6C McMgr_OpenSockets f                # find / create card sockets on SIO2 ports 2 and 3
 003845DC McMgr_PollInfo f
 00371AB0 NetConf_State0 f
+00606360 NetCnf_LoadByUserName f            # count/list type 1|2, match user name, find combination, load
+00371E98 NewNetConfLoad_Act f               # states 0..5: load, fn 100, get data, ?, fn 103, done

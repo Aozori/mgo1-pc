@@ -9,7 +9,7 @@
 // The rasterizer is deliberately simple: points, triangles (+strip/fan) and
 // sprites, flat/Gouraud colour, nearest-neighbour texturing (CT32/24/16, T8/T4
 // with a CT32/CT16 CLUT read straight from memory), the standard alpha blend
-// formula, scissor, alpha test and FBMSK. No depth test, fog or dithering yet.
+// formula, scissor, alpha test, depth test and FBMSK. No fog or dithering yet.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -210,6 +210,7 @@ void Gs::vertex_kick(bool draw) {
     Vertex v;
     uint64_t xyz = reg[last_xyz_reg];
     v.x = (int32_t)(xyz & 0xFFFF);
+    v.z = (last_xyz_reg == 0x04 || last_xyz_reg == 0x0C) ? (uint32_t)((xyz >> 32) & 0xFFFFFF) : (uint32_t)(xyz >> 32);
     v.y = (int32_t)((xyz >> 16) & 0xFFFF);
     uint64_t c = reg[0x01];
     v.r = c & 0xFF; v.g = (c >> 8) & 0xFF; v.b = (c >> 16) & 0xFF; v.a = (c >> 24) & 0xFF;
@@ -303,6 +304,20 @@ void Gs::put_pixel(int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a)
     uint64_t frame = reg[c ? 0x4D : 0x4C];
     uint32_t fbp = (frame & 0x1FF) * 32, fbw = (frame >> 16) & 0x3F, psm = (frame >> 24) & 0x3F;
     uint32_t fbmsk = (uint32_t)(frame >> 32);
+    // Depth test (TEST.ZTE / ZTST) against ZBUF (ZBP, PSM Z32/Z24/Z16/Z16S, ZMSK).
+    uint64_t zbuf = reg[c ? 0x4F : 0x4E];
+    uint32_t zbp = (zbuf & 0x1FF) * 32, zpsm = 0x30 | ((zbuf >> 24) & 0xF);
+    bool zwrite = !((zbuf >> 32) & 1);
+    uint32_t zmax = zpsm == 0x30 ? 0xFFFFFFFFu : zpsm == 0x31 ? 0xFFFFFFu : 0xFFFFu;
+    uint32_t z = std::min(pix_z, zmax);
+    if (test & 0x10000) {
+        uint32_t ztst = (test >> 17) & 3;
+        if (ztst == 0) return;
+        if (ztst >= 2) {
+            uint32_t zd = read_pixel(zbp, fbw, zpsm, (uint32_t)x, (uint32_t)y);
+            if (ztst == 2 ? z < zd : z <= zd) return;
+        }
+    }
     uint32_t dst = read_pixel(fbp, fbw, psm, (uint32_t)x, (uint32_t)y);
     if (psm == PSMCT16 || psm == PSMCT16S) dst = c16to32(dst);
     uint32_t prim = (uint32_t)reg[0x00];
@@ -324,6 +339,7 @@ void Gs::put_pixel(int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a)
     col = (col & ~fbmsk) | (dst & fbmsk);
     if (psm == PSMCT16 || psm == PSMCT16S) col = c32to16(col);
     write_pixel(fbp, fbw, psm, (uint32_t)x, (uint32_t)y, col);
+    if ((test & 0x10000) && zwrite) write_pixel(zbp, fbw, zpsm, (uint32_t)x, (uint32_t)y, z);
     pixels_drawn++;
 }
 
@@ -358,6 +374,7 @@ void Gs::draw_point(const Vertex& v) {
     int x = (v.x - (int)(of & 0xFFFF)) >> 4, y = (v.y - (int)((of >> 32) & 0xFFFF)) >> 4;
     float u, t;
     tex_coords(v, u, t);
+    pix_z = v.z;
     shade(x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t);
 }
 
@@ -378,6 +395,7 @@ void Gs::draw_sprite(const Vertex& a, const Vertex& b) {
         float fy = dy > 0 ? ((float)y - y0 / 16.0f) / dy : 0.0f;
         for (int x = px0; x < px1; x++) {
             float fx = dx > 0 ? ((float)x - x0 / 16.0f) / dx : 0.0f;
+            pix_z = b.z;
             shade(x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
         }
     }
@@ -407,6 +425,7 @@ void Gs::draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c) {
                 r = w0 * a.r + w1 * b.r + w2 * c.r; g = w0 * a.g + w1 * b.g + w2 * c.g;
                 bb = w0 * a.b + w1 * b.b + w2 * c.b; al = w0 * a.a + w1 * b.a + w2 * c.a;
             } else { r = (float)c.r; g = (float)c.g; bb = (float)c.b; al = (float)c.a; }
+            pix_z = (uint32_t)std::min(4294967295.0, std::max(0.0, (double)w0 * a.z + (double)w1 * b.z + (double)w2 * c.z));
             shade(x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
         }
     }

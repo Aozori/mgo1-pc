@@ -25,6 +25,7 @@
 //   17 bulk read -> P[10]                    2 write pages from P[10]
 //   11 erase                                 6, 9, 10, 12, 16: see below
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "emu.h"
@@ -67,6 +68,8 @@ void Iop::dbc_control(uint32_t fn, const uint8_t* in, uint32_t size, std::vector
                 s.connected = mc[s.card].present;
                 dbc_cards_seen++;
             }
+            // Pad sockets: a DualShock 2 in controller port 1 (SIO2 port 0).
+            if (s.type == 1) s.connected = s.a == 0;
             dbc_sockets[s.id] = s;
             if (trace)
                 std::printf("[dbc] create socket %u: type %u flags 0x%X args %X %X %X \"%s\" rbuf 0x%08X/0x%08X%s\n", s.id, s.type, s.flags,
@@ -167,4 +170,81 @@ void Iop::dbc_send(const uint8_t* in, uint32_t size) {
     }
     if (trace && first)
         std::printf("[dbc] card op %u: page %u count %u ee 0x%08X (P5..9 %X %X %X %X %X)\n", op, P(0), P(1), P(10), P(5), P(6), P(7), P(8), P(9));
+}
+
+// ---------------------------------------------------------------------------
+// Pads (libpad2 0x001834A8..0x00183D38). Each pad socket has two 0x80-byte
+// records at rbuf1 and rbuf1+0x80; libpad2 reads the one with the larger
+// sequence word (+0x7C):
+//   +0x00 u8 connection state (1 = connected)   +0x02 u8 data length
+//   +0x03 u8 profile length                       +0x04 u32 valid (non-zero)
+//   +0x1C data[length], then profile[length]      +0x7C u32 sequence
+// Profile: one bit per button id present (40 ids). Ids 0x00-0x0F are digital
+// (1 bit each, packed, active-low), 0x10-0x1F analog (1 byte each):
+// 0x10-0x13 sticks RX RY LX LY, 0x14-0x1F pressures right left up down
+// triangle circle cross square L1 R1 L2 R2 - the DualShock 2 response order.
+
+uint32_t pad_button_bit(const std::string& name) {
+    static const char* names[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
+                                    "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+    for (int k = 0; k < 16; k++) if (name == names[k]) return 1u << k;
+    return 0;
+}
+
+bool Iop::parse_pad_script(const std::string& spec) {
+    // "VBLANK:button[+button...][/frames],..." e.g. "2400:cross,2600:start/30"
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        size_t end = spec.find(',', pos);
+        std::string item = spec.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        pos = end == std::string::npos ? spec.size() : end + 1;
+        size_t colon = item.find(':');
+        if (colon == std::string::npos) return false;
+        PadEvent ev;
+        ev.vblank = std::strtoull(item.substr(0, colon).c_str(), nullptr, 10);
+        std::string rest = item.substr(colon + 1);
+        size_t slash = rest.find('/');
+        if (slash != std::string::npos) { ev.frames = (uint32_t)std::strtoul(rest.substr(slash + 1).c_str(), nullptr, 10); rest = rest.substr(0, slash); }
+        size_t p = 0;
+        while (p <= rest.size()) {
+            size_t plus = rest.find('+', p);
+            std::string b = rest.substr(p, plus == std::string::npos ? std::string::npos : plus - p);
+            uint32_t bit = pad_button_bit(b);
+            if (!bit) { std::fprintf(stderr, "unknown pad button \"%s\"\n", b.c_str()); return false; }
+            ev.buttons |= bit;
+            if (plus == std::string::npos) break;
+            p = plus + 1;
+        }
+        pad_script.push_back(ev);
+    }
+    return true;
+}
+
+void Iop::pad_vblank(uint64_t vblank) {
+    uint32_t held = 0;
+    for (auto& ev : pad_script)
+        if (vblank >= ev.vblank && vblank < ev.vblank + ev.frames) held |= ev.buttons;
+    if (held != pad_last_held && trace) std::printf("[pad] vblank %llu: buttons 0x%04X\n", (unsigned long long)vblank, held);
+    pad_last_held = held;
+    for (auto& [id, s] : dbc_sockets) {
+        if (s.type != 1 || !s.rbuf1) continue;
+        uint32_t r0 = s.rbuf1, r1 = s.rbuf1 + 0x80;
+        uint32_t rec = emu.mem.read32(r0 + 0x7C) <= emu.mem.read32(r1 + 0x7C) ? r0 : r1;   // overwrite the older one
+        uint8_t data[18];
+        uint16_t digital = (uint16_t)~held;                 // active-low
+        data[0] = (uint8_t)digital; data[1] = (uint8_t)(digital >> 8);
+        for (int k = 0; k < 4; k++) data[2 + k] = 0x80;     // sticks centred
+        static const uint32_t press_bit[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};   // ids 0x14..0x1F
+        for (int k = 0; k < 12; k++) data[6 + k] = (held >> press_bit[k]) & 1 ? 0xFF : 0x00;
+        const uint8_t profile[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+        bool on = s.connected;
+        emu.mem.write8(rec + 0, on ? 1 : 0);
+        emu.mem.write8(rec + 1, 0);
+        emu.mem.write8(rec + 2, on ? sizeof data : 0);
+        emu.mem.write8(rec + 3, on ? sizeof profile : 0);
+        emu.mem.write32(rec + 4, on ? 1 : 0);
+        for (uint32_t k = 0; k < sizeof data; k++) emu.mem.write8(rec + 0x1C + k, data[k]);
+        for (uint32_t k = 0; k < sizeof profile; k++) emu.mem.write8(rec + 0x1C + sizeof data + k, profile[k]);
+        emu.mem.write32(rec + 0x7C, ++pad_seq);
+    }
 }
