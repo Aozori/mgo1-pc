@@ -29,14 +29,18 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <intrin.h>
 
 #include "gs.h"
 #include "gs_psm.h"
+#include "profiler.h"
 
 void Gs::gs_start_worker() {
     const char* env = std::getenv("MGO_GS_THREAD");
     threaded = !(env && env[0] == '0');
+    rast_stats = std::getenv("MGO_GS_STATS") != nullptr;
     rasters[0] = Raster{};
     if (!threaded) return;
     int n = 4;
@@ -73,6 +77,7 @@ uint64_t Gs::min_tail() const {
 }
 
 void Gs::worker_loop(int k) {
+    if (std::getenv("MGO_PROFILE") && std::getenv("MGO_PROFILE_GS")) profiler_add_thread();
     Raster& rs = rasters[k];
     uint64_t barriers_passed = 0;
     for (;;) {
@@ -105,7 +110,7 @@ void Gs::worker_loop(int k) {
             barrier_arrive.fetch_add(1, std::memory_order_acq_rel);
             for (int i = 0; barrier_arrive.load(std::memory_order_acquire) < target; i++)
                 if (i > 4000) std::this_thread::yield();
-        } else if (c.excl || c.kind == 3 || c.kind == 4) {
+        } else if (c.excl) {
             if (k == 0) {
                 rs.nbands = 1;   // whole primitive on this worker
                 exec(c, rs);
@@ -122,7 +127,10 @@ void Gs::submit(GsCmd&& c) const {
     Gs& g = const_cast<Gs&>(*this);
     if (!threaded) { if (c.kind != 5) g.exec(c, rasters[0]); return; }
     uint64_t h = head.load(std::memory_order_relaxed);
-    while (h - min_tail() >= RING_SIZE) std::this_thread::yield();   // queue full
+    if (h - min_tail() >= RING_SIZE) {   // queue full
+        full_waits++;
+        while (h - min_tail() >= RING_SIZE) std::this_thread::yield();
+    }
     ring[h % RING_SIZE] = std::move(c);   // (frees the old slot's data: every worker is past it)
     head.store(h + 1, std::memory_order_seq_cst);
     if (sleepers.load(std::memory_order_seq_cst) > 0 && !wake_sent.exchange(true)) wake_cv.notify_all();
@@ -132,7 +140,7 @@ void Gs::flush_stage() const {
     if (trx_stage.empty()) return;
     GsCmd c;
     c.kind = 4;
-    c.excl = true;
+    c.excl = !trx_banded;
     trx_left_bytes -= std::min<uint64_t>(trx_left_bytes, trx_stage.size());
     c.data.swap(trx_stage);
     submit(std::move(c));
@@ -142,7 +150,10 @@ void Gs::gs_sync() const {
     flush_stage();
     Gs& g = const_cast<Gs&>(*this);
     if (threaded) {
-        while (min_tail() != head.load(std::memory_order_acquire)) std::this_thread::yield();
+        if (min_tail() != head.load(std::memory_order_acquire)) {
+            sync_waits++;
+            while (min_tail() != head.load(std::memory_order_acquire)) std::this_thread::yield();
+        }
         hazard_reset();
         for (int k = 0; k < nworkers; k++) { g.pixels_drawn += rasters[k].pixels; rasters[k].pixels = 0; }
     } else {
@@ -243,8 +254,8 @@ void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c
             uint32_t fown, zown;
             if (excl) { fown = zown = (++excl_ids) & 0x7FFFFFFF; excl_cmds++; }
             else {
-                fown = 0x80000000u | (d.fbp / 32) | (d.fbw << 9) | (d.psm << 15);
-                zown = 0x80000000u | (d.zbp / 32) | (d.fbw << 9) | (d.zpsm << 15);
+                fown = 0x80000000u | (d.fbp / 32) | (d.fbw << 9) | (d.psm << 15) | ((d.fbp % 32) << 21);   // (as a banded transfer's)
+                zown = 0x80000000u | (d.zbp / 32) | (d.fbw << 9) | (d.zpsm << 15) | ((d.zbp % 32) << 21);
             }
             if (span_conflicts(fs, fown, true) || span_conflicts(zs, zown, true) || span_conflicts(ts, 0, false) ||
                 span_conflicts(cs, 0, false))
@@ -274,8 +285,18 @@ void Gs::trx_start(uint32_t dir) {
         uint32_t w = rr & 0xFFF, h = (rr >> 32) & 0xFFF;
         trx_left_bytes = 0;
         if (dir == 0 || dir == 2) {
-            uint32_t own = (++excl_ids) & 0x7FFFFFFF;
-            excl_cmds++;
+            // Host->local: split into row bands like a draw to the same layout (every
+            // worker follows the data, each writes its own rows). Local->local copies
+            // stay whole on one worker (source and destination may overlap).
+            uint32_t own;
+            if (dir == 0) {
+                own = 0x80000000u | (dbp / 32) | (dbw << 9) | (dpsm << 15) | ((dbp % 32) << 21);
+                c.excl = false;
+                trx_banded = true;
+            } else {
+                own = (++excl_ids) & 0x7FFFFFFF;
+                excl_cmds++;
+            }
             PageSpan ds = page_span(dbp, dbw, dpsm, dsax + w, dsay + h);
             PageSpan ss = dir == 2 ? page_span(sbp, sbw, spsm, ssax + w, ssay + h) : PageSpan{};
             if (span_conflicts(ds, own, true) || span_conflicts(ss, 0, false)) barrier();
@@ -295,12 +316,61 @@ void Gs::trx_data(const uint8_t* q) {
     if (trx_stage.size() >= 64 * 1024) flush_stage();
 }
 
+namespace {
+uint64_t stat_key(const Gs::GsCmd& c) {
+    const Gs::DrawCtx& d = c.d;
+    if (c.kind >= 3) return (uint64_t)c.kind | (uint64_t)c.excl << 3 | (uint64_t)((c.bb >> 56) & 0x3F) << 8;
+    return (uint64_t)c.kind | (uint64_t)c.excl << 3 | (uint64_t)d.tme << 4 | (uint64_t)d.tpsm << 8 | (uint64_t)d.psm << 14 |
+           (uint64_t)d.zte << 20 | (uint64_t)d.ztst << 21 | (uint64_t)d.zwrite << 23 | (uint64_t)d.abe << 24 |
+           (uint64_t)d.ate << 25 | (uint64_t)d.tfx << 26 | (uint64_t)d.fst << 28 | (uint64_t)d.gouraud << 29 |
+           (uint64_t)(d.zpsm & 0xF) << 30 | (uint64_t)(d.fbmsk != 0) << 34 | (uint64_t)d.wms << 35 | (uint64_t)d.cpsm << 37;
+}
+}  // namespace
+
+void Gs::print_rast_stats() const {
+    std::unordered_map<uint64_t, RastStat> all;
+    uint64_t total = 0;
+    for (int k = 0; k < std::max(nworkers, 1); k++)
+        for (auto& [key, st] : rasters[k].stats) { RastStat& a = all[key]; a.cycles += st.cycles; a.pixels += st.pixels; a.cmds += st.cmds; total += st.cycles; }
+    std::vector<std::pair<uint64_t, RastStat>> v(all.begin(), all.end());
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second.cycles > b.second.cycles; });
+    std::printf("drawing time by mode (all workers, %.2f G cycles):\n", total / 1e9);
+    static const char* kinds[] = {"point", "sprite", "tri", "trx-start", "trx-data"};
+    int shown = 0;
+    for (auto& [key, st] : v) {
+        if (shown++ >= 30) break;
+        uint32_t kind = key & 7;
+        std::printf("  %5.1f%% %-9s %s %8llu cmds %10llu px %6.1f cyc/px", 100.0 * st.cycles / (double)std::max<uint64_t>(total, 1),
+                    kinds[kind < 5 ? kind : 0], (key >> 3) & 1 ? "excl" : "band", (unsigned long long)st.cmds,
+                    (unsigned long long)st.pixels, st.pixels ? (double)st.cycles / st.pixels : 0.0);
+        if (kind < 3)
+            std::printf("  tme%llu tpsm%02llX psm%02llX zte%llu ztst%llu zw%llu zpsm%llX abe%llu ate%llu tfx%llu fst%llu gour%llu fbmsk%llu wms%llu cpsm%llX",
+                        (key >> 4) & 1, (key >> 8) & 63, (key >> 14) & 63, (key >> 20) & 1, (key >> 21) & 3, (key >> 23) & 1,
+                        (key >> 30) & 15, (key >> 24) & 1, (key >> 25) & 1, (key >> 26) & 3, (key >> 28) & 1, (key >> 29) & 1,
+                        (key >> 34) & 1, (key >> 35) & 3, (key >> 37) & 15);
+        else std::printf("  psm%02llX", (key >> 8) & 63);
+        std::printf("\n");
+    }
+}
+
 void Gs::exec(GsCmd& c, Raster& rs) {
+    uint64_t t0 = 0, p0 = 0;
+    if (rast_stats) { t0 = __rdtsc(); p0 = rs.pixels; }
+    exec_cmd(c, rs);
+    if (rast_stats) {
+        RastStat& st = rs.stats[stat_key(c)];
+        st.cycles += __rdtsc() - t0;
+        st.pixels += rs.pixels - p0;
+        st.cmds++;
+    }
+}
+
+void Gs::exec_cmd(GsCmd& c, Raster& rs) {
     switch (c.kind) {
         case 0: draw_point(c.d, rs, c.v[0]); break;
         case 1: draw_sprite(c.d, rs, c.v[0], c.v[1]); break;
         case 2: draw_triangle(c.d, rs, c.v[0], c.v[1], c.v[2]); break;
-        case 3: trx_start_exec(c.dir, c.bb, c.pos, c.rr); break;
-        case 4: for (size_t k = 0; k + 16 <= c.data.size(); k += 16) trx_qword(&c.data[k]); break;
+        case 3: trx_start_exec(c.dir, c.bb, c.pos, c.rr, rs); break;
+        case 4: trx_qword(c.data.data(), c.data.size() & ~(size_t)15, rs); break;
     }
 }

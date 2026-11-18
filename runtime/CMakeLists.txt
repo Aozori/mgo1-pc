@@ -25,6 +25,7 @@ add_executable(mgo1-run
   src/savestate.cpp
   src/profiler.cpp
   src/vu1.cpp
+  src/vu_jit.cpp
   src/hle.cpp
   src/net.cpp
   src/mc.cpp

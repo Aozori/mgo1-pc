@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace {
-HANDLE g_target = nullptr;
+std::mutex g_mtx;
+std::vector<HANDLE> g_targets;
 std::atomic<bool> g_running{false};
 std::thread g_thread;
 std::unordered_map<uint64_t, uint64_t> g_hits;
@@ -19,21 +21,38 @@ uint64_t g_samples = 0;
 void sampler() {
     timeBeginPeriod(1);
     CONTEXT ctx;
+    std::vector<uint64_t> rips;
     while (g_running.load()) {
         Sleep(1);
-        if (SuspendThread(g_target) == (DWORD)-1) continue;
-        ctx.ContextFlags = CONTEXT_CONTROL;
-        if (GetThreadContext(g_target, &ctx)) { g_hits[ctx.Rip]++; g_samples++; }
-        ResumeThread(g_target);
+        rips.clear();
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            for (HANDLE h : g_targets) {
+                if (SuspendThread(h) == (DWORD)-1) continue;
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                bool ok = GetThreadContext(h, &ctx);
+                ResumeThread(h);
+                if (ok) rips.push_back(ctx.Rip);
+            }
+        }
+        // (Only after resuming: the map allocates, and a suspended thread may hold the heap lock.)
+        for (uint64_t r : rips) { g_hits[r]++; g_samples++; }
     }
     timeEndPeriod(1);
 }
 }  // namespace
 
-void profiler_start() {
-    if (g_running.load()) return;
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_target,
+void profiler_add_thread() {
+    HANDLE h = nullptr;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_targets.push_back(h);
+}
+
+void profiler_start(bool this_thread) {
+    if (g_running.load()) return;
+    if (this_thread) profiler_add_thread();
     g_running = true;
     g_thread = std::thread(sampler);
 }

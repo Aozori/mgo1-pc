@@ -250,6 +250,7 @@ void Gs::vif_data_word(uint32_t w) {
         case 0x31: vif_col[3 - vif_left] = w; return;
         case 0x4A:
             std::memcpy(&vu1_code[vif_addr & (vu1_code.size() - 4)], &w, 4);
+            vu1.code_gen++;
             vif_addr += 4;
             vif_mpg_bytes += 4;
             return;
@@ -408,6 +409,6 @@ bool Gs::hw_write(uint32_t phys, uint64_t v) {
     }
     if (phys >= 0x10003C00u && phys < 0x10003D80u) return true;   // other VIF1 registers: read-only here
     if (phys >= 0x1100C000u && phys < 0x11010000u) { std::memcpy(&vu1_data[(phys - 0x1100C000u) & ~7u], &v, 8); return true; }
-    if (phys >= 0x11008000u && phys < 0x1100C000u) { std::memcpy(&vu1_code[(phys - 0x11008000u) & ~7u], &v, 8); return true; }
+    if (phys >= 0x11008000u && phys < 0x1100C000u) { std::memcpy(&vu1_code[(phys - 0x11008000u) & ~7u], &v, 8); vu1.code_gen++; return true; }
     return false;
 }

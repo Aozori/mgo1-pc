@@ -5,5 +5,8 @@
 #pragma once
 #include <string>
 
-void profiler_start();                          // call from the emulation thread
+// MGO_PROFILE_GS=1 samples the GS worker threads (each registers itself) instead
+// of the emulation thread.
+void profiler_start(bool this_thread);          // call from the emulation thread
+void profiler_add_thread();                     // sample the calling thread too
 void profiler_stop(const std::string& path);    // writes "count rva" lines

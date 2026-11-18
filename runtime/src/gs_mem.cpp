@@ -148,15 +148,16 @@ void Gs::write_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_
 // ---------------------------------------------------------------------------
 // Transfers (BITBLTBUF 0x50, TRXPOS 0x51, TRXREG 0x52, TRXDIR 0x53)
 
-void Gs::trx_start_exec(uint32_t dir, uint64_t bb, uint64_t pos, uint64_t rr) {
+void Gs::trx_start_exec(uint32_t dir, uint64_t bb, uint64_t pos, uint64_t rr, Raster& rs) {
     uint32_t sbp = bb & 0x3FFF, sbw = (bb >> 16) & 0x3F, spsm = (bb >> 24) & 0x3F;
     uint32_t dbp = (bb >> 32) & 0x3FFF, dbw = (bb >> 48) & 0x3F, dpsm = (bb >> 56) & 0x3F;
     uint32_t ssax = pos & 0x7FF, ssay = (pos >> 16) & 0x7FF, dsax = (pos >> 32) & 0x7FF, dsay = (pos >> 48) & 0x7FF;
     uint32_t w = rr & 0xFFF, h = (rr >> 32) & 0xFFF;
     if (dir == 0) {   // host -> local: IMAGE data follows
-        trx = Trx{};
-        trx.active = w && h;
-        trx.bp = dbp; trx.bw = dbw; trx.psm = dpsm; trx.x0 = dsax; trx.y0 = dsay; trx.w = w; trx.h = h;
+        Trx& t = trx_of(rs);
+        t = Trx{};
+        t.active = w && h;
+        t.bp = dbp; t.bw = dbw; t.psm = dpsm; t.x0 = dsax; t.y0 = dsay; t.w = w; t.h = h;
     } else if (dir == 2) {   // local -> local (copy through a temporary so overlaps behave)
         std::vector<uint32_t> tmp((size_t)w * h);
         for (uint32_t y = 0; y < h; y++)
@@ -168,27 +169,66 @@ void Gs::trx_start_exec(uint32_t dir, uint64_t bb, uint64_t pos, uint64_t rr) {
     // dir 1 (local -> host) would need the data read back through the FIFO: not supported.
 }
 
-void Gs::trx_qword(const uint8_t* q) {
-    if (!trx.active) return;
-    uint32_t bpp = bits_per_pixel(trx.psm);
-    trx.pend.insert(trx.pend.end(), q, q + 16);
-    size_t bits = trx.pend.size() * 8, used = 0;
-    while (trx.active && used + bpp <= bits) {
-        uint32_t v = 0;
-        size_t byte = used / 8;
-        switch (bpp) {
-            case 32: std::memcpy(&v, &trx.pend[byte], 4); break;
-            case 24: v = trx.pend[byte] | (trx.pend[byte + 1] << 8) | (trx.pend[byte + 2] << 16); break;
-            case 16: v = trx.pend[byte] | (trx.pend[byte + 1] << 8); break;
-            case 8: v = trx.pend[byte]; break;
-            case 4: v = (trx.pend[byte] >> (used & 4)) & 0xF; break;
+void Gs::trx_qword(const uint8_t* q, size_t n, Raster& rs) {
+    Trx& t = trx_of(rs);
+    if (!t.active || !n) return;
+    const uint32_t bpp = bits_per_pixel(t.psm);
+    t.pend.insert(t.pend.end(), q, q + n);
+    const uint8_t* p = t.pend.data();
+    const size_t bits = t.pend.size() * 8;
+    size_t used = 0;
+    const bool count = rs.band == 0;   // (every worker sees every pixel; one counts them)
+    uint32_t* words = vram.data();
+    uint16_t* halves = (uint16_t*)vram.data();
+    uint8_t* bytes = (uint8_t*)vram.data();
+    while (t.active && used + bpp <= bits) {
+        const uint32_t y = (t.y0 + t.y) & 2047;
+        // Pixels of this row that are here.
+        uint32_t run = (uint32_t)std::min<uint64_t>(t.w - t.x, (bits - used) / bpp);
+        if (owns_row(rs, (int)y)) {
+            // One row segment; the common layouts without the per-pixel format switch.
+            const uint32_t x0 = t.x0 + t.x;
+            switch (t.psm) {
+                case PSMCT32: case PSMZ32:
+                    for (uint32_t k = 0; k < run; k++, used += 32) { uint32_t v; std::memcpy(&v, p + used / 8, 4); words[addr32(t.bp, t.bw, (x0 + k) & 2047, y)] = v; }
+                    break;
+                case PSMCT16: case PSMZ16:
+                    for (uint32_t k = 0; k < run; k++, used += 16) halves[addr16(t.bp, t.bw, (x0 + k) & 2047, y, false)] = (uint16_t)(p[used / 8] | (p[used / 8 + 1] << 8));
+                    break;
+                case PSMT8:
+                    for (uint32_t k = 0; k < run; k++, used += 8) bytes[addr8(t.bp, t.bw, (x0 + k) & 2047, y)] = p[used / 8];
+                    break;
+                case PSMT4:
+                    for (uint32_t k = 0; k < run; k++, used += 4) {
+                        uint32_t v = (p[used / 8] >> (used & 4)) & 0xF;
+                        uint32_t a = addr4(t.bp, t.bw, (x0 + k) & 2047, y);
+                        uint8_t& bt = bytes[a >> 1];
+                        bt = (a & 1) ? (uint8_t)((bt & 0x0F) | (v << 4)) : (uint8_t)((bt & 0xF0) | v);
+                    }
+                    break;
+                default:
+                    for (uint32_t k = 0; k < run; k++, used += bpp) {
+                        uint32_t v = 0;
+                        size_t byte = used / 8;
+                        switch (bpp) {
+                            case 32: std::memcpy(&v, p + byte, 4); break;
+                            case 24: v = p[byte] | (p[byte + 1] << 8) | (p[byte + 2] << 16); break;
+                            case 16: v = p[byte] | (p[byte + 1] << 8); break;
+                            case 8: v = p[byte]; break;
+                            case 4: v = (p[byte] >> (used & 4)) & 0xF; break;
+                        }
+                        write_pixel(t.bp, t.bw, t.psm, (x0 + k) & 2047, y, v);
+                    }
+                    break;
+            }
+        } else {
+            used += (size_t)run * bpp;   // another worker's row
         }
-        used += bpp;
-        write_pixel(trx.bp, trx.bw, trx.psm, (trx.x0 + trx.x) & 2047, (trx.y0 + trx.y) & 2047, v);
-        trx_pixels++;
-        if (++trx.x >= trx.w) { trx.x = 0; if (++trx.y >= trx.h) trx.active = false; }
+        if (count) trx_pixels += run;
+        t.x += run;
+        if (t.x >= t.w) { t.x = 0; if (++t.y >= t.h) t.active = false; }
     }
-    trx.pend.erase(trx.pend.begin(), trx.pend.begin() + (long)(used / 8));
+    t.pend.erase(t.pend.begin(), t.pend.begin() + (long)(used / 8));
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +397,148 @@ void Gs::shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, flo
     put_pixel(d, rs, x, y, R, G, B, A);
 }
 
+
+// ---------------------------------------------------------------------------
+// Fast path: shade() and put_pixel() specialised for a CT32/CT24 frame with a
+// Z32/Z24 depth buffer (or none), per texture kind. Frame and depth share one
+// swizzle (same width, both 32-bit layouts: they differ only by base), texture
+// reads skip the format switch, and a 4-bit CLUT is read once per primitive.
+// Every step mirrors the generic code, so the pixels are identical.
+
+namespace {
+enum TexKind { TK_NONE, TK_GENERIC, TK_CT32, TK_CT24, TK_T8, TK_T4 };
+inline uint32_t addr32_off(uint32_t bw, uint32_t x, uint32_t y) { return addr32(0, bw, x, y); }   // + bp * 64, mod 4 MB
+inline uint32_t wrap_coord(int c, uint32_t size, uint32_t mode) {
+    if (mode == 1 || mode == 3) return (uint32_t)std::min(std::max(c, 0), (int)size - 1);
+    return (uint32_t)c & (size - 1);
+}
+inline uint32_t clut8_index(uint32_t idx, uint32_t& cx, uint32_t& cy) {
+    uint32_t i = (idx & 0xE7) | ((idx & 0x08) << 1) | ((idx & 0x10) >> 1);
+    cx = i & 15; cy = i >> 4;
+    return i;
+}
+}  // namespace
+
+Gs::ShadeFn Gs::pick_shade(const DrawCtx& d, Raster& rs) const {
+    bool fb32 = d.psm == PSMCT32 || d.psm == PSMCT24;
+    bool zused = d.zte && (d.ztst >= 2 || d.zwrite);
+    bool z32 = d.zpsm == PSMZ32 || d.zpsm == PSMZ24;
+    if (!fb32 || (zused && !z32)) return &Gs::shade;
+    if (!d.tme) return &Gs::shade_fast<TK_NONE>;
+    bool clut32 = d.cpsm == PSMCT32 || d.cpsm == PSMCT24;
+    switch (d.tpsm) {
+        case PSMCT32: return &Gs::shade_fast<TK_CT32>;
+        case PSMCT24: return &Gs::shade_fast<TK_CT24>;
+        case PSMT8: if (clut32) return &Gs::shade_fast<TK_T8>; break;
+        case PSMT4:
+            if (clut32) {
+                // The CLUT is read once, so it must not be in pages this primitive writes.
+                PageSpan cs = page_span(d.cbp, 1, PSMCT32, 16, 16);
+                PageSpan fs = page_span(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1);
+                PageSpan zs = zused ? page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1) : PageSpan{};
+                auto overlap = [](PageSpan x, PageSpan y) {
+                    if (!x.count || !y.count) return false;
+                    if (x.count >= 512 || y.count >= 512) return true;
+                    for (uint32_t i = 0; i < x.count; i++)
+                        if ((((x.first + i) - y.first) & 511) < y.count) return true;
+                    return false;
+                };
+                if (overlap(cs, fs) || overlap(cs, zs)) break;
+                for (uint32_t idx = 0; idx < 16; idx++) {
+                    uint32_t cx = (idx & 7) + (d.csa & 1) * 8, cy = ((idx >> 3) & 1) + ((d.csa >> 1) & 7) * 2;
+                    rs.pal[idx] = vram[(d.cbp * 64 + addr32_off(1, cx, cy)) & 0xFFFFF];
+                }
+                return &Gs::shade_fast<TK_T4>;
+            }
+            break;
+        default: break;
+    }
+    return &Gs::shade_fast<TK_GENERIC>;
+}
+
+template <int TK>
+void Gs::shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v) {
+    // Scissor and depth test first: a pixel that fails either is dropped with no
+    // effect whatever the texture and alpha test say, so it needn't be textured.
+    if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return;
+    const uint32_t off = addr32_off(d.fbw, (uint32_t)x, (uint32_t)y);
+    const uint32_t za = (d.zbp * 64 + off) & 0xFFFFF, fa = (d.fbp * 64 + off) & 0xFFFFF;
+    const bool z24 = d.zpsm == PSMZ24, f24 = d.psm == PSMCT24;
+    uint32_t z = std::min(rs.z, d.zmax);
+    if (d.zte) {
+        if (d.ztst == 0) return;
+        if (d.ztst >= 2) {
+            uint32_t zd = z24 ? vram[za] & 0xFFFFFF : vram[za];
+            if (d.ztst == 2 ? z < zd : z <= zd) return;
+        }
+    }
+    uint32_t R = (uint32_t)std::max(0.0f, r), G = (uint32_t)std::max(0.0f, g), B = (uint32_t)std::max(0.0f, b), A = (uint32_t)std::max(0.0f, a);
+    if (TK != TK_NONE) {
+        uint32_t t;
+        if (TK == TK_GENERIC) {
+            t = sample_texture(d, u, v);
+        } else {
+            uint32_t tx = wrap_coord((int)std::floor(u), d.tw, d.wms), ty = wrap_coord((int)std::floor(v), d.th, d.wmt);
+            const uint8_t* bytes = (const uint8_t*)vram.data();
+            if (TK == TK_CT32) {
+                t = vram[addr32(d.tbp, d.tbw, tx, ty)];
+            } else if (TK == TK_CT24) {
+                t = (vram[addr32(d.tbp, d.tbw, tx, ty)] & 0xFFFFFF) | ((uint32_t)(d.texa & 0xFF) << 24);
+            } else if (TK == TK_T8) {
+                uint32_t cx, cy;
+                clut8_index(bytes[addr8(d.tbp, d.tbw, tx, ty)], cx, cy);
+                t = vram[(d.cbp * 64 + addr32_off(1, cx, cy)) & 0xFFFFF];
+            } else {   // TK_T4
+                uint32_t na = addr4(d.tbp, d.tbw, tx, ty);
+                t = rs.pal[(bytes[na >> 1] >> ((na & 1) * 4)) & 0xF];
+            }
+        }
+        uint32_t tr = t & 0xFF, tg = (t >> 8) & 0xFF, tb = (t >> 16) & 0xFF, ta = t >> 24;
+        switch (d.tfx) {
+            case 0: R = std::min(tr * R >> 7, 255u); G = std::min(tg * G >> 7, 255u); B = std::min(tb * B >> 7, 255u); if (d.tcc) A = std::min(ta * A >> 7, 255u); break;
+            case 1: R = tr; G = tg; B = tb; if (d.tcc) A = ta; break;
+            default: R = std::min((tr * R >> 7) + A, 255u); G = std::min((tg * G >> 7) + A, 255u); B = std::min((tb * B >> 7) + A, 255u); if (d.tcc) A = d.tfx == 2 ? std::min(ta + A, 255u) : ta; break;
+        }
+    }
+    // ---- put_pixel, CT32/CT24 frame and Z32/Z24 depth ----
+    if (d.ate) {
+        bool pass = true;
+        switch (d.atst) {
+            case 0: pass = false; break;
+            case 1: pass = true; break;
+            case 2: pass = A < d.aref; break;
+            case 3: pass = A <= d.aref; break;
+            case 4: pass = A == d.aref; break;
+            case 5: pass = A >= d.aref; break;
+            case 6: pass = A > d.aref; break;
+            case 7: pass = A != d.aref; break;
+        }
+        if (!pass && d.afail != 1 && d.afail != 3) return;
+    }
+    uint32_t dst = f24 ? vram[fa] & 0xFFFFFF : vram[fa];
+    if (d.abe) {
+        int cs[3] = {(int)R, (int)G, (int)B}, cd[3] = {(int)(dst & 0xFF), (int)((dst >> 8) & 0xFF), (int)((dst >> 16) & 0xFF)};
+        int alpha = d.sc == 0 ? (int)A : d.sc == 1 ? (int)(dst >> 24) : (int)d.fix;
+        int out[3];
+        for (int k = 0; k < 3; k++) {
+            int Av = d.sa == 0 ? cs[k] : d.sa == 1 ? cd[k] : 0;
+            int Bv = d.sb == 0 ? cs[k] : d.sb == 1 ? cd[k] : 0;
+            int Dv = d.sd == 0 ? cs[k] : d.sd == 1 ? cd[k] : 0;
+            out[k] = std::min(std::max(((Av - Bv) * alpha >> 7) + Dv, 0), 255);
+        }
+        R = out[0]; G = out[1]; B = out[2];
+    }
+    uint32_t col = R | (G << 8) | (B << 16) | (std::min(A, 255u) << 24);
+    col = (col & ~d.fbmsk) | (dst & d.fbmsk);
+    if (f24) vram[fa] = (vram[fa] & 0xFF000000u) | (col & 0xFFFFFF);
+    else vram[fa] = col;
+    if (d.zte && d.zwrite) {
+        if (z24) vram[za] = (vram[za] & 0xFF000000u) | (z & 0xFFFFFF);
+        else vram[za] = z;
+    }
+    rs.pixels++;
+}
+
 void Gs::tex_coords(const DrawCtx& d, const Vertex& v, float& u, float& t) const {
     if (d.fst) { u = v.u; t = v.v; return; }   // FST: UV
     float q = v.q != 0.0f ? v.q : 1.0f;
@@ -369,7 +551,8 @@ void Gs::draw_point(const DrawCtx& d, Raster& rs, const Vertex& v) {
     float u, t;
     tex_coords(d, v, u, t);
     rs.z = v.z;
-    shade(d, rs, x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t);
+    ShadeFn sh = pick_shade(d, rs);
+    (this->*sh)(d, rs, x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t);
 }
 
 void Gs::draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b) {
@@ -387,14 +570,17 @@ void Gs::draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex
     if (y0 > y1) { std::swap(y0, y1); std::swap(v0, v1); }
     int px0 = (x0 + 15) >> 4, px1 = (x1 + 15) >> 4, py0 = (y0 + 15) >> 4, py1 = (y1 + 15) >> 4;   // [start, end)
     px0 = std::max(px0, 0); py0 = std::max(py0, 0); px1 = std::min(px1, 2048); py1 = std::min(py1, 2048);
+    px0 = std::max(px0, d.scax0); py0 = std::max(py0, d.scay0); px1 = std::min(px1, d.scax1 + 1); py1 = std::min(py1, d.scay1 + 1);   // (scissor)
     float dx = (float)(x1 - x0) / 16.0f, dy = (float)(y1 - y0) / 16.0f;
+    if (px0 >= px1 || py0 >= py1) return;
+    ShadeFn sh = pick_shade(d, rs);
     for (int y = py0; y < py1; y++) {
         if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
         float fy = dy > 0 ? ((float)y - y0 / 16.0f) / dy : 0.0f;
         for (int x = px0; x < px1; x++) {
             float fx = dx > 0 ? ((float)x - x0 / 16.0f) / dx : 0.0f;
             rs.z = b.z;
-            shade(d, rs, x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
+            (this->*sh)(d, rs, x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
         }
     }
 }
@@ -404,7 +590,7 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
     float ox = (float)d.ofx16 / 16.0f, oy = (float)d.ofy16 / 16.0f;
     const Vertex* v[3] = {&a, &b, &c};
     float X[3], Y[3], U[3], T[3];
-    for (int i = 0; i < 3; i++) { X[i] = v[i]->x / 16.0f - ox; Y[i] = v[i]->y / 16.0f - oy; tex_coords(d, *v[i], U[i], T[i]); }
+    for (int i = 0; i < 3; i++) { X[i] = v[i]->x / 16.0f - ox; Y[i] = v[i]->y / 16.0f - oy; }
     if (rs.band == 0 && prim_log && prim_logged < prim_log) {
         prim_logged++;
         std::printf("tri run%llu path%u prog 0x%X prim 0x%03X  (%.1f,%.1f z%u) (%.1f,%.1f z%u) (%.1f,%.1f z%u)\n",
@@ -422,11 +608,25 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
     const double inv_area = 1.0 / (double)area;
     const double A0 = (double)Y[1] - Y[2], B0 = (double)X[2] - X[1], C0 = (double)X[1] * Y[2] - (double)X[2] * Y[1];
     const double A1 = (double)Y[2] - Y[0], B1 = (double)X[0] - X[2], C1 = (double)X[2] * Y[0] - (double)X[0] * Y[2];
-    for (int y = miny; y <= maxy; y++) {
+    // Only pixels inside the scissor can be written (put_pixel rejects the rest
+    // before any effect). Rows outside it are skipped outright; on a row, the edge
+    // sums still start at minx and are stepped across the clipped part, so every
+    // drawn pixel gets bit-for-bit the same weights as before.
+    const int ys = std::max(miny, d.scay0), ye = std::min(maxy, d.scay1);
+    const int xs = std::max(minx, d.scax0), xe = std::min(maxx, d.scax1);
+    if (xs > xe || ys > ye) return;
+    if (rs.nbands > 1) {   // none of this worker's rows: done before any per-vertex work
+        int g = ys >> 3, k = ((rs.band - g % rs.nbands) + rs.nbands) % rs.nbands;
+        if (std::max(ys, (g + k) * 8) > ye) return;
+    }
+    for (int i = 0; i < 3; i++) tex_coords(d, *v[i], U[i], T[i]);
+    ShadeFn sh = pick_shade(d, rs);
+    for (int y = ys; y <= ye; y++) {
         if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
         double py = y + 0.5;
         double e0 = A0 * (minx + 0.5) + B0 * py + C0, e1 = A1 * (minx + 0.5) + B1 * py + C1;
-        for (int x = minx; x <= maxx; x++, e0 += A0, e1 += A1) {
+        for (int x = minx; x < xs; x++) { e0 += A0; e1 += A1; }
+        for (int x = xs; x <= xe; x++, e0 += A0, e1 += A1) {
             float w0 = (float)(e0 * inv_area), w1 = (float)(e1 * inv_area);
             float w2 = 1.0f - w0 - w1;
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
@@ -436,7 +636,7 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
                 bb = w0 * a.b + w1 * b.b + w2 * c.b; al = w0 * a.a + w1 * b.a + w2 * c.a;
             } else { r = (float)c.r; g = (float)c.g; bb = (float)c.b; al = (float)c.a; }
             rs.z = (uint32_t)std::min(4294967295.0, std::max(0.0, (double)w0 * a.z + (double)w1 * b.z + (double)w2 * c.z));
-            shade(d, rs, x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
+            (this->*sh)(d, rs, x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
         }
     }
 }

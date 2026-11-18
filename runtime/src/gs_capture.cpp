@@ -77,6 +77,7 @@ void gs_state_save(Gs& g, Writer& w) { g.gs_sync(); full_state_io(g, w); }
 bool gs_state_load(Gs& g, Reader& r) {
     g.gs_sync();
     full_state_io(g, r);
+    g.trx_unband();
     g.vu1.attach(g.vu1_code.data(), (uint32_t)g.vu1_code.size(), g.vu1_data.data(), (uint32_t)g.vu1_data.size(), false);
     g.vu0_micro.attach(g.vu0_code.data(), (uint32_t)g.vu0_code.size(), g.emu.vu0.mem, (uint32_t)sizeof g.emu.vu0.mem, true);
     return r.ok;

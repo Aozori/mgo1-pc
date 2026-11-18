@@ -1,11 +1,13 @@
 #include "vu1.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <emmintrin.h>
 
 #include "gs.h"
+#include "vu_jit.h"
 
 namespace {
 constexpr float FMAX = 3.4028235e38f;
@@ -208,7 +210,35 @@ inline void exec_upper(Vu1& u, uint32_t upper, uint32_t pc_now, Write& wr) {
 Vu1::Vu1(Gs& g) : gs(g) {
     vf[0][3] = 1.0f;
     attach(gs.vu1_code.data(), (uint32_t)gs.vu1_code.size(), gs.vu1_data.data(), (uint32_t)gs.vu1_data.size(), false);
+    if (const char* e = std::getenv("MGO_VU_JIT")) jit_enabled = std::atoi(e) != 0;
 }
+
+Vu1::~Vu1() { vu_jit_free(jit); }
+
+void Vu1::commit(const Write& wr) {
+    if (wr.target <= 0 && !wr.flags) return;
+    __m128i v = _mm_castps_si128(_mm_loadu_ps(wr.v));
+    if (wr.target > 0) {
+        float* dst = wr.target == 32 ? acc : vf[wr.target];
+        __m128i m = dest_lanes(wr.mask), old = _mm_castps_si128(_mm_loadu_ps(dst));
+        _mm_storeu_ps(dst, _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(m, v), _mm_andnot_si128(m, old))));
+    }
+    if (wr.flags) {   // MAC: zero (either sign) in bits 0-3, negative non-zero in 4-7; x = bit 3
+        __m128i zero = _mm_cmpeq_epi32(_mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128());
+        uint32_t zm = REV4[_mm_movemask_ps(_mm_castsi128_ps(zero))];
+        uint32_t sm = REV4[_mm_movemask_ps(_mm_castsi128_ps(v))] & ~zm;
+        push_mac(((zm & wr.mask) | ((sm & wr.mask) << 4)));
+    }
+}
+
+void Vu1::jit_lower(Vu1* u, uint32_t lower, uint32_t pc) {
+    bool branch = false;
+    uint32_t target = 0;
+    u->exec_lower(lower, pc, branch, target);   // (never a branch: those are compiled)
+}
+void Vu1::jit_upper(Vu1* u, uint32_t upper, uint32_t pc, Write* wr) { *wr = Write{}; exec_upper(*u, upper, pc, *wr); }
+void Vu1::jit_commit(Vu1* u, Write* wr) { u->commit(*wr); }
+void Vu1::jit_land(Vu1* u, Slot* s) { u->apply_slot(*s); }
 
 void Vu1::xgkick(uint32_t addr) {
     kicks++;
@@ -277,7 +307,17 @@ void Vu1::run(uint32_t start) {
     float snap_vf[32][4];
     uint16_t snap_vi[16];
     float snap_q = 0;
-    for (uint32_t steps = 0; steps < 1'000'000; steps++) {
+    if (jit_enabled && !tracing && !jit && !(jit = vu_jit_new(*this))) jit_enabled = false;
+    VuJit* const jt = (jit_enabled && !tracing) ? jit : nullptr;
+    for (uint32_t steps = 0; steps < 1'000'000;) {
+        // Compiled blocks start with no branch or E-bit pending (they include their
+        // own delay slots); the interpreter takes the steps in between.
+        if (jt && !branch_pending && !end_pending && !pending.n) {
+            int r = vu_jit_step(*jt, steps);
+            if (r > 0) { settle(true); return; }
+            if (r == 0) continue;
+        }
+        steps++;
         uint32_t lower, upper;
         std::memcpy(&lower, code + (pc & code_mask), 4);
         std::memcpy(&upper, code + ((pc + 4) & code_mask), 4);
@@ -312,20 +352,7 @@ void Vu1::run(uint32_t start) {
         }
 
         // ---- commit the upper result ----
-        if (wr.target > 0 || wr.flags) {
-            __m128i v = _mm_castps_si128(_mm_loadu_ps(wr.v));
-            if (wr.target > 0) {
-                float* dst = wr.target == 32 ? acc : vf[wr.target];
-                __m128i m = dest_lanes(wr.mask), old = _mm_castps_si128(_mm_loadu_ps(dst));
-                _mm_storeu_ps(dst, _mm_castsi128_ps(_mm_or_si128(_mm_and_si128(m, v), _mm_andnot_si128(m, old))));
-            }
-            if (wr.flags) {   // MAC: zero (either sign) in bits 0-3, negative non-zero in 4-7; x = bit 3
-                __m128i zero = _mm_cmpeq_epi32(_mm_and_si128(v, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128());
-                uint32_t zm = REV4[_mm_movemask_ps(_mm_castsi128_ps(zero))];
-                uint32_t sm = REV4[_mm_movemask_ps(_mm_castsi128_ps(v))] & ~zm;
-                push_mac(((zm & wr.mask) | ((sm & wr.mask) << 4)));
-            }
-        }
+        commit(wr);
 
         if (tracing) {
             std::printf("%04X %08X %08X", pc_now, upper, lower);

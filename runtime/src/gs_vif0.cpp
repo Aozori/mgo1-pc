@@ -92,6 +92,7 @@ void Gs::vif0_words(const uint8_t* data, size_t bytes) {
             case 0x31: v.col[3 - v.left] = w; continue;
             case 0x4A:
                 std::memcpy(&vu0_code[v.addr & (vu0_code.size() - 4)], &w, 4);
+                vu0_micro.code_gen++;
                 v.addr += 4;
                 vif0_mpg_bytes += 4;
                 continue;

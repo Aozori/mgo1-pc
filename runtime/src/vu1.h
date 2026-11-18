@@ -10,10 +10,14 @@
 #include <vector>
 
 struct Gs;
+struct VuJit;
 
 struct Vu1 {
     Gs& gs;
     explicit Vu1(Gs& g);
+    ~Vu1();
+    Vu1(const Vu1&) = delete;
+    Vu1& operator=(const Vu1&) = delete;
 
     float vf[32][4] = {};
     uint16_t vi[16] = {};
@@ -35,7 +39,16 @@ struct Vu1 {
     bool is_vu0 = false;
     void attach(uint8_t* code, uint32_t code_bytes, uint8_t* data, uint32_t data_bytes, bool vu0) {
         code_mem = code; data_mem = data; code_mask = code_bytes - 1; data_qw_mask = data_bytes / 16 - 1; is_vu0 = vu0;
+        code_gen++;
     }
+
+    // Recompiler (vu_jit.cpp): blocks of microcode translated to x86-64 the first
+    // time they run. Anything that writes code memory bumps code_gen, and blocks
+    // compare their source words again when it has changed.
+    uint32_t code_gen = 1;
+    bool jit_enabled = true;                 // MGO_VU_JIT=0: interpreter only
+    VuJit* jit = nullptr;
+    uint64_t jit_pairs = 0;                  // instruction pairs run as compiled code
 
     // A pending upper-op result: written after the lower op of the same pair has run.
     struct Write {
@@ -89,6 +102,15 @@ struct Vu1 {
     void push_mac(uint32_t v) { Slot& s = ring[(tick + 4) & 7]; s.has |= 1; s.mac = v; }
     void push_clip(uint32_t v) { Slot& s = ring[(tick + 4) & 7]; s.has |= 2; s.clip = v; }
     void push_fsset(uint32_t v) { Slot& s = ring[(tick + 4) & 7]; s.has |= 4; s.fsset = v; }
+
+    void commit(const Write& wr);            // upper result + MAC flags, after the lower op
+
+    // Called from compiled code for the operations it leaves to the interpreter
+    // (tick is stored first, so latencies and flag slots match).
+    static void jit_lower(Vu1* u, uint32_t lower, uint32_t pc);
+    static void jit_upper(Vu1* u, uint32_t upper, uint32_t pc, Write* wr);
+    static void jit_commit(Vu1* u, Write* wr);
+    static void jit_land(Vu1* u, Slot* s);
 
   private:
     bool exec_lower(uint32_t w, uint32_t pc_now, bool& branch, uint32_t& target);

@@ -43,6 +43,7 @@
 
 #include "devices.h"
 #include "gs.h"
+#include "vu_jit.h"
 #include "hle.h"
 #include "profiler.h"
 #include "savestate.h"
@@ -224,7 +225,7 @@ int main(int argc, char** argv) {
     const char* stop_reason = "step limit reached";
     auto frame_source = [&gs](std::vector<uint32_t>& px, uint32_t& w, uint32_t& h) { gs.display_frame(px, w, h); };
 
-    if (std::getenv("MGO_PROFILE")) profiler_start();   // debugging: sample where the emulator spends its time
+    if (std::getenv("MGO_PROFILE")) profiler_start(!std::getenv("MGO_PROFILE_GS"));   // debugging: sample where the emulator spends its time
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
     while (!emu.halted && emu.steps < max_steps) {
         if (max_vblanks && dev.vblanks >= max_vblanks) { stop_reason = "VBlank limit reached"; break; }
@@ -348,18 +349,27 @@ int main(int argc, char** argv) {
                 (unsigned long long)gs.priv[9], (unsigned long long)gs.priv[10], (unsigned long long)gs.priv[2],
                 (unsigned long long)gs.reg[0x4C]);
     std::printf("  drawing: %llu sprites, %llu triangles, %llu pixels; %llu pixels uploaded, %llu local copies\n", (unsigned long long)gs.sprites_drawn, (unsigned long long)gs.triangles_drawn, (unsigned long long)gs.pixels_drawn, (unsigned long long)gs.trx_pixels, (unsigned long long)gs.local_copies);
-    if (gs.threaded) std::printf("  GS workers: %d, %llu barriers, %llu whole-primitive commands\n", gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds);
+    if (gs.threaded) std::printf("  GS workers: %d, %llu barriers, %llu whole-primitive commands; waited %llu times for queue space, %llu at syncs\n",
+                                 gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds,
+                                 (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits);
+    if (gs.rast_stats) gs.print_rast_stats();
     std::printf("  GS register writes:");
-    for (auto& [r, n] : gs.gs_writes) std::printf(" %02X:%llu", r, (unsigned long long)n);
+    for (size_t r = 0; r < gs.gs_writes.size(); r++) if (gs.gs_writes[r]) std::printf(" %02zX:%llu", r, (unsigned long long)gs.gs_writes[r]);
     std::printf("\nVIF1: %llu unpacked qwords, %llu MPG bytes, %llu DIRECT qwords, %llu MSCAL; commands:",
                 (unsigned long long)gs.vif_unpack_qwords, (unsigned long long)gs.vif_mpg_bytes, (unsigned long long)gs.vif_direct_qwords,
                 (unsigned long long)gs.vif_mscal);
-    for (auto& [c, n] : gs.vif_cmds) std::printf(" %02X:%llu", c, (unsigned long long)n);
+    for (size_t c = 0; c < gs.vif_cmds.size(); c++) if (gs.vif_cmds[c]) std::printf(" %02zX:%llu", c, (unsigned long long)gs.vif_cmds[c]);
     std::printf("\nVU0 micro: %llu programs (%llu instructions); VIF0: %llu MPG bytes, %llu unpacked qwords, %llu unknown commands",
                 (unsigned long long)gs.vu0_programs, (unsigned long long)gs.vu0_micro.instructions, (unsigned long long)gs.vif0_mpg_bytes,
                 (unsigned long long)gs.vif0_unpack_qwords, (unsigned long long)gs.vif0_errors);
     std::printf("\nVU1: %llu microprograms, %llu instructions, %llu XGKICKs, %llu errors", (unsigned long long)gs.vu1.programs,
                 (unsigned long long)gs.vu1.instructions, (unsigned long long)gs.vu1.kicks, (unsigned long long)gs.vu1.errors);
+    if (gs.vu1.jit) {
+        VuJitStats js = vu_jit_stats(gs.vu1.jit);
+        std::printf("\n  recompiler: %llu blocks compiled (%llu flushes), %llu block runs, %.1f%% of instructions compiled",
+                    (unsigned long long)js.blocks, (unsigned long long)js.flushes, (unsigned long long)js.runs,
+                    gs.vu1.instructions ? 100.0 * (double)gs.vu1.jit_pairs / (double)gs.vu1.instructions : 0.0);
+    }
     std::printf("\n  microprogram starts (byte address:count):");
     int shown = 0;
     for (auto& [a, n] : gs.mscal_addrs) if (shown++ < 16) std::printf(" %X:%llu", a, (unsigned long long)n);
