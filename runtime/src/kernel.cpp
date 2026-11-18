@@ -324,7 +324,7 @@ void Kernel::syscall() {
             t.ctx.set32s(31, THREAD_EXIT_MAGIC);
             t.state = ThreadState::Ready;
             d << "id=" << tid << " arg=" << hex(arg(1)) << " entry=" << hex(t.entry);
-            ret(0);
+            ret((uint32_t)tid);   // the real kernel returns the thread id (mrdUPnP checks it)
             note(num, name, d.str());
             reschedule();
             return;

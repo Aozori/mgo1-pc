@@ -450,7 +450,7 @@ void ee_step(Emu& e) {
     }
 
     uint32_t pc = c.pc;
-    if (e.hle && !c.branch_pending && e.hle->hooked(pc)) { e.hle->call(e, pc); e.steps++; return; }
+    if (e.hle && !c.branch_pending && e.hle->hooked(pc) && e.hle->call(e, pc)) { e.steps++; return; }
     if (!m.ptr(pc) || (pc & 3)) {
         char b[96];
         std::snprintf(b, sizeof b, "instruction fetch from unmapped/unaligned address 0x%08X", pc);

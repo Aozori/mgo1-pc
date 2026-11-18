@@ -30,3 +30,4 @@ target_include_directories(mgo1-run PRIVATE src)
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Static runtime so the exe runs without the toolchain's DLLs on PATH.
 target_link_options(mgo1-run PRIVATE -static)
+target_link_libraries(mgo1-run PRIVATE ws2_32)

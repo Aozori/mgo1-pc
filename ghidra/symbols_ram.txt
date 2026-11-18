@@ -132,3 +132,6 @@
 00371AB0 NetConf_State0 f
 00606360 NetCnf_LoadByUserName f            # count/list type 1|2, match user name, find combination, load
 00371E98 NewNetConfLoad_Act f               # states 0..5: load, fn 100, get data, ?, fn 103, done
+0034FF58 NewOLMNetConnect f
+0034FD00 NewOLMNetConnect_Act f             # 17 states (table 0x00612184)
+005F5FA0 mrdUPnP_StartThread_maybe f        # asserts StartThread() == tid (mrd_upnp_ps2.c line 329)

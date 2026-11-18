@@ -50,8 +50,8 @@ void build_data(uint8_t* d) {
     str(1, "dev000.cnf");                    // attach_dev
     str(14, "SCE");                          // vendor
     str(15, "Ethernet (Network Adaptor)");   // product
-    i32(0x1300, 1);                          // ifc_type: Ethernet
-    i32(0x130C, 1);                          // dev_type: Ethernet
+    i32(0x1300, 3);                          // ifc_type: nic (network adaptor); the game accepts 2 (ppp) or 3
+    i32(0x130C, 3);                          // dev_type: nic
     i32(0x1310, 1);                          // phy_config: auto
     d[0x1320] = 1;                           // dhcp
 }

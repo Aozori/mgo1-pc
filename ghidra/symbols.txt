@@ -38,7 +38,7 @@
 001006F8 Ipk_Load_maybe f
 00103D48 Sys_ExecWithArgs_maybe f          # builds argv at 0x01F80000, DEV9 off, launches ELF
 0016E0A0 Hdd_IsMounted_maybe f
-0016DC08 Hdd_Unmount_maybe f
+0016DC08 Net_IfDown f                        # (was Hdd_Unmount_maybe): state > 1 -> eenetctl down
 
 # --- game network module: P2P UDP (0x0016C000-0x0017FFFF)
 0016D8F0 Net_StackInit f                   # registers SMAP + PPP drivers, eenetctl, libeenet 1.1.33
@@ -461,3 +461,19 @@
 00123328 Pad_Init f                         # two pad sockets at 0x00284880 / 0x00284980
 00123448 Pad_Poll f                         # per frame: connection, profile, read, decode (0x00123198)
 00123198 Pad_Decode f
+# --- network state machine and libeenet extras (runtime HLE: Net_IfUp, sockets) ---
+0016DB60 Net_IfUp f                         # (env, mode): state 1 -> apply config, eenetctl up, state 2
+0016DCA0 Net_Poll f                         # g_NetState 0x0023BF68: 2 starting, 4 addresses, 5 connected; -1 in 0/1
+0016CF78 Net_ConnectTimeout_maybe f
+00176790 Net_ApplyConfig_maybe f
+0018E010 eenetctl_UpInterface_maybe f
+0018E030 eenetctl_DownInterface_maybe f
+0018E210 eenetctl_GetAddrStatus_maybe f     # event 5 handler: status words -> 0x0028B538/3C
+0018B8E0 eenetctl_Init f                    # loopback setup + PF_ROUTE route add
+001C6B70 eenet_IfConfig_maybe f             # socket + SIOCGIFADDR / SIOCAIFADDR
+001C7130 eenet_RouteAdd_maybe f             # PF_ROUTE socket, RTM message via send
+001BF030 ioctl f
+001C3438 gethostbyname_r_maybe f            # (name, buf, len); gethostbyname 0x001C3408 wraps it
+001C3E18 inet_ntop f
+001BCC50 eenet_errno_ptr f
+001BCC88 eenet_h_errno_ptr f

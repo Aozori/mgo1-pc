@@ -6,6 +6,7 @@
 
 #include "emu.h"
 #include "gs.h"
+#include "hle.h"
 #include "iop.h"
 
 namespace {
@@ -174,6 +175,7 @@ void Devices::advance(uint64_t n) {
         vblanks++;
         if (emu.iop) emu.iop->vblank();   // IOP-side drivers that run per frame (sound)
         if (emu.gs) emu.gs->vblank();     // GS VSync event, FIELD
+        if (emu.hle) emu.hle->vblank(emu);
         next_vblank_end = next_vblank_start + VBLANK_LENGTH;
         next_vblank_start += VBLANK_PERIOD;
     }

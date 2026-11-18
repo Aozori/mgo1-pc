@@ -9,6 +9,10 @@
 //   --trace-hw       print hardware register accesses
 //   --quiet          don't print syscalls as they happen
 //   --iso PATH       the disc image; serves cdrom0: to the game's file I/O
+//   --resolve H=IP   answer gethostbyname(H) with IP ("*=IP" for every name)
+//   --web-base URL   rewrite the online web base (e.g. http://127.0.0.1/us/mgs3/)
+//   --keep-dnas / --kmsg-crypto  keep the DNAS check / KMsg payload encryption (skipped / off by default)
+//   --allow-upnp     let the game's UPnP code reach the LAN (it may add port mappings on your router)
 //   --pad SCRIPT     scripted pad 1 input: "VBLANK:button[+button][/frames],..." (e.g. 2400:cross,2600:start/30)
 //   --shots DIR:N    write the displayed frame to DIR every N VBlanks
 //   --memcard PATH   memory card 1 as an 8 MB PCSX2 .ps2 image (default disc/memcard0.ps2, created
@@ -66,6 +70,11 @@ int main(int argc, char** argv) {
         else if (a == "--memcard" && i + 1 < argc) memcard_path = argv[++i];
         else if (a == "--no-memcard") memcard_path.clear();
         else if (a == "--pad" && i + 1 < argc) pad_spec = argv[++i];
+        else if (a == "--resolve" && i + 1 < argc) net_add_resolve(argv[++i]);
+        else if (a == "--keep-dnas") net_options.keep_dnas = true;
+        else if (a == "--kmsg-crypto") net_options.kmsg_crypto = true;
+        else if (a == "--allow-upnp") net_options.allow_upnp = true;
+        else if (a == "--web-base" && i + 1 < argc) net_options.web_base = argv[++i];
         else if (a == "--shots" && i + 1 < argc) shots_spec = argv[++i];
         else if (a == "--call" && i + 5 < argc) {
             call_func = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
@@ -228,6 +237,7 @@ int main(int argc, char** argv) {
     for (auto& m : iop.modules_loaded) std::printf("  module loaded: %s\n", m.c_str());
     for (auto& [sid, s] : iop.servers)
         std::printf("  server 0x%08X: %llu calls\n", sid, (unsigned long long)s.calls);
+    net_report();
     std::printf("HLE hooks (calls):");
     for (auto& [a, h] : hle.hooks) if (h.calls) std::printf(" %s:%llu", h.name.c_str(), (unsigned long long)h.calls);
     std::printf("\nRPC calls (server:function count):\n");
