@@ -477,3 +477,13 @@
 001C3E18 inet_ntop f
 001BCC50 eenet_errno_ptr f
 001BCC88 eenet_h_errno_ptr f
+# --- libeenet calls identified from their pr_usrreq requests (runtime HLE) ---
+001BD0E0 listen f
+001BD170 accept f
+001BD708 sendmsg_maybe f
+001BDB60 recvmsg_maybe f
+001BDF10 shutdown f
+001BE0B0 getsockopt f
+001BE2E0 getsockname f                      # PRU_SOCKADDR (15)
+001BE3E8 getpeername f                      # PRU_PEERADDR (16)
+001BECB0 poll f                             # 8-byte pollfd, timeout in ms (-1 = forever)

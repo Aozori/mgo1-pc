@@ -36,3 +36,6 @@ savestates/
 # Portable native toolchain (llvm-mingw, CMake, Ninja) and build output
 toolchain/
 runtime/build/
+
+# Local test server (mgops + MariaDB, downloaded; not ours to commit)
+server/

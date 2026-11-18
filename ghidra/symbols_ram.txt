@@ -62,7 +62,7 @@
 0036C9A8 UPnP_StartThread_maybe f
 0036CB28 PortCheck_Resolve_maybe f         # calls libeenet resolver 0x001C3438 / 0x001C3E18 ("pcdns")
 0036D4E8 PortCheck_StepClose_maybe f
-0036D5A8 PortCheck_Step_maybe f            # Step_Start / Step_DNS / Step_Wait / Step_StopStart
+0036D5A8 PortCheck_Step f                  # states 0..7 at ctx+0x30040: Step_Start / Step_DNS / Step_Wait / Step_StopStart
 
 # --- runtime socket wrapper table (one thin wrapper per libeenet call)
 00605608 RtSock_Resolve_maybe f            # -> 0x001C3E18
@@ -70,7 +70,7 @@
 006056C8 RtSock_bind f
 006056E8 RtSock_connect f
 00605708 RtSock_W_001BE3E8 f
-00605728 RtSock_W_001BE2E0 f
+00605728 RtSock_getsockname f
 00605748 RtSock_W_001BE0B0 f
 00605768 RtSock_W_001BD0E0 f
 00605788 RtSock_recv f
@@ -135,3 +135,8 @@
 0034FF58 NewOLMNetConnect f
 0034FD00 NewOLMNetConnect_Act f             # 17 states (table 0x00612184)
 005F5FA0 mrdUPnP_StartThread_maybe f        # asserts StartThread() == tid (mrd_upnp_ps2.c line 329)
+005F1894 mrdUPnP_Call f                     # tagged varargs (0x1520 func, 0x1521 line, 0x1532 step, 0x1519 version, command, 0x1501 end); jump table 0x0063C004
+005F200C mrdUPnP_Cmd_Stop_maybe f           # command 0x1508 ("Step_StopStart"): ask the worker to exit, wait for it
+005F6154 mrdUPnP_StopThread f               # writes tid to ctx+0xA7C, polls ReferThreadStatus until status 0 (deleted); after 100 tries Terminate+Delete (expects both to return tid)
+005F5F74 mrdUPnP_ThreadEntry f              # loop: worker(arg); SleepThread()
+005F4870 mrdUPnP_Tick_maybe f               # periodic: heartbeat 0x1111 -> STUN refresh

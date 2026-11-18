@@ -116,22 +116,36 @@ std::string addr_str(const sockaddr_in& a) {
 }
 
 // Wait until the socket is readable/writable or the time limit passes (real time).
+uint64_t g_wait_timeouts = 0;   // blocking calls that waited the full time for nothing
+bool g_log_waits = true;
+
+void note_timeout(const char* what, int ms) {
+    ++g_wait_timeouts;
+    if (g_log_waits && (g_wait_timeouts <= 20 || g_wait_timeouts % 100 == 0)) {
+        std::printf("[net] %s waited %d ms for nothing (%llu such waits so far)\n", what, ms, (unsigned long long)g_wait_timeouts);
+        std::fflush(stdout);
+    }
+}
+
 bool wait_ready(SOCKET s, bool write, int ms) {
     fd_set f;
     FD_ZERO(&f);
     FD_SET(s, &f);
     timeval tv{ms / 1000, (ms % 1000) * 1000};
-    return select(0, write ? nullptr : &f, write ? &f : nullptr, nullptr, &tv) > 0;
+    bool ok = select(0, write ? nullptr : &f, write ? &f : nullptr, nullptr, &tv) > 0;
+    if (!ok) note_timeout(write ? "blocking send/connect" : "blocking recv/accept", ms);
+    return ok;
 }
 
 void log(Emu& e, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void log(Emu& e, const char* fmt, ...) {
-    if (!e.trace_syscalls) return;
+    if (!e.trace_net) return;
     va_list ap;
     va_start(ap, fmt);
     std::printf("[net] ");
     std::vprintf(fmt, ap);
     std::printf("\n");
+    std::fflush(stdout);   // (the Windows CRT has no line buffering) keep the log if the run is killed
     va_end(ap);
 }
 }  // namespace
@@ -322,6 +336,10 @@ void install_net_hooks(Emu& e, Hle& h) {
                 r = ::send(s->s, data.data(), (int)len, 0);
         }
         if (r < 0) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
+        static int sends_logged = 0;
+        if (++sends_logged <= 40)
+            log(e, "%s(%u, %u bytes%s%s)", to ? "sendto" : "send", Hle::arg(e, 0), len, to ? " to " : "",
+                to ? addr_str(read_sa(e, Hle::arg(e, 4))).c_str() : "");
         g.sent += (uint64_t)r;
         Hle::ret(e, (uint32_t)r);
     };
@@ -343,6 +361,10 @@ void install_net_hooks(Emu& e, Hle& h) {
         int r = attempt();
         if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK && !dontwait && wait_ready(s->s, false, 2000)) r = attempt();
         if (r < 0) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
+        static int recvs_logged = 0;
+        if (++recvs_logged <= 40)
+            log(e, "%s(%u) -> %d bytes%s%s", from ? "recvfrom" : "recv", Hle::arg(e, 0), r, from ? " from " : "",
+                from ? addr_str(a).c_str() : "");
         for (int k = 0; k < r; k++) e.mem.write8(buf + (uint32_t)k, (uint8_t)data[(size_t)k]);
         if (from && Hle::arg(e, 4)) {
             write_sa(e, Hle::arg(e, 4), a);
@@ -385,6 +407,7 @@ void install_net_hooks(Emu& e, Hle& h) {
         if (ms > 2000) ms = 2000;                                // never stall the emulation for long
         timeval t{ms / 1000, (ms % 1000) * 1000};
         int r = any ? ::select(0, sets[0] ? &hs[0] : nullptr, sets[1] ? &hs[1] : nullptr, sets[2] ? &hs[2] : nullptr, &t) : 0;
+        if (r == 0 && ms > 0 && any) note_timeout("select", (int)ms);
         if (r < 0) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
         for (int k = 0; k < 3; k++) {
             if (!sets[k]) continue;
@@ -408,6 +431,136 @@ void install_net_hooks(Emu& e, Hle& h) {
         g.socks.erase(it);
         log(e, "close(%u)", Hle::arg(e, 0));
         Hle::ret(e, 0);
+    });
+
+    // getsockname(fd, addr*, len*) / getpeername (libeenet: PRU_SOCKADDR 15 / PRU_PEERADDR 16).
+    // The game's UPnP library asks for its socket's address right after bind; failing
+    // that made its worker thread quit and the "Checking UDP port" step wait forever.
+    auto sock_addr = [](Emu& e, bool peer) {
+        Sock* s = lookup(e, Hle::arg(e, 0));
+        if (!s) { Hle::ret(e, (uint32_t)-1); return; }
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        if (s->s != INVALID_SOCKET) {
+            int alen = sizeof a;
+            int r = peer ? ::getpeername(s->s, (sockaddr*)&a, &alen) : ::getsockname(s->s, (sockaddr*)&a, &alen);
+            if (r != 0) {
+                int w = WSAGetLastError();
+                // An unbound Winsock socket fails getsockname; BSD returns 0.0.0.0:0.
+                if (peer || w != WSAEINVAL) { set_errno(e, map_wsa(w)); Hle::ret(e, (uint32_t)-1); return; }
+                a = sockaddr_in{};
+            }
+        } else if (peer) {
+            set_errno(e, E_NOTCONN);
+            Hle::ret(e, (uint32_t)-1);
+            return;
+        }
+        if (uint32_t p = Hle::arg(e, 1)) write_sa(e, p, a);
+        if (uint32_t lp = Hle::arg(e, 2)) e.mem.write32(lp, 16);
+        log(e, "%s(%u) -> %s", peer ? "getpeername" : "getsockname", Hle::arg(e, 0), addr_str(a).c_str());
+        Hle::ret(e, 0);
+    };
+    h.install(0x001BE2E0u, "getsockname", [sock_addr](Emu& e) { sock_addr(e, false); });
+    h.install(0x001BE3E8u, "getpeername", [sock_addr](Emu& e) { sock_addr(e, true); });
+
+    // getsockopt(fd, level, opt, val*, len*): SO_ERROR from the host socket, other options read as 0
+    h.install(0x001BE0B0u, "getsockopt", [](Emu& e) {
+        Sock* s = lookup(e, Hle::arg(e, 0));
+        if (!s) { Hle::ret(e, (uint32_t)-1); return; }
+        uint32_t level = Hle::arg(e, 1), opt = Hle::arg(e, 2), val = Hle::arg(e, 3), lenp = Hle::arg(e, 4);
+        uint32_t v = 0;
+        if (level == 0xFFFF && opt == 0x1007 && s->s != INVALID_SOCKET) {   // SO_ERROR
+            int err = 0, elen = sizeof err;
+            ::getsockopt(s->s, SOL_SOCKET, SO_ERROR, (char*)&err, &elen);
+            v = err ? (uint32_t)map_wsa(err) : 0;
+        } else if (level == 0xFFFF && opt == 0x1008) {                     // SO_TYPE
+            v = (uint32_t)s->type;
+        } else if (level == 0xFFFF && (opt == 0x1001 || opt == 0x1002)) {   // SO_SNDBUF / SO_RCVBUF
+            v = 0x8000;
+        }
+        if (val) e.mem.write32(val, v);
+        if (lenp) e.mem.write32(lenp, 4);
+        log(e, "getsockopt(%u, 0x%X, 0x%X) -> %u", Hle::arg(e, 0), level, opt, v);
+        Hle::ret(e, 0);
+    });
+
+    // listen(fd, backlog)
+    h.install(0x001BD0E0u, "listen", [](Emu& e) {
+        Sock* s = lookup(e, Hle::arg(e, 0));
+        if (!s) { Hle::ret(e, (uint32_t)-1); return; }
+        int r = s->s == INVALID_SOCKET ? 0 : ::listen(s->s, (int)Hle::arg(e, 1));
+        if (r != 0) set_errno(e, map_wsa(WSAGetLastError()));
+        log(e, "listen(%u) -> %d", Hle::arg(e, 0), r == 0 ? 0 : -1);
+        Hle::ret(e, r == 0 ? 0 : (uint32_t)-1);
+    });
+
+    // accept(fd, addr*, len*): blocking sockets wait up to 2 s, then report EAGAIN
+    h.install(0x001BD170u, "accept", [](Emu& e) {
+        Sock* s = lookup(e, Hle::arg(e, 0));
+        if (!s) { Hle::ret(e, (uint32_t)-1); return; }
+        if (s->s == INVALID_SOCKET) { set_errno(e, E_INVAL); Hle::ret(e, (uint32_t)-1); return; }
+        sockaddr_in a{};
+        int alen = sizeof a;
+        SOCKET c = ::accept(s->s, (sockaddr*)&a, &alen);
+        if (c == INVALID_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK && !s->nonblocking && wait_ready(s->s, false, 2000))
+            c = ::accept(s->s, (sockaddr*)&a, &alen);
+        if (c == INVALID_SOCKET) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
+        u_long nb = 1;
+        ioctlsocket(c, FIONBIO, &nb);   // host sockets are always non-blocking (see socket)
+        int fd = g.next_fd++;
+        g.socks[fd] = Sock{c, 1, s->nonblocking};
+        if (uint32_t p = Hle::arg(e, 1)) write_sa(e, p, a);
+        if (uint32_t lp = Hle::arg(e, 2)) e.mem.write32(lp, 16);
+        log(e, "accept(%u) -> %d from %s", Hle::arg(e, 0), fd, addr_str(a).c_str());
+        Hle::ret(e, (uint32_t)fd);
+    });
+
+    // shutdown(fd, how)
+    h.install(0x001BDF10u, "shutdown", [](Emu& e) {
+        Sock* s = lookup(e, Hle::arg(e, 0));
+        if (!s) { Hle::ret(e, (uint32_t)-1); return; }
+        if (s->s != INVALID_SOCKET) ::shutdown(s->s, (int)Hle::arg(e, 1));
+        log(e, "shutdown(%u, %u)", Hle::arg(e, 0), Hle::arg(e, 1));
+        Hle::ret(e, 0);
+    });
+
+    // poll(fds*, nfds, timeout_ms): struct pollfd {int fd; short events; short revents;},
+    // BSD bits POLLIN 1, POLLPRI 2, POLLOUT 4, POLLERR 8, POLLHUP 0x10, POLLNVAL 0x20.
+    h.install(0x001BECB0u, "poll", [](Emu& e) {
+        uint32_t fds = Hle::arg(e, 0), n = Hle::arg(e, 1);
+        int32_t timeout = (int32_t)Hle::arg(e, 2);
+        fd_set rd, wr, ex;
+        FD_ZERO(&rd); FD_ZERO(&wr); FD_ZERO(&ex);
+        bool any = false;
+        for (uint32_t k = 0; k < n && k < 64; k++) {
+            uint32_t p = fds + k * 8;
+            auto it = g.socks.find((int)e.mem.read32(p));
+            uint16_t ev = e.mem.read16(p + 4);
+            if (it == g.socks.end() || it->second.s == INVALID_SOCKET) continue;
+            if (ev & 3) FD_SET(it->second.s, &rd);
+            if (ev & 4) FD_SET(it->second.s, &wr);
+            FD_SET(it->second.s, &ex);
+            any = true;
+        }
+        long ms = timeout < 0 || timeout > 2000 ? 2000 : timeout;   // never stall the emulation for long
+        timeval t{ms / 1000, (ms % 1000) * 1000};
+        if (any && ::select(0, &rd, &wr, &ex, &t) < 0) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
+        int ready = 0;
+        for (uint32_t k = 0; k < n && k < 64; k++) {
+            uint32_t p = fds + k * 8;
+            auto it = g.socks.find((int)e.mem.read32(p));
+            uint16_t ev = e.mem.read16(p + 4), rev = 0;
+            if (it == g.socks.end()) rev = 0x20;
+            else if (it->second.s != INVALID_SOCKET) {
+                if ((ev & 3) && FD_ISSET(it->second.s, &rd)) rev |= ev & 1 ? 1 : 2;
+                if ((ev & 4) && FD_ISSET(it->second.s, &wr)) rev |= 4;
+                if (FD_ISSET(it->second.s, &ex)) rev |= 8;
+            }
+            e.mem.write16(p + 6, rev);
+            if (rev) ready++;
+        }
+        if (!ready && any && ms > 0) note_timeout("poll", (int)ms);
+        Hle::ret(e, (uint32_t)ready);
     });
 
     // gethostbyname(name) 0x001C3408 and the reentrant form 0x001C3438(name, buf, len)
@@ -515,10 +668,10 @@ void install_net_hooks(Emu& e, Hle& h) {
             log(e, "web base set to %s", url.c_str());
         });
 
-    // libeenet API entries not identified yet: log, fail with EBADF (they would
-    // otherwise run the real stack's code on sockets it doesn't know).
-    static const uint32_t unknown[] = {0x001BD0E0u, 0x001BD170u, 0x001BD708u, 0x001BDB60u, 0x001BDF10u,
-                                       0x001BE0B0u, 0x001BE2E0u, 0x001BE3E8u, 0x001BECB0u};
+    // libeenet API entries not emulated (sendmsg 0x001BD708, recvmsg 0x001BDB60):
+    // log, fail with EBADF (they would otherwise run the real stack's code on
+    // sockets it doesn't know).
+    static const uint32_t unknown[] = {0x001BD708u, 0x001BDB60u};
     for (uint32_t a : unknown) {
         char nm[32];
         std::snprintf(nm, sizeof nm, "eenet_%08X", a);

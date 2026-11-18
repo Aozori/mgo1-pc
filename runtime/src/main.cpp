@@ -5,9 +5,11 @@
 //   image: disc/MGS3_N.unpacked.bin, or disc/stage_ntmenu2.bin (ELF + overlay)
 //   --entry HEX      entry point (default 0x00100024)
 //   --max-steps N    stop after N instructions (default 50,000,000)
+//   --max-vblanks N  stop after N VBlanks (frames), whichever limit comes first
 //   --trace          print every executed pc
 //   --trace-hw       print hardware register accesses
-//   --quiet          don't print syscalls as they happen
+//   --quiet          don't print syscalls as they happen (network calls are still logged)
+//   --no-net-log     don't print [net] lines
 //   --iso PATH       the disc image; serves cdrom0: to the game's file I/O
 //   --resolve H=IP   answer gethostbyname(H) with IP ("*=IP" for every name)
 //   --web-base URL   rewrite the online web base (e.g. http://127.0.0.1/us/mgs3/)
@@ -47,6 +49,7 @@ int main(int argc, char** argv) {
     const char* image = argv[1];
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
+    uint64_t max_vblanks = 0;   // 0 = no frame limit
     std::string iso_path;
     std::string pad_spec, shots_spec;            // --pad scripted input, --shots DIR:EVERY_N_VBLANKS
     std::string memcard_path = "disc/memcard0.ps2";   // --memcard: 8 MB .ps2 image for slot 1 ("" = no card)
@@ -63,9 +66,11 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--entry" && i + 1 < argc) entry = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
         else if (a == "--max-steps" && i + 1 < argc) max_steps = std::strtoull(argv[++i], nullptr, 10);
+        else if (a == "--max-vblanks" && i + 1 < argc) max_vblanks = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--trace") emu.trace = true;
         else if (a == "--trace-hw") emu.mem.trace_hw = true;
         else if (a == "--quiet") emu.trace_syscalls = false;
+        else if (a == "--no-net-log") emu.trace_net = false;
         else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
         else if (a == "--memcard" && i + 1 < argc) memcard_path = argv[++i];
         else if (a == "--no-memcard") memcard_path.clear();
@@ -154,6 +159,7 @@ int main(int argc, char** argv) {
 
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
     while (!emu.halted && emu.steps < max_steps) {
+        if (max_vblanks && dev.vblanks >= max_vblanks) break;
         if ((emu.steps & 1023) == 0) hot[emu.cpu.pc]++;
         if (!watch_pcs.empty()) {
             auto w = watch_pcs.find(emu.cpu.pc);

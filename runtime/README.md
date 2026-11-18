@@ -12,7 +12,7 @@ runtime\build\mgo1-run.exe disc\MGS3_N.unpacked.bin --iso "<Disc 2 .iso>"   # ex
 runtime\build\mgo1-run.exe disc\stage_ntmenu2.bin              # executable + online-menu overlay (tools\build_stage_image.py)
 ```
 
-Options: `--iso PATH` (the disc image, used for `cdrom0:` files), `--memcard PATH` (memory card 1 as an 8 MB PCSX2 `.ps2` image; default `disc/memcard0.ps2`, created formatted if missing; `--no-memcard` for an empty slot), `--max-steps N` (default 50M), `--entry HEX` (default `0x00100024`), `--trace` (every pc), `--trace-hw` (hardware register accesses), `--quiet` (no live syscall log).
+Options: `--iso PATH` (the disc image, used for `cdrom0:` files), `--memcard PATH` (memory card 1 as an 8 MB PCSX2 `.ps2` image; default `disc/memcard0.ps2`, created formatted if missing; `--no-memcard` for an empty slot), `--max-steps N` (default 50M), `--max-vblanks N` (stop after N frames), `--entry HEX` (default `0x00100024`), `--trace` (every pc), `--trace-hw` (hardware register accesses), `--quiet` (no live syscall log; network calls are still logged, `--no-net-log` hides them).
 
 Debugging options:
 - `--watch-pc HEX` (repeatable): count how often execution reaches HEX, grouped by return address.
@@ -116,6 +116,8 @@ It then ran **without halting**, but each frame waited on the "frame drawn" even
 
 **With the socket layer** (all hostnames resolved to 127.0.0.1 for safety): FIRST TIME → the **DNAS End User License Agreement** (up + circle to agree) → "Connect to Network: 01 PC network (automatic)" → YES → connected (DNAS skipped) → **"Checking UDP port..."**, where the game sends its UDP port test to the STUN host (`mgs3sstun.konamionline.com`, port 3478 from its own port 5730) and waits for a reply. Fixes on the way: config `ifc_type` must be 2/3 (3 = nic), the network init's libeenet loopback setup (routing socket, SIOCAIFADDR), the connect state machine (event 10, ifinfo 5/8), the reentrant resolver, and **StartThread must return the thread id** (the UPnP library asserts on it). Next: a server (local mgops) to answer STUN/gateway/web.
 
+**Against the local test server** (`docs/LOCAL_SERVER.md`: mgops + MariaDB + `tools/stun_server.py` + `tools/mgo_web.py`, everything on 127.0.0.1): the STUN NAT test completes, the port check finishes (needed getsockname and correct thread deletion semantics: deleted threads read as status 0, Terminate/Delete return the thread id), the game fetches `text/policy_us_en.txt` over HTTP and shows **"View Online Mode Terms of Use"**.
+
 How the IOP replies get in: the kernel delivers each queued IOP packet between instructions, as long as no handler or user syscall is running. It writes the packet into the EE receive buffer and calls the registered SIF0 DMA handler on its own stack, with the interrupted context restored afterwards. A thread blocked waiting for that reply doesn't count as a deadlock while a packet is pending.
 
 ## Known limitations
@@ -125,7 +127,7 @@ How the IOP replies get in: the kernel delivers each queued IOP packet between i
 - DMA, VU1 programs and drawing all complete instantly (no timing). Destination-chain mode (SPR_FROM with tags) and local→host transfers aren't implemented. The rasterizer is basic: no lines, fog or dithering; texture clamp modes and CLUT caching are approximated; output is 1x. A wide diagonal band drawn over the menu screens covers part of the text (an effect drawn wrongly, cause not found yet).
 - No LoadExecPS2 (running another executable, e.g. the disc's network configuration utility): the run stops.
 - Input is scripted only (no window yet).
-- Sockets: no IPv6, no raw sockets, `listen`/`accept` and several libeenet calls not identified yet (they fail with EBADF and are logged).
+- Sockets: no IPv6, no raw sockets, no sendmsg/recvmsg (they fail with EBADF and are logged). Blocking calls wait in real time for a bounded period (the emulator has one thread); waits that time out are logged.
 - The IOP never calls RPC servers the EE registers (IOP → EE RPC): no network interface ever appears (the game behaves as with no cable). Pad servers answer with zeros (no controller input yet).
 - `jsifman` covers what the boot uses so far: stream sub-ops 3 and 0xB are acknowledged without effect, and only `cdrom` paths open. The sound driver ignores everything except bank loads.
 - VU0: macro mode only (no VU0 microprograms; MAC/status flags not computed). VU1: no overflow/underflow flags, IEEE floats clamped to ±max instead of the VU's own float format. No SPU2. The COP0 condition (BC0F/BC0T) is derived from D_STAT/D_PCR.

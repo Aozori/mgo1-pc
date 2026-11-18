@@ -48,6 +48,7 @@ struct Emu {
     std::string halt_reason;
     bool trace = false;          // print every instruction's pc
     bool trace_syscalls = true;
+    bool trace_net = true;        // [net] lines (kept on under --quiet; --no-net-log turns them off)
 
     void halt(const std::string& why) {
         if (!halted) { halted = true; halt_reason = why; }

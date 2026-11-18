@@ -433,7 +433,9 @@ void exec_cop1(Emu& e, Ins i, uint32_t pc) {
 void ee_step(Emu& e) {
     Cpu& c = e.cpu;
     Memory& m = e.mem;
-    if (c.pc == THREAD_EXIT_MAGIC) { e.kernel->thread_exit_trap(); return; }
+    // (Only while the thread still runs: after the trap, with no other thread ready,
+    // its context stays loaded and must idle below instead of trapping again forever.)
+    if (c.pc == THREAD_EXIT_MAGIC && e.kernel->current_runnable()) { e.kernel->thread_exit_trap(); return; }
     if (c.pc == SYSCALL_RETURN_MAGIC) { e.kernel->user_syscall_return(); return; }
     if (c.pc == IRQ_RETURN_MAGIC) { e.kernel->irq_return(); return; }
     // Deliver a pending IOP packet (SIF0 DMA interrupt) between instructions,

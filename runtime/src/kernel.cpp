@@ -313,6 +313,7 @@ void Kernel::syscall() {
             int tid = (int)arg(0);
             if (tid <= 0 || tid >= (int)threads.size()) { ret_s(-1); break; }
             Thread& t = threads[tid];
+            if (t.state != ThreadState::Dormant) { ret_s(-1); break; }   // deleted, or already started
             t.ctx = Cpu{};
             t.ctx.pc = t.entry;
             t.ctx.cop0[12] = USER_STATUS;
@@ -330,15 +331,28 @@ void Kernel::syscall() {
             return;
         }
         case 0x23: case 0x24: case 0x25: {  // Exit/ExitDelete/TerminateThread
+            // Exit and Terminate leave the thread dormant (it can be started again);
+            // ExitDelete frees it. Terminate returns the thread id (mrdUPnP checks it).
             int tid = (num == 0x25) ? (int)arg(0) : current;
-            if (tid > 0 && tid < (int)threads.size()) threads[tid].state = ThreadState::Dead;
+            bool ok = tid > 0 && tid < (int)threads.size() && threads[tid].state != ThreadState::Dead;
+            if (ok) {
+                threads[tid].state = num == 0x24 ? ThreadState::Dead : ThreadState::Dormant;
+                threads[tid].wait_sema = -1;
+            }
             d << "id=" << tid;
-            ret(0);
+            if (num == 0x25) ret_s(ok ? tid : -1); else ret(0);
             note(num, name, d.str());
             reschedule();
             return;
         }
-        case 0x21: ret(0); break;
+        case 0x21: {  // DeleteThread(tid): only a dormant thread; frees it (ReferThreadStatus then reads status 0)
+            int tid = (int)arg(0);
+            bool ok = tid > 0 && tid < (int)threads.size() && threads[tid].state == ThreadState::Dormant;
+            if (ok) threads[tid].state = ThreadState::Dead;
+            d << "id=" << tid << (ok ? "" : " (not dormant)");
+            ret_s(ok ? tid : -1);
+            break;
+        }
         case 0x29: case -0x2A: {  // ChangeThreadPriority(tid, prio)
             int tid = (int)arg(0) == 0 ? current : (int)arg(0);
             if (tid > 0 && tid < (int)threads.size()) {
@@ -361,7 +375,8 @@ void Kernel::syscall() {
                 case ThreadState::Ready: st = 0x02; break;
                 case ThreadState::Sleeping: st = 0x04; wait_type = 1; break;
                 case ThreadState::WaitSema: st = 0x04; wait_type = 2; wait_id = (uint32_t)t.wait_sema; break;
-                case ThreadState::Dormant: case ThreadState::Dead: st = 0x10; break;
+                case ThreadState::Dormant: st = 0x10; break;
+                case ThreadState::Dead: st = 0; break;   // deleted: a free slot (mrdUPnP waits for this)
             }
             uint32_t p = arg(1);
             if (p) {
@@ -505,7 +520,7 @@ void Kernel::user_syscall_return() {
 
 void Kernel::thread_exit_trap() {
     if (emu.trace_syscalls) std::printf("[kernel] thread %d returned from its entry function\n", current);
-    threads[current].state = ThreadState::Dead;
+    threads[current].state = ThreadState::Dormant;   // like ExitThread: not deleted, can be started again
     reschedule();
 }
 
