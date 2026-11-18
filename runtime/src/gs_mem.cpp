@@ -379,10 +379,16 @@ void Gs::draw_point(const Vertex& v) {
 }
 
 void Gs::draw_sprite(const Vertex& a, const Vertex& b) {
+    if (skip_source && skip_source == source_id()) return;
     sprites_drawn++;
     uint64_t of = reg[ctx() ? 0x19 : 0x18];
     int ox = (int)(of & 0xFFFF), oy = (int)((of >> 32) & 0xFFFF);
     int x0 = a.x - ox, y0 = a.y - oy, x1 = b.x - ox, y1 = b.y - oy;   // 12.4 window coordinates
+    if (prim_log && prim_logged < prim_log) {
+        prim_logged++;
+        std::printf("spr path%u prog 0x%X prim 0x%03X  (%.1f,%.1f)-(%.1f,%.1f) z%u\n", cur_path, last_mscal, (uint32_t)reg[0x00] & 0x7FF,
+                    x0 / 16.0, y0 / 16.0, x1 / 16.0, y1 / 16.0, b.z);
+    }
     float u0, v0, u1, v1;
     tex_coords(a, u0, v0);
     tex_coords(b, u1, v1);
@@ -402,12 +408,19 @@ void Gs::draw_sprite(const Vertex& a, const Vertex& b) {
 }
 
 void Gs::draw_triangle(const Vertex& a, const Vertex& b, const Vertex& c) {
+    if (skip_source && skip_source == source_id()) return;
     triangles_drawn++;
     uint64_t of = reg[ctx() ? 0x19 : 0x18];
     float ox = (float)(of & 0xFFFF) / 16.0f, oy = (float)((of >> 32) & 0xFFFF) / 16.0f;
     const Vertex* v[3] = {&a, &b, &c};
     float X[3], Y[3], U[3], T[3];
     for (int i = 0; i < 3; i++) { X[i] = v[i]->x / 16.0f - ox; Y[i] = v[i]->y / 16.0f - oy; tex_coords(*v[i], U[i], T[i]); }
+    if (prim_log && prim_logged < prim_log) {
+        prim_logged++;
+        std::printf("tri run%llu path%u prog 0x%X prim 0x%03X  (%.1f,%.1f z%u) (%.1f,%.1f z%u) (%.1f,%.1f z%u)\n",
+                    (unsigned long long)vu1.programs, cur_path, last_mscal,
+                    (uint32_t)reg[0x00] & 0x7FF, X[0], Y[0], v[0]->z, X[1], Y[1], v[1]->z, X[2], Y[2], v[2]->z);
+    }
     float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
     if (std::fabs(area) < 1e-6f) return;
     int minx = std::max(0, (int)std::floor(std::min({X[0], X[1], X[2]}))), maxx = std::min(2047, (int)std::ceil(std::max({X[0], X[1], X[2]})));

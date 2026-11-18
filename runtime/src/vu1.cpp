@@ -47,21 +47,31 @@ void Vu1::xgkick(uint32_t addr) {
 }
 
 void Vu1::settle(bool all) {
+    // Due results in issue order; an FSSET (kind 2) lands after the FMAC flags due
+    // at the same time, so the FMAC paired with it doesn't leak into the cleared
+    // sticky bits (the HZD collision microcode relies on that).
     size_t keep = 0;
+    uint32_t fsset = 0;
+    bool have_fsset = false;
+    uint64_t fsset_at = 0;
     for (size_t k = 0; k < pending.size(); k++) {
         Pending& e = pending[k];
         if (all || e.at <= tick) {
+            if (have_fsset && e.at > fsset_at) { status = (status & 0x3F) | fsset; have_fsset = false; }
             if (e.kind == 0) {
                 mac = e.value;
                 uint32_t st = (e.value & 0xF ? 1u : 0) | (e.value & 0xF0 ? 2u : 0);
                 status = (status & 0xFC0) | st | (st << 6);
-            } else {
+            } else if (e.kind == 1) {
                 clip = e.value;
+            } else {
+                fsset = e.value; have_fsset = true; fsset_at = e.at;
             }
         } else {
             pending[keep++] = e;
         }
     }
+    if (have_fsset) status = (status & 0x3F) | fsset;
     pending.resize(keep);
     if (q_pending && (all || tick >= q_ready)) { q = q_next; q_pending = false; }
 }
@@ -79,14 +89,23 @@ void Vu1::run(uint32_t start) {
     bool branch_pending = false, end_pending = false;
     uint32_t branch_target = 0;
     const uint8_t* code = code_mem;
+    const bool tracing = trace_program && programs >= trace_program && programs <= (trace_until ? trace_until : trace_program);   // debugging
+    float snap_vf[32][4];
+    uint16_t snap_vi[16];
+    float snap_q = 0;
     for (uint32_t steps = 0; steps < 1'000'000; steps++) {
         uint32_t lower, upper;
         std::memcpy(&lower, code + (pc & code_mask), 4);
         std::memcpy(&upper, code + ((pc + 4) & code_mask), 4);
         uint32_t pc_now = pc;
         recent[steps & 31] = pc_now;
+        if (tracing) { std::memcpy(snap_vf, vf, sizeof vf); std::memcpy(snap_vi, vi, sizeof vi); snap_q = q; }
         tick++;
         settle(false);
+        // WAITQ stalls the whole instruction pair until Q is ready, so an upper
+        // MULQ/ADDQ/... beside it already sees the new Q (the clipper's output loop
+        // does "mulq + waitq" right after each DIV; the old Q gave wild vertices).
+        if ((lower & 0x800007FFu) == 0x800003BFu && q_pending) { q = q_next; q_pending = false; }
         pc = (pc + 8) & code_mask;
         instructions++;
 
@@ -253,6 +272,16 @@ void Vu1::run(uint32_t start) {
             pending.push_back({tick + 4, 0, m});
         }
 
+        if (tracing) {
+            std::printf("%04X %08X %08X", pc_now, upper, lower);
+            for (int k = 1; k < 32; k++)
+                if (std::memcmp(snap_vf[k], vf[k], sizeof vf[k]))
+                    std::printf("  vf%d=(%g,%g,%g,%g)", k, vf[k][0], vf[k][1], vf[k][2], vf[k][3]);
+            for (int k = 1; k < 16; k++)
+                if (snap_vi[k] != vi[k]) std::printf("  vi%d=0x%X", k, vi[k]);
+            if (snap_q != q) std::printf("  q=%g", q);
+            std::printf("  clip=%06X\n", clip & 0xFFFFFF);
+        }
         if (branch_pending) { pc = branch_target; branch_pending = false; }
         if (branch) { branch_pending = true; branch_target = target & code_mask; }
         if (end_pending) { settle(true); return; }
@@ -322,7 +351,7 @@ bool Vu1::exec_lower(uint32_t w, uint32_t pc_now, bool& branch, uint32_t& target
         case 0x14: case 0x15: case 0x16: case 0x17: {
             uint32_t imm12 = ((w >> 10) & 0x800) | (w & 0x7FF);
             if (op == 0x14) setvi(it, (status & 0xFFF) == imm12);                                     // FSEQ
-            else if (op == 0x15) status = (status & 0x3F) | (imm12 & 0xFC0);                          // FSSET
+            else if (op == 0x15) pending.push_back({tick + 4, 2, imm12 & 0xFC0u});                   // FSSET: lands with the FMAC flags
             else if (op == 0x16) setvi(it, status & imm12);                                           // FSAND
             else setvi(it, ((status | imm12) & 0xFFF) == 0xFFF);                                      // FSOR
             return true;
@@ -403,8 +432,8 @@ bool Vu1::exec_lower(uint32_t w, uint32_t pc_now, bool& branch, uint32_t& target
         case 0x42: r = bitsf(0x3F800000u | (fbits(vf[fsr][fsf]) & 0x7FFFFF)); return true;                       // RINIT
         case 0x43: r = bitsf(0x3F800000u | ((fbits(r) ^ fbits(vf[fsr][fsf])) & 0x7FFFFF)); return true;          // RXOR
         case 0x64: { float a[4] = {p, p, p, p}; wvf(ftr, a); return true; }                                      // MFP
-        case 0x68: setvi(it, gs.vif_top); return true;                                                          // XTOP
-        case 0x69: setvi(it, gs.vif_itop); return true;                                                         // XITOP
+        case 0x68: setvi(it, is_vu0 ? 0 : gs.vif_top); return true;                                             // XTOP (VU1 only)
+        case 0x69: setvi(it, is_vu0 ? gs.vif0.itop : gs.vif_itop); return true;                                 // XITOP: this unit's VIF
         case 0x6C: if (!is_vu0) xgkick(vi[is]); return true;                                                                 // XGKICK
         case 0x70: case 0x71: case 0x72: case 0x73: {   // ESADD / ERSADD / ELENG / ERLENG
             const float* s = vf[fsr];

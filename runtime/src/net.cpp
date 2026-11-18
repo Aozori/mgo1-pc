@@ -34,6 +34,7 @@
 #include "emu.h"
 #include "hle.h"
 #include "kernel.h"
+#include "serial.h"
 
 namespace {
 constexpr uint32_t NET_EVENT_FLAGS = 0x0023C008u;
@@ -728,6 +729,29 @@ void install_net_hooks(Emu& e, Hle& h) {
             Hle::ret(e, (uint32_t)-1);
         });
     }
+}
+
+// Savestates: host sockets can't be restored. Every socket comes back as a
+// placeholder (sends are dropped, reads find nothing) under its old descriptor.
+void net_state_save(Writer& w) {
+    w.pod(g.next_fd);
+    w.count(g.socks.size());
+    for (auto& [fd, s] : g.socks) { w.pod(fd); w.pod(s.type); w.pod(s.nonblocking); }
+}
+
+bool net_state_load(Reader& r) {
+    for (auto& [fd, s] : g.socks) if (s.s != INVALID_SOCKET) closesocket(s.s);
+    g.socks.clear();
+    start();
+    r.pod(g.next_fd);
+    size_t n = r.count();
+    for (size_t k = 0; k < n && r.ok; k++) {
+        int fd = 0;
+        Sock s;
+        r.pod(fd); r.pod(s.type); r.pod(s.nonblocking);
+        g.socks[fd] = s;
+    }
+    return r.ok;
 }
 
 void net_report() {

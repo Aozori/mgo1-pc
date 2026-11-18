@@ -2,11 +2,13 @@
 // Encoding (CO = 1): dest = bits 24..21 (x y z w), ft = 20..16, fs = 15..11,
 // fd = 10..6, funct = 5..0. funct 0x3C..0x3F selects the second table, indexed
 // by ((w >> 6) & 0x1F) << 2 | (w & 3).
-// Not modeled yet: MAC/status flag computation, PS2 float edge cases (no NaN/Inf),
+// FMAC results set MAC/status flags (overflow clamps to +-max, denormals flush);
+// not modeled: PS2 float rounding (truncation) and NaN/Inf inputs,
 // VCALLMS/VCALLMSR run VU0 microprograms through Gs::vu0_run (gs_vif0.cpp).
 #include "vu0.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
@@ -50,6 +52,39 @@ void write_acc(Vu0& v, const Op& o, const float r[4]) {
     for (int k = 0; k < 4; k++) if (o.comp(k)) v.acc[k] = r[k];
 }
 
+// FMAC flags (macro mode): for every written component, MAC gets zero (bits
+// 3..0), sign (7..4), underflow (11..8) and overflow (15..12), x in the high bit
+// of each nibble; status bits 0..3 = any Z/S/U/O, ORed into the sticky bits
+// 6..9 (I/D, bits 4/5, belong to the divider). PS2 floats have no Inf/NaN: an
+// overflow clamps to +-max. Game code reads these through CFC2 vi16/vi17
+// (collision tests, for instance), so they have to be right.
+void fmac_flags(Vu0& v, const Op& o, float r[4]) {
+    uint32_t mac = 0;
+    for (int k = 0; k < 4; k++) {
+        if (!o.comp(k)) continue;
+        uint32_t bit = 3 - (uint32_t)k;
+        float& x = r[k];
+        if (!std::isfinite(x) || std::fabs(x) > FLT_MAXV) {
+            x = std::signbit(x) ? -FLT_MAXV : FLT_MAXV;
+            mac |= 1u << (bit + 12);
+        } else if (x != 0.0f && std::fabs(x) < 1.17549435e-38f) {   // denormal: flushed to zero
+            mac |= 1u << (bit + 8);
+            x = std::signbit(x) ? -0.0f : 0.0f;
+        }
+        if (x == 0.0f) mac |= 1u << bit;
+        if (std::signbit(x) && x != 0.0f) mac |= 1u << (bit + 4);
+    }
+    v.mac = mac;
+    uint32_t zsuo = (mac & 0x000F ? 1u : 0) | (mac & 0x00F0 ? 2u : 0) | (mac & 0x0F00 ? 4u : 0) | (mac & 0xF000 ? 8u : 0);
+    v.status = (v.status & ~0xFu) | zsuo | (zsuo << 6);
+}
+
+// Divider flags: I (0/0, sqrt of a negative) bit 4, D (x/0) bit 5, sticky 10/11.
+void div_flags(Vu0& v, bool invalid, bool div0) {
+    uint32_t f = (invalid ? 0x10u : 0) | (div0 ? 0x20u : 0);
+    v.status = (v.status & ~0x30u) | f | (f << 6);
+}
+
 enum class Src { Ft, Bc, Q, I };
 enum class Fn { Add, Sub, Madd, Msub, Mul, Max, Min };
 
@@ -77,6 +112,7 @@ void arith(Vu0& v, const Op& o, Src src, Fn fn, bool to_acc) {
             case Fn::Min: r[k] = a[k] < b[k] ? a[k] : b[k]; break;
         }
     }
+    if (fn != Fn::Max && fn != Fn::Min) fmac_flags(v, o, r);   // MAX/MINI leave the flags alone
     if (to_acc) write_acc(v, o, r);
     else write_vf(v, o.fd(), o, r);
 }
@@ -160,6 +196,7 @@ void exec_special2(Emu& e, Vu0& v, const Op& o, uint32_t pc) {
             const float* s = v.vf[o.fs()];
             const float* t = v.vf[o.ft()];
             float r[4] = {s[1] * t[2], s[2] * t[0], s[0] * t[1], v.acc[3]};
+            fmac_flags(v, o, r);
             write_acc(v, o, r);
             return;
         }
@@ -188,9 +225,24 @@ void exec_special2(Emu& e, Vu0& v, const Op& o, uint32_t pc) {
             if (op2 == 0x35 && it) v.vi[it]++;
             return;
         }
-        case 0x38: v.q = safe_div(v.vf[o.fs()][o.fsf()], v.vf[o.ft()][o.ftf()]); return;              // VDIV
-        case 0x39: v.q = std::sqrt(std::fabs(v.vf[o.ft()][o.ftf()])); return;                          // VSQRT
-        case 0x3A: v.q = safe_div(v.vf[o.fs()][o.fsf()], std::sqrt(std::fabs(v.vf[o.ft()][o.ftf()]))); return;  // VRSQRT
+        case 0x38: {  // VDIV
+            float a = v.vf[o.fs()][o.fsf()], b = v.vf[o.ft()][o.ftf()];
+            div_flags(v, a == 0.0f && b == 0.0f, a != 0.0f && b == 0.0f);
+            v.q = safe_div(a, b);
+            return;
+        }
+        case 0x39: {  // VSQRT
+            float b = v.vf[o.ft()][o.ftf()];
+            div_flags(v, b < 0.0f, false);
+            v.q = std::sqrt(std::fabs(b));
+            return;
+        }
+        case 0x3A: {  // VRSQRT
+            float a = v.vf[o.fs()][o.fsf()], b = v.vf[o.ft()][o.ftf()];
+            div_flags(v, b < 0.0f || (a == 0.0f && b == 0.0f), a != 0.0f && b == 0.0f);
+            v.q = safe_div(a, std::sqrt(std::fabs(b)));
+            return;
+        }
         case 0x3B: return;   // VWAITQ
         case 0x3C: if (o.it()) v.vi[o.it()] = (uint16_t)fbits(v.vf[o.fs()][o.fsf()]); return;   // VMTIR
         case 0x3D: {  // VMFIR
@@ -246,7 +298,7 @@ uint32_t Vu0::ctrl_read(int reg) const {
 void Vu0::ctrl_write(int reg, uint32_t value) {
     if (reg < 16) { if (reg) vi[reg] = (uint16_t)value; return; }
     switch (reg) {
-        case 16: status = value; break;
+        case 16: status = (status & 0x3Fu) | (value & 0xFC0u); break;   // only the sticky bits are writable
         case 18: clip = value & 0xFFFFFF; break;
         case 20: r = bitsf(0x3F800000u | (value & 0x7FFFFF)); break;
         case 21: i = bitsf(value); break;
@@ -327,6 +379,7 @@ void exec_cop2(Emu& e, uint32_t w, uint32_t pc) {
             const float* s = v.vf[o.fs()];
             const float* t = v.vf[o.ft()];
             float r[4] = {v.acc[0] - s[1] * t[2], v.acc[1] - s[2] * t[0], v.acc[2] - s[0] * t[1], 0.0f};
+            fmac_flags(v, o, r);
             write_vf(v, o.fd(), o, r);
             return;
         }
@@ -341,7 +394,31 @@ void exec_cop2(Emu& e, uint32_t w, uint32_t pc) {
         }
         case 0x34: if (o.id()) v.vi[o.id()] = v.vi[o.is()] & v.vi[o.it()]; return;   // VIAND
         case 0x35: if (o.id()) v.vi[o.id()] = v.vi[o.is()] | v.vi[o.it()]; return;   // VIOR
-        case 0x38: if (e.gs) e.gs->vu0_run(((w >> 6) & 0x7FFF) * 8); return;   // VCALLMS imm15 (doublewords)
+        case 0x38: {  // VCALLMS imm15 (doublewords)
+            static long calls_to_log = std::getenv("MGO_VU0_CALLS") ? std::atol(std::getenv("MGO_VU0_CALLS")) : 0;
+            uint32_t start = ((w >> 6) & 0x7FFF) * 8;
+            if (calls_to_log > 0) {   // debugging: who calls which VU0 program, inputs and vi15 result
+                std::printf("run %llu: ", (unsigned long long)(e.gs ? e.gs->vu0_programs + 1 : 0));
+                std::printf("vcallms 0x%03X from 0x%08X  vf1(%g,%g,%g,%g) vf2(%g,%g,%g,%g) vi1=%X vi15=%X", start, pc, v.vf[1][0], v.vf[1][1],
+                            v.vf[1][2], v.vf[1][3], v.vf[2][0], v.vf[2][1], v.vf[2][2], v.vf[2][3], v.vi[1], v.vi[15]);
+            }
+            static bool dumped = false;
+            if (calls_to_log > 0 && !dumped && pc == 0x0015A6E4u && e.gs) {   // debugging: VU0 code + data at the HZD call
+                dumped = true;
+                if (FILE* f = std::fopen("disc/states/vu0_at_hzd.bin", "wb")) {
+                    std::fwrite(e.gs->vu0_code.data(), 1, e.gs->vu0_code.size(), f);
+                    std::fwrite(v.mem, 1, sizeof v.mem, f);
+                    std::fclose(f);
+                }
+            }
+            if (e.gs) e.gs->vu0_run(start);
+            if (calls_to_log > 0) {
+                std::printf(" -> vi15=%X vi1=%X out vf1(%g,%g,%g,%g) vf2(%g,%g,%g,%g)\n", v.vi[15], v.vi[1], v.vf[1][0], v.vf[1][1], v.vf[1][2],
+                            v.vf[1][3], v.vf[2][0], v.vf[2][1], v.vf[2][2], v.vf[2][3]);
+                calls_to_log--;
+            }
+            return;
+        }
         case 0x39: if (e.gs) e.gs->vu0_run(v.cmsar0 * 8); return;              // VCALLMSR: start at CMSAR0
         case 0x3C: case 0x3D: case 0x3E: case 0x3F: exec_special2(e, v, o, pc); return;
         default: halt_unimpl(e, pc, w, "special1"); return;

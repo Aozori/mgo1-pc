@@ -20,6 +20,8 @@ add_executable(mgo1-run
   src/gs.cpp
   src/gs_mem.cpp
   src/gs_vif0.cpp
+  src/gs_capture.cpp
+  src/savestate.cpp
   src/vu1.cpp
   src/hle.cpp
   src/net.cpp

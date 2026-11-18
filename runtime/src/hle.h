@@ -40,5 +40,9 @@ struct Hle {
 void install_net_hooks(Emu& e, Hle& h);           // net.cpp
 void net_add_resolve(const std::string& spec);    // --resolve HOST=IP
 void net_report();
+struct Writer;
+struct Reader;
+void net_state_save(Writer& w);                // savestates (sockets come back as placeholders)
+bool net_state_load(Reader& r);
 struct NetOptions { bool keep_dnas = false, kmsg_crypto = false, allow_upnp = false; std::string web_base; };
 extern NetOptions net_options;                    // --keep-dnas, --kmsg-crypto, --web-base

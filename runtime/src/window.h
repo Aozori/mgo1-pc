@@ -25,6 +25,8 @@ public:
     PadInput input() const;
     bool screenshot_requested();   // F12 pressed since the last call
     bool report_requested();       // F11 pressed since the last call (thread report)
+    bool capture_requested();      // F10 pressed since the last call (graphics capture)
+    bool state_requested();        // F5 pressed since the last call (savestate)
     struct Impl;
 private:
     std::unique_ptr<Impl> impl;

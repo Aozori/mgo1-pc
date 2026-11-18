@@ -22,6 +22,7 @@ struct Vu1 {
     uint32_t status = 0, mac = 0, clip = 0;
     uint32_t pc = 0;                         // bytes into micro memory
     uint64_t programs = 0, instructions = 0, kicks = 0, errors = 0;
+    uint64_t trace_program = 0, trace_until = 0;   // debugging: print register changes for runs [trace_program, trace_until]
 
     void run(uint32_t start_bytes);          // start_bytes = 0xFFFFFFFF: continue (MSCNT)
 
@@ -41,7 +42,7 @@ struct Vu1 {
     // Results with a visible latency (no stall): MAC/status and clip flags appear
     // 4 instructions after the FMAC op that produced them; Q 7 (DIV/SQRT) or 13
     // (RSQRT) instructions after issue, or at WAITQ. Microcode relies on this.
-    struct Pending { uint64_t at; int kind; uint32_t value; };   // kind 0 = MAC (+status), 1 = clip
+    struct Pending { uint64_t at; int kind; uint32_t value; };   // kind 0 = MAC (+status), 1 = clip, 2 = FSSET sticky bits
     std::vector<Pending> pending;
     uint64_t tick = 0;
     uint32_t clip_shadow = 0;                // clip including not-yet-visible CLIP results

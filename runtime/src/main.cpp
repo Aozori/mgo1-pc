@@ -6,6 +6,8 @@
 //   --entry HEX      entry point (default 0x00100024)
 //   --max-steps N    stop after N instructions (default 50,000,000)
 //   --max-vblanks N  stop after N VBlanks (frames), whichever limit comes first
+//   --capture-at N PATH  start a graphics capture (8 VBlanks) at VBlank N; replay with --replay PATH [PNG-DIR]
+//   --load-state PATH    start from a savestate (F5 in the window, or --save-state-at N PATH)
 //   --window         live window: frame display, keyboard/controller as pad 1, real-time pacing
 //                    (no step limit unless --max-steps is given; closing the window ends the run)
 //   --trace          print every executed pc
@@ -32,6 +34,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <xmmintrin.h>
 #include <map>
 #include <memory>
 #include <string>
@@ -40,21 +44,43 @@
 #include "devices.h"
 #include "gs.h"
 #include "hle.h"
+#include "savestate.h"
 #include "window.h"
 #include "emu.h"
 #include "iop.h"
 #include "kernel.h"
 
 int main(int argc, char** argv) {
+    if (std::getenv("MGO_FPU_CHOP")) {
+        // Experiment: PS2 rounding. The EE FPU and the VUs round toward zero and
+        // treat denormals as zero; SSE: RC = toward zero, FTZ, DAZ.
+        _mm_setcsr((_mm_getcsr() & ~0x6000u) | 0x6000u | 0x8000u | 0x0040u);
+        std::printf("FPU: round toward zero, flush denormals\n");
+    }
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <image at 0x00100000> [--entry HEX] [--max-steps N] [--trace] [--trace-hw] [--quiet]\n", argv[0]);
         return 1;
+    }
+    if (std::string(argv[1]) == "--replay") {
+        // Debugging: replay a graphics capture (F10 in the window) through VIF1/VU1/GS only.
+        if (argc < 3) { std::fprintf(stderr, "usage: %s --replay CAPTURE [PNG-DIR]\n", argv[0]); return 1; }
+        static Emu remu;
+        static Gs rgs(remu);
+        remu.gs = &rgs;
+        if (const char* n = std::getenv("MGO_PRIM_LOG")) rgs.prim_log = (uint32_t)std::strtoul(n, nullptr, 10);
+        if (const char* n = std::getenv("MGO_VU1_TRACE")) rgs.vu1.trace_program = std::strtoull(n, nullptr, 10);
+        if (const char* n = std::getenv("MGO_SKIP_SOURCE")) rgs.skip_source = (uint32_t)std::strtoul(n, nullptr, 16);
+        return gs_replay(rgs, argv[2], argc > 3 ? argv[3] : "");
     }
     const char* image = argv[1];
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     uint64_t max_vblanks = 0;   // 0 = no frame limit
     bool max_steps_given = false, use_window = false;
+    uint64_t capture_at = 0;     // --capture-at VBLANK: start a graphics capture there (headless)
+    uint64_t save_state_at = 0;  // --save-state-at VBLANK PATH
+    std::string save_state_path, load_state_path;
+    std::string capture_path;
     std::string iso_path;
     std::string pad_spec, shots_spec;            // --pad scripted input, --shots DIR:EVERY_N_VBLANKS
     std::string memcard_path = "disc/memcard0.ps2";   // --memcard: 8 MB .ps2 image for slot 1 ("" = no card)
@@ -63,6 +89,9 @@ int main(int argc, char** argv) {
     std::string shot_path, vram_path, vu1_dump;   // --screenshot / --vram-png: PNGs written at the end
     struct Watch { uint64_t hits = 0; std::map<uint32_t, uint64_t> callers; };
     std::map<uint32_t, Watch> watch_pcs;   // --watch-pc: hit counts by ra
+    std::map<uint32_t, uint64_t> trace_calls;   // --trace-call HEX[:N]: log args/return of the first N calls
+    struct ActiveCall { uint32_t func, ra, sp; int thread; };
+    std::vector<ActiveCall> active_calls;
     uint32_t watch_mem = 0, watch_val = 0; // --watch-mem: report every change of this word
     uint32_t call_func = 0;
     uint64_t call_args[4] = {};
@@ -72,6 +101,9 @@ int main(int argc, char** argv) {
         if (a == "--entry" && i + 1 < argc) entry = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
         else if (a == "--max-steps" && i + 1 < argc) { max_steps = std::strtoull(argv[++i], nullptr, 10); max_steps_given = true; }
         else if (a == "--window") use_window = true;
+        else if (a == "--load-state" && i + 1 < argc) load_state_path = argv[++i];
+        else if (a == "--save-state-at" && i + 2 < argc) { save_state_at = std::strtoull(argv[++i], nullptr, 10); save_state_path = argv[++i]; }
+        else if (a == "--capture-at" && i + 2 < argc) { capture_at = std::strtoull(argv[++i], nullptr, 10); capture_path = argv[++i]; }
         else if (a == "--max-vblanks" && i + 1 < argc) max_vblanks = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--trace") emu.trace = true;
         else if (a == "--trace-hw") emu.mem.trace_hw = true;
@@ -96,6 +128,11 @@ int main(int argc, char** argv) {
         else if (a == "--vram-png" && i + 1 < argc) vram_path = argv[++i];
         else if (a == "--dump-ram" && i + 1 < argc) dump_path = argv[++i];
         else if (a == "--watch-mem" && i + 1 < argc) watch_mem = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
+        else if (a == "--trace-call" && i + 1 < argc) {
+            std::string t = argv[++i];
+            size_t c = t.find(':');
+            trace_calls[(uint32_t)std::strtoul(t.c_str(), nullptr, 16)] = c == std::string::npos ? 50 : std::strtoull(t.c_str() + c + 1, nullptr, 10);
+        }
         else if (a == "--watch-pc" && i + 1 < argc) watch_pcs[(uint32_t)std::strtoul(argv[++i], nullptr, 16)];
         else if (a == "--peek" && i + 1 < argc) {
             char* end;
@@ -141,6 +178,17 @@ int main(int argc, char** argv) {
     }
     gs.vu1.hang_dump = vu1_dump;
     kernel.boot_main_thread(entry);
+    if (const char* t = std::getenv("MGO_VU0_TRACE")) {   // debugging: "first[-last]" VU0 micro runs (1-based, counted from start/load)
+        gs.vu0_micro.trace_program = std::strtoull(t, nullptr, 10);
+        const char* dash = std::strchr(t, '-');
+        gs.vu0_micro.trace_until = dash ? std::strtoull(dash + 1, nullptr, 10) : gs.vu0_micro.trace_program;
+    }
+    if (!load_state_path.empty()) {
+        std::string err;
+        if (!load_state(emu, load_state_path, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        std::printf("state loaded: %s (VBlank %llu, %llu instructions)\n", load_state_path.c_str(), (unsigned long long)dev.vblanks,
+                    (unsigned long long)emu.steps);
+    }
     auto print_peeks = [&] {
         for (auto& [addr, cnt] : peeks) {
             std::printf("peek 0x%08X:", addr);
@@ -178,12 +226,38 @@ int main(int argc, char** argv) {
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
     while (!emu.halted && emu.steps < max_steps) {
         if (max_vblanks && dev.vblanks >= max_vblanks) { stop_reason = "VBlank limit reached"; break; }
+        if (save_state_at && dev.vblanks == save_state_at) {
+            std::printf("state: %s%s\n", save_state_path.c_str(), save_state(emu, save_state_path) ? "" : " (failed)");
+            save_state_at = 0;
+        }
+        if (capture_at && dev.vblanks == capture_at && !gs.cap) {
+            std::printf("capture: %s%s\n", capture_path.c_str(), gs.capture_start(capture_path, 8) ? " (8 VBlanks)" : " (failed)");
+            capture_at = 0;
+        }
         if (window && dev.vblanks != window_vblank) {
             window_vblank = dev.vblanks;
             if (!window->vblank(frame_source)) { stop_reason = "window closed"; break; }
             PadInput in = window->input();
             iop.live_buttons = in.buttons;
             std::memcpy(iop.live_sticks, in.sticks, 4);
+            if (window->state_requested()) {
+                static unsigned states = 0;
+                char name[96];
+                std::snprintf(name, sizeof name, "disc/states/state_%03u_%06llu.bin", ++states, (unsigned long long)dev.vblanks);
+                std::error_code ec;
+                std::filesystem::create_directories("disc/states", ec);
+                std::printf("state: %s%s\n", name, save_state(emu, name) ? "" : " (failed)");
+                std::fflush(stdout);
+            }
+            if (window->capture_requested() && !gs.cap) {
+                static unsigned captures = 0;
+                char name[96];
+                std::snprintf(name, sizeof name, "disc/captures/gs_%03u_%06llu.bin", ++captures, (unsigned long long)dev.vblanks);
+                std::error_code ec;
+                std::filesystem::create_directories("disc/captures", ec);
+                std::printf("capture: %s%s\n", name, gs.capture_start(name, 8) ? " (8 VBlanks)" : " (failed)");
+                std::fflush(stdout);
+            }
             if (window->report_requested()) {
                 std::printf("\n=== F11 report at VBlank %llu, %llu instructions ===\npc 0x%08X  ra 0x%08X  thread %d\n%s",
                             (unsigned long long)dev.vblanks, (unsigned long long)emu.steps, emu.cpu.pc, emu.cpu.r32(31), kernel.current,
@@ -197,6 +271,26 @@ int main(int argc, char** argv) {
             }
         }
         if ((emu.steps & 1023) == 0) hot[emu.cpu.pc]++;
+        if (!trace_calls.empty()) {
+            uint32_t pc = emu.cpu.pc;
+            for (size_t k = active_calls.size(); k-- > 0;) {
+                ActiveCall& ac = active_calls[k];
+                if (pc == ac.ra && emu.cpu.r32(29) == ac.sp && kernel.current == ac.thread) {
+                    std::printf("  <- 0x%08X returns v0=0x%08X (%g as float, f0=%g)\n", ac.func, emu.cpu.r32(2),
+                                [&] { float f; uint32_t u = emu.cpu.r32(2); std::memcpy(&f, &u, 4); return (double)f; }(), (double)emu.cpu.fpr[0]);
+                    active_calls.erase(active_calls.begin() + (long)k);
+                    break;
+                }
+            }
+            auto tc = trace_calls.find(pc);
+            if (tc != trace_calls.end() && tc->second > 0 && !emu.cpu.branch_pending) {
+                tc->second--;
+                std::printf("-> 0x%08X(a0=%08X a1=%08X a2=%08X a3=%08X t0=%08X t1=%08X  f12=%g f13=%g) ra=%08X VBlank %llu\n", pc,
+                            emu.cpu.r32(4), emu.cpu.r32(5), emu.cpu.r32(6), emu.cpu.r32(7), emu.cpu.r32(8), emu.cpu.r32(9),
+                            (double)emu.cpu.fpr[12], (double)emu.cpu.fpr[13], emu.cpu.r32(31), (unsigned long long)dev.vblanks);
+                active_calls.push_back({pc, emu.cpu.r32(31), emu.cpu.r32(29), kernel.current});
+            }
+        }
         if (!watch_pcs.empty()) {
             auto w = watch_pcs.find(emu.cpu.pc);
             if (w != watch_pcs.end()) { w->second.hits++; w->second.callers[emu.cpu.r32(31)]++; }

@@ -20,6 +20,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <vector>
@@ -27,6 +28,8 @@
 #include "vu1.h"
 
 struct Emu;
+struct Writer;
+struct Reader;
 
 struct GifPath {
     bool in_packet = false;
@@ -130,6 +133,18 @@ struct Gs {
     uint64_t trace_trx = 0;
     bool trace = false;                         // log the first transfers
 
+    // --- capture / replay (gs_capture.cpp) ---
+    std::FILE* cap = nullptr;                   // open while a capture is being written
+    uint32_t cap_vblanks_left = 0;
+    std::string cap_path;
+    bool capture_start(const std::string& path, uint32_t vblanks);   // snapshot now, record the next N VBlanks
+    void capture_record(uint8_t type, const void* data, uint32_t bytes);
+    template <class IO> void capture_private_io(IO& io);
+    uint32_t prim_log = 0, prim_logged = 0;     // replay: print the first N triangles
+    uint32_t cur_path = 0, last_mscal = 0;      // which GIF path / VU1 program the current data came from
+    uint32_t skip_source = 0;                   // replay: skip drawing from this source_id() (debugging)
+    uint32_t source_id() const { return cur_path == 1 ? 0x10000 | last_mscal : cur_path << 24; }   // path1: program; path2/3: 0x2000000/0x3000000
+
   private:
     // VIF command in progress: data words still expected for it.
     uint32_t vif_cmd = 0, vif_left = 0;         // words of data left for the current command
@@ -140,3 +155,9 @@ struct Gs {
     void vif_unpack_flush(bool final);
     void vif_msc(uint32_t addr_bytes);
 };
+
+// Replay a capture (gs_capture.cpp); writes replay_NNN.png per VBlank into out_dir.
+int gs_replay(Gs& g, const std::string& path, const std::string& out_dir);
+// Savestate parts (gs_capture.cpp).
+void gs_state_save(Gs& g, Writer& w);
+bool gs_state_load(Gs& g, Reader& r);

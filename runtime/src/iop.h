@@ -112,6 +112,7 @@ struct Iop {
     void pad_vblank(uint64_t vblank);   // refresh every pad socket's records
 
     explicit Iop(Emu& e);
+    template <class IO> void state_io(IO& io);   // savestates (savestate.cpp)
 
     uint32_t get_reg(uint32_t r);
     void set_reg(uint32_t r, uint32_t v);

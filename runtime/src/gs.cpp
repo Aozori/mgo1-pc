@@ -26,6 +26,7 @@ void Gs::event(uint32_t bit) {
 }
 
 void Gs::vblank() {
+    if (cap) capture_record(4, nullptr, 0);
     csr ^= 1ull << 13;   // FIELD
     frames_displayed++;
     if (shot_every && !shot_dir.empty() && frames_displayed % shot_every == 0) {
@@ -76,6 +77,8 @@ void Gs::gs_write(uint32_t addr, uint64_t data) {
 // GIF
 
 void Gs::gif_qword(int p, const uint8_t* q) {
+    if (p == 2 && cap) capture_record(2, q, 16);   // PATH3 comes from the EE (DMA / FIFO); PATH1/2 are replayed
+    cur_path = (uint32_t)p + 1;
     GifPath& g = path[p];
     gif_qwords[p]++;
     uint64_t lo = ld64(q), hi = ld64(q + 8);
@@ -149,6 +152,7 @@ void Gs::gif_qword(int p, const uint8_t* q) {
 // VIF1
 
 void Gs::vif1_words(const uint8_t* data, size_t bytes) {
+    if (cap) capture_record(1, data, (uint32_t)bytes);
     for (size_t i = 0; i + 4 <= bytes; i += 4) {
         uint32_t w;
         std::memcpy(&w, data + i, 4);
@@ -160,6 +164,7 @@ void Gs::vif1_words(const uint8_t* data, size_t bytes) {
 void Gs::vif_msc(uint32_t addr_bytes) {
     vif_mscal++;
     mscal_addrs[addr_bytes]++;
+    if (addr_bytes != 0xFFFFFFFFu) last_mscal = addr_bytes;
     vif_top = vif_tops;
     vif_itop = vif_itops;
     vif_dbf = !vif_dbf;
@@ -342,6 +347,13 @@ bool Gs::hw_read(uint32_t phys, uint64_t& v) {
 }
 
 bool Gs::hw_write(uint32_t phys, uint64_t v) {
+    // GS privileged registers and GIF/VIF registers (FIFO data is recorded where it lands)
+    if (cap && ((phys & 0xFFFF0000u) == 0x12000000u || (phys >= 0x10003000u && phys < 0x10004000u))) {
+        uint8_t rec[12];
+        std::memcpy(rec, &phys, 4);
+        std::memcpy(rec + 4, &v, 8);
+        capture_record(3, rec, 12);
+    }
     if ((phys & 0xFFFFFF00u) == 0x12000000u) { priv[(phys >> 4) & 0xF] = v; return true; }
     switch (phys) {
         case 0x12001000:   // CSR: 1 clears an event; bit 9 resets the GS
