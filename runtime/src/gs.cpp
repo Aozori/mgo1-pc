@@ -28,6 +28,8 @@ void Gs::event(uint32_t bit) {
 
 void Gs::vblank() {
     if (cap) capture_record(4, nullptr, 0);
+    if (cmd_log && !log_ranged) std::fprintf(cmd_log, "=== vblank %llu: PMODE %llX DISPFB1 %llX DISPLAY1 %llX DISPFB2 %llX DISPLAY2 %llX\n", (unsigned long long)frames_displayed + 1,
+                              (unsigned long long)priv[0], (unsigned long long)priv[7], (unsigned long long)priv[8], (unsigned long long)priv[9], (unsigned long long)priv[10]);
     if (gpu_mode == 2) gs_sync();   // (compare the two renderers every frame)
     csr ^= 1ull << 13;   // FIELD
     frames_displayed++;

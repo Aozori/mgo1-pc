@@ -28,7 +28,12 @@ void gs_gpu_flush_pages(GsGpu& g, uint32_t* vram_out, uint32_t first_page, uint3
 void gs_gpu_upload(GsGpu& g, const uint32_t* vram); // GS memory replaced on the CPU (state load)
 
 struct GsGpuStats {
-    uint64_t segments = 0, prims = 0, tiles = 0, flushes = 0, submits = 0, gpu_ns = 0;
+    uint64_t segments = 0, prims = 0, tiles = 0, flushes = 0, submits = 0, gpu_ns = 0, presents = 0;
     uint64_t snap_segments = 0, excl_prims = 0, excl_self = 0, split_raw = 0, split_war = 0;   // whole-primitive commands
 };
 GsGpuStats gs_gpu_stats(const GsGpu& g);
+
+// Shows the displayed frame (disp: fbp, fbw, psm, dbx, dby, width, height) in the
+// window from GS memory on the GPU, after everything queued. False: not possible
+// (no surface support): draw it with the CPU instead.
+bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch);

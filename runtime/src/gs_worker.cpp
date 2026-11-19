@@ -42,12 +42,33 @@ void Gs::gs_start_worker() {
     const char* env = std::getenv("MGO_GS_THREAD");
     threaded = !(env && env[0] == '0');
     rast_stats = std::getenv("MGO_GS_STATS") != nullptr;
+    if (const char* lg = std::getenv("MGO_CMD_LOG")) cmd_log = std::fopen(lg, "w");
+    if (const char* r = std::getenv("MGO_CMD_LOG_RANGE")) {
+        unsigned lo = 0, hi = 0;
+        if (std::sscanf(r, "%x-%x", &lo, &hi) == 2 && hi > lo) { log_ranged = true; log_lo = lo; log_hi = hi; }
+    }
+    if (const char* wp = std::getenv("MGO_WATCH_PIXEL")) {   // bp:bw:psm:x:y
+        unsigned bp = 0, bw = 0, psm = 0, x = 0, y = 0;
+        if (std::sscanf(wp, "%x:%u:%x:%u:%u", &bp, &bw, &psm, &x, &y) == 5) {
+            std::vector<uint32_t> keep = vram;
+            uint32_t probe = 0;
+            // (the word address of that pixel, found by writing it once)
+            watch_word = -2;
+            std::fill(vram.begin(), vram.end(), 0u);
+            write_pixel(bp, bw, psm, x, y, 0xFFFFFFFFu);
+            for (size_t i = 0; i < vram.size(); i++) if (vram[i]) { probe = (uint32_t)i; break; }
+            vram = keep;
+            watch_word = probe;
+            std::printf("[watch] pixel (%u,%u) of %X/%u/%X is word 0x%05X\n", x, y, bp, bw, psm, probe);
+        }
+    }
     rasters[0] = Raster{};
-    if (const char* g = std::getenv("MGO_GS_GPU"); g && g[0] != '0') {
+    const char* g = std::getenv("MGO_GS_GPU");
+    if (g ? g[0] != '0' : prefer_gpu) {
         std::string info;
         gpu = gs_gpu_create(*this, info);
         if (gpu) {
-            gpu_mode = g[0] == '2' ? 2 : 1;
+            gpu_mode = g && g[0] == '2' ? 2 : 1;
             std::printf("[gs] Vulkan renderer on %s%s\n", info.c_str(), gpu_mode == 2 ? " (compared with the software renderer)" : "");
             if (gpu_mode == 1) { threaded = false; return; }
             gs_gpu_quiet(*gpu);
@@ -147,8 +168,58 @@ void Gs::worker_loop(int k) {
     }
 }
 
+void Gs::log_cmd(const GsCmd& c) const {
+    FILE* f = cmd_log;
+    auto in_range = [&](uint32_t base, uint32_t bw, uint32_t psm, uint32_t w, uint32_t h) {
+        PageSpan s = page_span(base, bw, psm, w, h);
+        uint32_t a = s.first * 32, b = (s.first + s.count) * 32;   // (blocks; ignoring the wrap at 4 MB)
+        return a < log_hi && b > log_lo;
+    };
+    if (log_ranged) {
+        if (c.kind == 5) return;
+        if (c.kind == 3) {
+            uint64_t bb = c.bb, pos = c.pos, rr = c.rr;
+            log_trx_on = (c.dir == 0 || c.dir == 2) &&
+                         in_range((bb >> 32) & 0x3FFF, (bb >> 48) & 0x3F, (bb >> 56) & 0x3F, ((pos >> 32) & 0x7FF) + (rr & 0xFFF), ((pos >> 48) & 0x7FF) + ((rr >> 32) & 0xFFF));
+            if (!log_trx_on) return;
+        } else if (c.kind == 4) {
+            if (!log_trx_on) return;
+        } else {
+            const DrawCtx& d = c.d;
+            bool fb = in_range(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1);
+            bool z = d.zte && d.zwrite && d.zpsm != 0x31 && in_range(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1);
+            if (!fb && !z) return;
+        }
+        std::fprintf(f, "[vb %llu] ", (unsigned long long)frames_displayed);
+    }
+    if (c.kind == 5) { std::fprintf(f, "barrier\n"); return; }
+    if (c.kind == 3) {
+        std::fprintf(f, "trx dir%u bb=%016llX pos=%016llX rr=%016llX\n", c.dir, (unsigned long long)c.bb, (unsigned long long)c.pos, (unsigned long long)c.rr);
+        return;
+    }
+    if (c.kind == 4) { std::fprintf(f, "trx-data %zu bytes\n", c.data.size()); return; }
+    const DrawCtx& d = c.d;
+    static const char* kinds[] = {"pt", "spr", "tri"};
+    std::fprintf(f, "%s%s f=%X/%u/%X msk=%08X sc=(%d,%d)-(%d,%d) z=%X/%X te%u zt%u zw%u", kinds[c.kind], c.excl ? "!" : "", d.fbp, d.fbw, d.psm, d.fbmsk,
+                 d.scax0, d.scay0, d.scax1, d.scay1, d.zbp, d.zpsm, d.zte, d.ztst, d.zwrite);
+    if (d.tme) std::fprintf(f, " t=%X/%u/%X %ux%u w%u%u(%u,%u,%u,%u) tfx%u tcc%u c=%X/%X/%u", d.tbp, d.tbw, d.tpsm, d.tw, d.th, d.wms, d.wmt,
+                            d.minu, d.maxu, d.minv, d.maxv, d.tfx, d.tcc, d.cbp, d.cpsm, d.csa);
+    if (d.abe) std::fprintf(f, " a=%u%u%u%u/%u", d.sa, d.sb, d.sc, d.sd, d.fix);
+    if (d.ate) std::fprintf(f, " at=%u/%u/%u", d.atst, d.aref, d.afail);
+    std::fprintf(f, " of=(%d,%d) fst%u", d.ofx16, d.ofy16, d.fst);
+    int nv = c.kind == 2 ? 3 : c.kind == 1 ? 2 : 1;
+    for (int i = 0; i < nv; i++) {
+        const Vertex& v = c.v[i];
+        std::fprintf(f, " [%.2f,%.2f z%u rgba%u,%u,%u,%u", (v.x - d.ofx16) / 16.0, (v.y - d.ofy16) / 16.0, v.z, v.r, v.g, v.b, v.a);
+        if (d.tme) { if (d.fst) std::fprintf(f, " uv%.2f,%.2f", v.u, v.v); else std::fprintf(f, " stq%g,%g,%g", v.s, v.t, v.q); }
+        std::fprintf(f, "]");
+    }
+    std::fprintf(f, "\n");
+}
+
 void Gs::submit(GsCmd&& c) const {
     Gs& g = const_cast<Gs&>(*this);
+    if (cmd_log) log_cmd(c);
     if (gpu) {
         gs_gpu_push(*gpu, c);
         if (gpu_mode == 1) return;
@@ -361,7 +432,7 @@ void Gs::trx_start(uint32_t dir) {
             span_mark(ds, own, true);
             span_mark(ss, 0, false);
             if (dir == 0) {
-                trx_left_bytes = ((uint64_t)w * h * bits_per_pixel(dpsm) / 8 + 15) & ~15ull;
+                trx_left_bytes = ((uint64_t)w * h * trx_bits_per_pixel(dpsm) / 8 + 15) & ~15ull;
                 trx_span = ds; trx_owner = own;
             }
         }
@@ -424,6 +495,8 @@ void Gs::exec(GsCmd& c, Raster& rs) {
 }
 
 void Gs::exec_cmd(GsCmd& c, Raster& rs) {
+    cmd_count++;
+    cur_cmd = &c;
     switch (c.kind) {
         case 0: draw_point(c.d, rs, c.v[0]); break;
         case 1: draw_sprite(c.d, rs, c.v[0], c.v[1]); break;

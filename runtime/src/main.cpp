@@ -167,6 +167,7 @@ int main(int argc, char** argv) {
     Devices dev(emu);
     emu.dev = &dev;
     emu.mem.devices = &dev;
+    Gs::prefer_gpu = use_window;   // (the live window draws with Vulkan when it can; MGO_GS_GPU=0 forces software)
     Gs gs(emu);
     emu.gs = &gs;
     Hle hle;
@@ -218,6 +219,7 @@ int main(int argc, char** argv) {
     if (use_window) {
         window.reset(new Window);
         if (!window->open("mgo1-run", 960, 720)) { std::fprintf(stderr, "cannot open the window\n"); return 1; }
+        if (gs.gpu_mode == 1) window->set_gpu_present([&gs](void* hwnd, int w, int h) { return gs.present_gpu(hwnd, w, h); });
         if (!max_steps_given) max_steps = UINT64_MAX;   // run until the window is closed
         std::printf("window: arrows = D-pad, I/J/K/L = triangle/square/cross/circle, Enter = START, Backspace = SELECT,\n"
                     "        Q/E = L1/R1, 1/3 = L2/R2, Z/C = L3/R3, hold Tab = fast, F12 = screenshot (disc/shots/)\n");
@@ -365,9 +367,9 @@ int main(int argc, char** argv) {
     if (gs.rast_stats) gs.print_rast_stats();
     if (gs.gpu) {
         GsGpuStats st = gs_gpu_stats(*gs.gpu);
-        std::printf("  Vulkan: %llu segments, %llu primitives, %llu tile passes, %llu submits, %.1f ms GPU time",
+        std::printf("  Vulkan: %llu segments, %llu primitives, %llu tile passes, %llu submits, %llu frames presented, %.1f ms GPU time",
                     (unsigned long long)st.segments, (unsigned long long)st.prims, (unsigned long long)st.tiles, (unsigned long long)st.submits,
-                    st.gpu_ns / 1e6);
+                    (unsigned long long)st.presents, st.gpu_ns / 1e6);
         std::printf("; whole-primitive: %llu (%llu reading own output), %llu snapshot segments, splits %llu read-after-write %llu write-after-read",
                     (unsigned long long)st.excl_prims, (unsigned long long)st.excl_self, (unsigned long long)st.snap_segments,
                     (unsigned long long)st.split_raw, (unsigned long long)st.split_war);

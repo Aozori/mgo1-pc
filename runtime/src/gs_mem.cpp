@@ -144,7 +144,31 @@ uint32_t Gs::read_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint
     }
 }
 
+void Gs::watch_hit(uint32_t word, uint32_t v) const {
+    std::printf("[watch] cmd #%llu writes word 0x%05X = 0x%08X (before 0x%08X)", (unsigned long long)cmd_count, word, v, vram[word]);
+    if (cur_cmd && cur_cmd->kind <= 2) {
+        const DrawCtx& d = cur_cmd->d;
+        std::printf(": %s f=%X/%u/%X z=%X/%X zt%u zw%u te%u t=%X/%X at=%u/%u/%u v0=(%.1f,%.1f z%u)", cur_cmd->kind == 1 ? "spr" : cur_cmd->kind == 2 ? "tri" : "pt",
+                    d.fbp, d.fbw, d.psm, d.zbp, d.zpsm, d.ztst, d.zwrite, d.tme, d.tbp, d.tpsm, d.atst, d.aref, d.afail,
+                    (cur_cmd->v[0].x - d.ofx16) / 16.0, (cur_cmd->v[0].y - d.ofy16) / 16.0, cur_cmd->v[0].z);
+    } else if (cur_cmd) {
+        std::printf(": kind %u", cur_cmd->kind);
+    }
+    std::printf("\n");
+}
+
 void Gs::write_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t v) {
+    if (watch_word >= 0) {
+        uint32_t w;
+        switch (psm) {
+            case PSMCT16: case PSMZ16: w = addr16(bp, bw, x, y, false) >> 1; break;
+            case PSMCT16S: case PSMZ16S: w = addr16(bp, bw, x, y, true) >> 1; break;
+            case PSMT8: w = addr8(bp, bw, x, y) >> 2; break;
+            case PSMT4: w = addr4(bp, bw, x, y) >> 3; break;
+            default: w = addr32(bp, bw, x, y); break;
+        }
+        if ((int64_t)w == watch_word) watch_hit(w, v);
+    }
     uint8_t* bytes = (uint8_t*)vram.data();
     uint16_t* halves = (uint16_t*)vram.data();
     switch (psm) {
@@ -193,7 +217,7 @@ void Gs::trx_start_exec(uint32_t dir, uint64_t bb, uint64_t pos, uint64_t rr, Ra
 void Gs::trx_qword(const uint8_t* q, size_t n, Raster& rs) {
     Trx& t = trx_of(rs);
     if (!t.active || !n) return;
-    const uint32_t bpp = bits_per_pixel(t.psm);
+    const uint32_t bpp = trx_bits_per_pixel(t.psm);
     t.pend.insert(t.pend.end(), q, q + n);
     const uint8_t* p = t.pend.data();
     const size_t bits = t.pend.size() * 8;
@@ -356,6 +380,8 @@ uint32_t Gs::sample_texture(const DrawCtx& d, float u, float v) const {
 
 void Gs::put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
     if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return;
+    bool write_fb = true, write_z = d.zte && d.zwrite;
+    uint32_t msk = d.fbmsk;
     if (d.ate) {   // alpha test
         bool pass = true;
         switch (d.atst) {
@@ -368,7 +394,18 @@ void Gs::put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint3
             case 6: pass = a > d.aref; break;
             case 7: pass = a != d.aref; break;
         }
-        if (!pass && d.afail != 1 && d.afail != 3) return;   // KEEP / ZB_ONLY: no colour write
+        // AFAIL picks what a failing pixel still writes: 0 KEEP nothing, 1 FB_ONLY
+        // the frame (no depth), 2 ZB_ONLY depth only, 3 RGB_ONLY the frame's colour
+        // (not its alpha; 32-bit frames only, else as FB_ONLY), no depth. Games use
+        // ATST = NEVER + FB_ONLY to draw without touching the depth buffer.
+        if (!pass) {
+            switch (d.afail) {
+                case 0: return;
+                case 1: write_z = false; break;
+                case 2: write_fb = false; break;
+                default: write_z = false; if (!d.fb16) msk |= 0xFF000000u; break;
+            }
+        }
     }
     // Depth test (TEST.ZTE / ZTST) against ZBUF (ZBP, PSM Z32/Z24/Z16/Z16S, ZMSK).
     uint32_t z = std::min(rs.z, d.zmax);
@@ -378,6 +415,11 @@ void Gs::put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint3
             uint32_t zd = read_pixel(d.zbp, d.fbw, d.zpsm, (uint32_t)x, (uint32_t)y);
             if (d.ztst == 2 ? z < zd : z <= zd) return;
         }
+    }
+    if (!write_fb) {   // (ZB_ONLY)
+        if (write_z) write_pixel(d.zbp, d.fbw, d.zpsm, (uint32_t)x, (uint32_t)y, z);
+        rs.pixels++;
+        return;
     }
     uint32_t dst = read_pixel(d.fbp, d.fbw, d.psm, (uint32_t)x, (uint32_t)y);
     if (d.fb16) dst = c16to32(dst);
@@ -394,10 +436,10 @@ void Gs::put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint3
         r = out[0]; g = out[1]; b = out[2];
     }
     uint32_t col = r | (g << 8) | (b << 16) | (std::min(a, 255u) << 24);
-    col = (col & ~d.fbmsk) | (dst & d.fbmsk);
+    col = (col & ~msk) | (dst & msk);
     if (d.fb16) col = c32to16(col);
     write_pixel(d.fbp, d.fbw, d.psm, (uint32_t)x, (uint32_t)y, col);
-    if (d.zte && d.zwrite) write_pixel(d.zbp, d.fbw, d.zpsm, (uint32_t)x, (uint32_t)y, z);
+    if (write_z) write_pixel(d.zbp, d.fbw, d.zpsm, (uint32_t)x, (uint32_t)y, z);
     rs.pixels++;
 }
 
@@ -437,7 +479,7 @@ int Gs::pick_shade(const DrawCtx& d, Raster& rs) const {
     bool fb32 = d.psm == PSMCT32 || d.psm == PSMCT24;
     bool zused = d.zte && (d.ztst >= 2 || d.zwrite);
     bool z32 = d.zpsm == PSMZ32 || d.zpsm == PSMZ24;
-    if (!fb32 || (zused && !z32)) return -1;
+    if (!fb32 || (zused && !z32) || watch_word >= 0) return -1;
     if (!d.tme) return TK_NONE;
     bool clut32 = d.cpsm == PSMCT32 || d.cpsm == PSMCT24;
     switch (d.tpsm) {
@@ -515,6 +557,8 @@ template <int TK>
         }
     }
     // ---- put_pixel, CT32/CT24 frame and Z32/Z24 depth ----
+    bool write_fb = true, write_z = d.zte && d.zwrite;
+    uint32_t msk = d.fbmsk;
     if (d.ate) {
         bool pass = true;
         switch (d.atst) {
@@ -527,7 +571,26 @@ template <int TK>
             case 6: pass = A > d.aref; break;
             case 7: pass = A != d.aref; break;
         }
-        if (!pass && d.afail != 1 && d.afail != 3) return;
+        // AFAIL picks what a failing pixel still writes: 0 KEEP nothing, 1 FB_ONLY
+        // the frame (no depth), 2 ZB_ONLY depth only, 3 RGB_ONLY the frame's colour
+        // (not its alpha; 32-bit frames only, else as FB_ONLY), no depth. Games use
+        // ATST = NEVER + FB_ONLY to draw without touching the depth buffer.
+        if (!pass) {
+            switch (d.afail) {
+                case 0: return;
+                case 1: write_z = false; break;
+                case 2: write_fb = false; break;
+                default: write_z = false; if (!false) msk |= 0xFF000000u; break;
+            }
+        }
+    }
+    if (!write_fb) {   // (ZB_ONLY)
+        if (write_z) {
+            if (z24) vram[za] = (vram[za] & 0xFF000000u) | (z & 0xFFFFFF);
+            else vram[za] = z;
+        }
+        rs.pixels++;
+        return;
     }
     uint32_t dst = f24 ? vram[fa] & 0xFFFFFF : vram[fa];
     if (d.abe) {
@@ -543,10 +606,10 @@ template <int TK>
         R = out[0]; G = out[1]; B = out[2];
     }
     uint32_t col = R | (G << 8) | (B << 16) | (std::min(A, 255u) << 24);
-    col = (col & ~d.fbmsk) | (dst & d.fbmsk);
+    col = (col & ~msk) | (dst & msk);
     if (f24) vram[fa] = (vram[fa] & 0xFF000000u) | (col & 0xFFFFFF);
     else vram[fa] = col;
-    if (d.zte && d.zwrite) {
+    if (write_z) {
         if (z24) vram[za] = (vram[za] & 0xFF000000u) | (z & 0xFFFFFF);
         else vram[za] = z;
     }
@@ -727,6 +790,19 @@ bool write_png(const std::string& path, uint32_t w, uint32_t h, const std::vecto
 
 // The frame the display circuits show: read circuit 1 (or 2) through DISPFB/DISPLAY.
 // The displayed frame (DISPFB/DISPLAY of the enabled read circuit) as 0x00BBGGRR pixels.
+bool Gs::present_gpu(void* hwnd, int cw, int ch) const {
+    if (gpu_mode != 1) return false;
+    bool en1 = priv[0] & 1;   // (the same read circuit and area as display_frame)
+    uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];
+    uint32_t fbw = (dispfb >> 9) & 0x3F;
+    uint32_t magh = ((display >> 23) & 0xF) + 1, dw = ((display >> 32) & 0xFFF) + 1, dh = ((display >> 44) & 0x7FF) + 1;
+    uint32_t disp[7] = {(uint32_t)(dispfb & 0x1FF) * 32, fbw, (uint32_t)(dispfb >> 15) & 0x1F, (uint32_t)(dispfb >> 32) & 0x7FF,
+                        (uint32_t)(dispfb >> 43) & 0x7FF, std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640)),
+                        std::max(1u, std::min(dh, 1024u))};
+    flush_stage();
+    return gs_gpu_present(*gpu, hwnd, disp, cw, ch);
+}
+
 void Gs::display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const {
     bool en1 = priv[0] & 1;
     uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];

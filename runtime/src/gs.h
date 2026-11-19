@@ -54,6 +54,7 @@ struct Gs {
     // Vulkan renderer (gs_gpu.cpp): MGO_GS_GPU=1 draws on the GPU, 2 draws with both and compares.
     GsGpu* gpu = nullptr;
     int gpu_mode = 0;
+    static inline bool prefer_gpu = false;   // without MGO_GS_GPU: use Vulkan when available (set for the live window)
     uint64_t gpu_syncs = 0, gpu_diff_words = 0, gpu_diff_syncs = 0;   // (mode 2)
     friend struct ::GsGpu;
 
@@ -162,11 +163,25 @@ struct Gs {
     // is `trx`), and the cached DrawCtx is decoded again.
     void state_loaded();
     bool rast_stats = false;              // MGO_GS_STATS=1: time the drawing workers spend per draw mode (report)
+    FILE* cmd_log = nullptr;              // MGO_CMD_LOG=file: every drawing command, one line each (debugging)
+    // MGO_WATCH_PIXEL=bp:bw:psm:x:y (hex bp/psm): report every write to that pixel's 32-bit word
+    // (single-threaded software drawing: MGO_GS_THREAD=0).
+    int64_t watch_word = -1;
+    uint64_t cmd_count = 0;
+    const GsCmd* cur_cmd = nullptr;
+    void watch_hit(uint32_t word, uint32_t v) const;
+    void log_cmd(const GsCmd& c) const;
+    // MGO_CMD_LOG_RANGE=lo-hi (blocks, hex): only commands that write there (uploads,
+    // copies, frame writes, depth writes other than Z24), each line with its VBlank.
+    bool log_ranged = false;
+    uint32_t log_lo = 0, log_hi = 0x4000;
+    mutable bool log_trx_on = true;
     void print_rast_stats() const;
     void submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c);
     void trx_data(const uint8_t* q);      // IMAGE qword from the GIF (staged, then queued)
     bool threaded = false;
     bool screenshot(const std::string& path) const;   // the displayed frame as PNG
+    bool present_gpu(void* hwnd, int cw, int ch) const;   // Vulkan mode: show the displayed frame from the GPU (false: use display_frame)
     void display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;   // displayed frame, 0x00BBGGRR
     bool vram_png(const std::string& path) const;     // all of VRAM as a 1024x1024 CT32 PNG
     uint64_t local_copies = 0, trx_pixels = 0, pixels_drawn = 0, sprites_drawn = 0, triangles_drawn = 0;
