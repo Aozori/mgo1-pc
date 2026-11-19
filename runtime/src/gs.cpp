@@ -28,6 +28,7 @@ void Gs::event(uint32_t bit) {
 
 void Gs::vblank() {
     if (cap) capture_record(4, nullptr, 0);
+    if (gpu_mode == 2) gs_sync();   // (compare the two renderers every frame)
     csr ^= 1ull << 13;   // FIELD
     frames_displayed++;
     if (shot_every && !shot_dir.empty() && frames_displayed % shot_every == 0) {

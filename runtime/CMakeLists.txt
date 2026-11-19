@@ -22,6 +22,8 @@ add_executable(mgo1-run
   src/gs_vif0.cpp
   src/gs_capture.cpp
   src/gs_worker.cpp
+  src/gs_gpu.cpp
+  ${CMAKE_CURRENT_BINARY_DIR}/gs_raster.spv.h
   src/savestate.cpp
   src/profiler.cpp
   src/vu1.cpp
@@ -33,7 +35,16 @@ add_executable(mgo1-run
   src/netcnf.cpp
   src/window.cpp
 )
-target_include_directories(mgo1-run PRIVATE src)
+target_include_directories(mgo1-run PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../toolchain/vulkan-headers/Vulkan-Headers-1.4.363/include)
+
+# Compute shaders: GLSL -> SPIR-V as a C array (glslang from toolchain/).
+set(GLSLANG ${CMAKE_CURRENT_SOURCE_DIR}/../toolchain/glslang/bin/glslang.exe)
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gs_raster.spv.h
+  COMMAND ${GLSLANG} -V --target-env vulkan1.1 --vn gs_raster_spv -o ${CMAKE_CURRENT_BINARY_DIR}/gs_raster.spv.h ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs_raster.comp
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs_raster.comp
+  COMMENT "Compiling gs_raster.comp")
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Static runtime so the exe runs without the toolchain's DLLs on PATH.
 target_link_options(mgo1-run PRIVATE -static)

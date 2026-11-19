@@ -124,6 +124,7 @@ int gs_replay(Gs& g, const std::string& path, const std::string& out_dir) {
         return 1;
     }
     state_io(g, r);
+    g.state_loaded();
     if (const char* dump = std::getenv("MGO_DUMP_VU1")) {   // debugging: VU1 code + data at the capture start
         if (FILE* o = std::fopen(dump, "wb")) {
             std::fwrite(g.vu1_code.data(), 1, g.vu1_code.size(), o);

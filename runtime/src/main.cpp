@@ -44,6 +44,7 @@
 #include "devices.h"
 #include "gs.h"
 #include "vu_jit.h"
+#include "gs_gpu.h"
 #include "hle.h"
 #include "profiler.h"
 #include "savestate.h"
@@ -309,7 +310,7 @@ int main(int argc, char** argv) {
             else ee_run(emu, std::min<uint64_t>(16 - (emu.steps & 15), max_steps - emu.steps));
             // 1 EE cycle per executed instruction; advance devices in small batches.
             const bool tick = emu.steps != before && (emu.steps & 15) == 0;
-            if (tick) dev.advance(16);
+            if (tick) { dev.advance(16); gs.gs_publish(); }
             if (watch_mem) {
                 uint32_t v = emu.mem.read32(watch_mem);
                 if (v != watch_val) {
@@ -362,6 +363,18 @@ int main(int argc, char** argv) {
                                  gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds,
                                  (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits);
     if (gs.rast_stats) gs.print_rast_stats();
+    if (gs.gpu) {
+        GsGpuStats st = gs_gpu_stats(*gs.gpu);
+        std::printf("  Vulkan: %llu segments, %llu primitives, %llu tile passes, %llu submits, %.1f ms GPU time",
+                    (unsigned long long)st.segments, (unsigned long long)st.prims, (unsigned long long)st.tiles, (unsigned long long)st.submits,
+                    st.gpu_ns / 1e6);
+        std::printf("; whole-primitive: %llu (%llu reading own output), %llu snapshot segments, splits %llu read-after-write %llu write-after-read",
+                    (unsigned long long)st.excl_prims, (unsigned long long)st.excl_self, (unsigned long long)st.snap_segments,
+                    (unsigned long long)st.split_raw, (unsigned long long)st.split_war);
+        if (gs.gpu_mode == 2) std::printf("; compared %llu syncs, %llu differed (%llu words in all)",
+                                         (unsigned long long)gs.gpu_syncs, (unsigned long long)gs.gpu_diff_syncs, (unsigned long long)gs.gpu_diff_words);
+        std::printf("\n");
+    }
     std::printf("  GS register writes:");
     for (size_t r = 0; r < gs.gs_writes.size(); r++) if (gs.gs_writes[r]) std::printf(" %02zX:%llu", r, (unsigned long long)gs.gs_writes[r]);
     std::printf("\nVIF1: %llu unpacked qwords, %llu MPG bytes, %llu DIRECT qwords, %llu MSCAL; commands:",

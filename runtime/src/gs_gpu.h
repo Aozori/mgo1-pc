@@ -1,0 +1,34 @@
+// Vulkan GS renderer: GS local memory lives in a GPU buffer and primitives are
+// rasterized by a compute shader (shaders/gs_raster.comp), one workgroup per 8x8
+// tile. It consumes the same command stream as the drawing workers (gs_worker.cpp):
+// the CPU bins each segment between hazard barriers into tiles, in command order,
+// so every pixel sees its primitives in order. Whole-primitive commands (that read
+// pages they write) read their texture/CLUT/copy source from a snapshot taken
+// first. gs_sync() runs the queued work and copies GS memory back to Gs::vram for
+// everything that reads it on the CPU (display, screenshots, savestates).
+//
+// MGO_GS_GPU=1 draws on the GPU; MGO_GS_GPU=2 draws with both and reports at every
+// sync how many pixels differ (the GPU's float math isn't bit-identical).
+// Vulkan is loaded at run time (vulkan-1.dll): without a driver the software
+// renderer is used.
+#pragma once
+#include <cstdint>
+#include <string>
+
+#include "gs.h"
+
+struct GsGpu;
+
+GsGpu* gs_gpu_create(Gs& gs, std::string& info);   // nullptr (and the reason in info) if unavailable
+void gs_gpu_free(GsGpu* g);
+void gs_gpu_push(GsGpu& g, const Gs::GsCmd& c);     // next command (kind 5 = barrier)
+void gs_gpu_quiet(GsGpu& g);                        // don't count primitives (the software renderer does)
+void gs_gpu_flush(GsGpu& g, uint32_t* vram_out);    // run everything queued; GS memory -> vram_out (4 MB) if not null
+void gs_gpu_flush_pages(GsGpu& g, uint32_t* vram_out, uint32_t first_page, uint32_t pages);   // same, only those 8 KB pages
+void gs_gpu_upload(GsGpu& g, const uint32_t* vram); // GS memory replaced on the CPU (state load)
+
+struct GsGpuStats {
+    uint64_t segments = 0, prims = 0, tiles = 0, flushes = 0, submits = 0, gpu_ns = 0;
+    uint64_t snap_segments = 0, excl_prims = 0, excl_self = 0, split_raw = 0, split_war = 0;   // whole-primitive commands
+};
+GsGpuStats gs_gpu_stats(const GsGpu& g);

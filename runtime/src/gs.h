@@ -45,10 +45,17 @@ struct GifPath {
     bool q_half = false;
 };
 
+struct GsGpu;
+
 struct Gs {
     Emu& emu;
     explicit Gs(Emu& e);
-    ~Gs() { gs_stop_worker(); }
+    ~Gs();
+    // Vulkan renderer (gs_gpu.cpp): MGO_GS_GPU=1 draws on the GPU, 2 draws with both and compares.
+    GsGpu* gpu = nullptr;
+    int gpu_mode = 0;
+    uint64_t gpu_syncs = 0, gpu_diff_words = 0, gpu_diff_syncs = 0;   // (mode 2)
+    friend struct ::GsGpu;
 
     // --- GS ---
     std::array<uint64_t, 0x64> reg{};   // general registers (A+D addresses)
@@ -65,6 +72,8 @@ struct Gs {
     // --- local memory, transfers, rasterizer (gs_mem.cpp) ---
     std::vector<uint32_t> vram = std::vector<uint32_t>(1024 * 1024, 0);   // 4 MB
     uint32_t read_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y) const;
+    static uint32_t block_of(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y);   // 256-byte block (0..16383) of a pixel
+    static uint32_t column_of(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y);  // 64-byte column (0..65535)
     void write_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t v);
     struct Trx {
         bool active = false;
@@ -103,10 +112,22 @@ struct Gs {
         uint32_t zbp, zpsm, zmax; bool zwrite;
         bool abe; uint32_t sa, sb, sc, sd, fix;
         bool tme, fst; uint32_t tbp, tbw, tpsm, tw, th, wms, wmt, cbp, cpsm, csa, tfx, tcc; bool four; uint64_t texa;
+        uint32_t minu, maxu, minv, maxv;   // CLAMP region (REGION_CLAMP bounds; REGION_REPEAT mask / fixed bits)
         uint32_t prim; int ofx16, ofy16; bool gouraud; float twf, thf;   // PRIM, XYOFFSET (12.4), texture size for STQ
         uint32_t dbg_path, dbg_prog; uint64_t dbg_run;                   // where the primitive came from (traces)
     };
     DrawCtx draw_ctx() const;
+    // Texel coordinate by CLAMP wrap mode: 0 repeat, 1 clamp, 2 region clamp to
+    // [mn, mx], 3 region repeat (c & mn) | mx (games use it to pick bytes/columns,
+    // e.g. reading one channel of the frame buffer through an 8-bit view).
+    static uint32_t wrap_tex(int c, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx) {
+        switch (mode) {
+            case 0: return (uint32_t)c & (size - 1);
+            case 1: return (uint32_t)(c < 0 ? 0 : c > (int)size - 1 ? (int)size - 1 : c);
+            case 2: return (uint32_t)(c < (int)mn ? (int)mn : c > (int)mx ? (int)mx : c);
+            default: return (((uint32_t)c & mn) | mx) & 1023;
+        }
+    }
     // draw_ctx() of the last primitive, kept until a register other than vertex data is written.
     DrawCtx dctx_cache{};
     bool dctx_dirty = true;
@@ -115,9 +136,11 @@ struct Gs {
     void shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v);
     // Specialised shade + put_pixel for the common layouts (CT32/CT24 frame, Z32/Z24
     // depth) per texture kind, picked once per primitive; same results as shade().
-    using ShadeFn = void (Gs::*)(const DrawCtx&, Raster&, int, int, float, float, float, float, float, float);
-    ShadeFn pick_shade(const DrawCtx& d, Raster& rs) const;
+    // pick_shade: the specialised kind for this primitive, or -1 for shade(); the
+    // pixel loops are instantiated per kind (dispatch_shade) so it inlines.
+    int pick_shade(const DrawCtx& d, Raster& rs) const;
     template <int TK> void shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v);
+    template <class Body> void dispatch_shade(const DrawCtx& d, Raster& rs, int kind, Body&& body);
     void put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a);
     void draw_point(const DrawCtx& d, Raster& rs, const Vertex& v);
     void draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b);
@@ -134,9 +157,10 @@ struct Gs {
         std::vector<uint8_t> data;        // IMAGE qwords
     };
     void gs_sync() const;                 // wait until every queued command has run (before reading VRAM)
+    void gs_publish() const;              // hand queued commands to the workers now
     // After loading a state: any open transfer continues on one worker (its cursor
     // is `trx`), and the cached DrawCtx is decoded again.
-    void state_loaded() { trx_banded = false; dctx_dirty = true; }
+    void state_loaded();
     bool rast_stats = false;              // MGO_GS_STATS=1: time the drawing workers spend per draw mode (report)
     void print_rast_stats() const;
     void submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c);
@@ -249,6 +273,7 @@ struct Gs {
     mutable uint32_t trx_owner = 0;
     mutable bool trx_banded = false;                // IMAGE data goes to every worker (each writes its rows)
     mutable uint64_t tail_seen = 0;                 // a recent min_tail() (producer side)
+    mutable uint64_t head_local = 0;                // next ring slot (producer side); `head` is what workers see
     static PageSpan page_span(uint32_t base_block, uint32_t bw, uint32_t psm, uint32_t xmax, uint32_t ymax);
     void hazard_reset() const;
     void barrier() const;

@@ -19,6 +19,7 @@
 
 #include "gs.h"
 #include "gs_psm.h"
+#include "gs_gpu.h"
 
 namespace {
 const uint8_t blockTable32[4][8] = {
@@ -105,6 +106,26 @@ inline uint32_t c32to16(uint32_t c) {
     return ((c >> 3) & 0x1F) | (((c >> 11) & 0x1F) << 5) | (((c >> 19) & 0x1F) << 10) | ((c >> 31) << 15);
 }
 }  // namespace
+
+uint32_t Gs::column_of(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y) {
+    switch (psm) {
+        case PSMCT16: case PSMZ16: return addr16(bp, bw, x, y, false) >> 5;
+        case PSMCT16S: case PSMZ16S: return addr16(bp, bw, x, y, true) >> 5;
+        case PSMT8: return addr8(bp, bw, x, y) >> 6;
+        case PSMT4: return addr4(bp, bw, x, y) >> 7;
+        default: return addr32(bp, bw, x, y) >> 4;
+    }
+}
+
+uint32_t Gs::block_of(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y) {
+    switch (psm) {
+        case PSMCT16: case PSMZ16: return addr16(bp, bw, x, y, false) >> 7;
+        case PSMCT16S: case PSMZ16S: return addr16(bp, bw, x, y, true) >> 7;
+        case PSMT8: return addr8(bp, bw, x, y) >> 8;
+        case PSMT4: return addr4(bp, bw, x, y) >> 9;
+        default: return addr32(bp, bw, x, y) >> 6;
+    }
+}
 
 uint32_t Gs::read_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y) const {
     uint8_t* bytes = (uint8_t*)vram.data();
@@ -295,6 +316,7 @@ Gs::DrawCtx Gs::draw_ctx() const {
     d.four = d.tpsm == PSMT4 || d.tpsm == PSMT4HL || d.tpsm == PSMT4HH;
     uint64_t clamp = reg[c ? 0x09 : 0x08];
     d.wms = clamp & 3; d.wmt = (clamp >> 2) & 3;
+    d.minu = (clamp >> 4) & 0x3FF; d.maxu = (clamp >> 14) & 0x3FF; d.minv = (clamp >> 24) & 0x3FF; d.maxv = (clamp >> 34) & 0x3FF;
     d.texa = reg[0x3B];
     d.prim = prim;
     uint64_t of = reg[c ? 0x19 : 0x18];
@@ -306,11 +328,7 @@ Gs::DrawCtx Gs::draw_ctx() const {
 
 uint32_t Gs::sample_texture(const DrawCtx& d, float u, float v) const {
     int iu = (int)std::floor(u), iv = (int)std::floor(v);
-    auto wrap = [](int c, uint32_t size, uint32_t mode) -> uint32_t {
-        if (mode == 1 || mode == 3) return (uint32_t)std::min(std::max(c, 0), (int)size - 1);   // clamp (region clamp approximated)
-        return (uint32_t)c & (size - 1);
-    };
-    uint32_t x = wrap(iu, d.tw, d.wms), y = wrap(iv, d.th, d.wmt);
+    uint32_t x = wrap_tex(iu, d.tw, d.wms, d.minu, d.maxu), y = wrap_tex(iv, d.th, d.wmt, d.minv, d.maxv);
     uint32_t t = read_pixel(d.tbp, d.tbw, d.tpsm, x, y);
     auto expand16 = [&](uint32_t c) {
         uint32_t o = c16to32(c) & 0xFFFFFF;
@@ -408,10 +426,6 @@ void Gs::shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, flo
 namespace {
 enum TexKind { TK_NONE, TK_GENERIC, TK_CT32, TK_CT24, TK_T8, TK_T4 };
 inline uint32_t addr32_off(uint32_t bw, uint32_t x, uint32_t y) { return addr32(0, bw, x, y); }   // + bp * 64, mod 4 MB
-inline uint32_t wrap_coord(int c, uint32_t size, uint32_t mode) {
-    if (mode == 1 || mode == 3) return (uint32_t)std::min(std::max(c, 0), (int)size - 1);
-    return (uint32_t)c & (size - 1);
-}
 inline uint32_t clut8_index(uint32_t idx, uint32_t& cx, uint32_t& cy) {
     uint32_t i = (idx & 0xE7) | ((idx & 0x08) << 1) | ((idx & 0x10) >> 1);
     cx = i & 15; cy = i >> 4;
@@ -419,17 +433,17 @@ inline uint32_t clut8_index(uint32_t idx, uint32_t& cx, uint32_t& cy) {
 }
 }  // namespace
 
-Gs::ShadeFn Gs::pick_shade(const DrawCtx& d, Raster& rs) const {
+int Gs::pick_shade(const DrawCtx& d, Raster& rs) const {
     bool fb32 = d.psm == PSMCT32 || d.psm == PSMCT24;
     bool zused = d.zte && (d.ztst >= 2 || d.zwrite);
     bool z32 = d.zpsm == PSMZ32 || d.zpsm == PSMZ24;
-    if (!fb32 || (zused && !z32)) return &Gs::shade;
-    if (!d.tme) return &Gs::shade_fast<TK_NONE>;
+    if (!fb32 || (zused && !z32)) return -1;
+    if (!d.tme) return TK_NONE;
     bool clut32 = d.cpsm == PSMCT32 || d.cpsm == PSMCT24;
     switch (d.tpsm) {
-        case PSMCT32: return &Gs::shade_fast<TK_CT32>;
-        case PSMCT24: return &Gs::shade_fast<TK_CT24>;
-        case PSMT8: if (clut32) return &Gs::shade_fast<TK_T8>; break;
+        case PSMCT32: return TK_CT32;
+        case PSMCT24: return TK_CT24;
+        case PSMT8: if (clut32) return TK_T8; break;
         case PSMT4:
             if (clut32) {
                 // The CLUT is read once, so it must not be in pages this primitive writes.
@@ -448,16 +462,16 @@ Gs::ShadeFn Gs::pick_shade(const DrawCtx& d, Raster& rs) const {
                     uint32_t cx = (idx & 7) + (d.csa & 1) * 8, cy = ((idx >> 3) & 1) + ((d.csa >> 1) & 7) * 2;
                     rs.pal[idx] = vram[(d.cbp * 64 + addr32_off(1, cx, cy)) & 0xFFFFF];
                 }
-                return &Gs::shade_fast<TK_T4>;
+                return TK_T4;
             }
             break;
         default: break;
     }
-    return &Gs::shade_fast<TK_GENERIC>;
+    return TK_GENERIC;
 }
 
 template <int TK>
-void Gs::shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v) {
+[[gnu::always_inline]] inline void Gs::shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v) {
     // Scissor and depth test first: a pixel that fails either is dropped with no
     // effect whatever the texture and alpha test say, so it needn't be textured.
     if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return;
@@ -478,7 +492,7 @@ void Gs::shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g
         if (TK == TK_GENERIC) {
             t = sample_texture(d, u, v);
         } else {
-            uint32_t tx = wrap_coord((int)std::floor(u), d.tw, d.wms), ty = wrap_coord((int)std::floor(v), d.th, d.wmt);
+            uint32_t tx = wrap_tex((int)std::floor(u), d.tw, d.wms, d.minu, d.maxu), ty = wrap_tex((int)std::floor(v), d.th, d.wmt, d.minv, d.maxv);
             const uint8_t* bytes = (const uint8_t*)vram.data();
             if (TK == TK_CT32) {
                 t = vram[addr32(d.tbp, d.tbw, tx, ty)];
@@ -539,6 +553,23 @@ void Gs::shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g
     rs.pixels++;
 }
 
+
+template <class Body>
+void Gs::dispatch_shade(const DrawCtx& d, Raster& rs, int kind, Body&& body) {
+#define MGO_SHADE_CASE(K) \
+    case K: body([&](int x, int y, float r, float g, float b, float a, float u, float v) { shade_fast<K>(d, rs, x, y, r, g, b, a, u, v); }); break;
+    switch (kind) {
+        MGO_SHADE_CASE(TK_NONE)
+        MGO_SHADE_CASE(TK_GENERIC)
+        MGO_SHADE_CASE(TK_CT32)
+        MGO_SHADE_CASE(TK_CT24)
+        MGO_SHADE_CASE(TK_T8)
+        MGO_SHADE_CASE(TK_T4)
+        default: body([&](int x, int y, float r, float g, float b, float a, float u, float v) { shade(d, rs, x, y, r, g, b, a, u, v); }); break;
+    }
+#undef MGO_SHADE_CASE
+}
+
 void Gs::tex_coords(const DrawCtx& d, const Vertex& v, float& u, float& t) const {
     if (d.fst) { u = v.u; t = v.v; return; }   // FST: UV
     float q = v.q != 0.0f ? v.q : 1.0f;
@@ -551,8 +582,7 @@ void Gs::draw_point(const DrawCtx& d, Raster& rs, const Vertex& v) {
     float u, t;
     tex_coords(d, v, u, t);
     rs.z = v.z;
-    ShadeFn sh = pick_shade(d, rs);
-    (this->*sh)(d, rs, x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t);
+    dispatch_shade(d, rs, pick_shade(d, rs), [&](auto sh) { sh(x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t); });
 }
 
 void Gs::draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b) {
@@ -573,16 +603,17 @@ void Gs::draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex
     px0 = std::max(px0, d.scax0); py0 = std::max(py0, d.scay0); px1 = std::min(px1, d.scax1 + 1); py1 = std::min(py1, d.scay1 + 1);   // (scissor)
     float dx = (float)(x1 - x0) / 16.0f, dy = (float)(y1 - y0) / 16.0f;
     if (px0 >= px1 || py0 >= py1) return;
-    ShadeFn sh = pick_shade(d, rs);
-    for (int y = py0; y < py1; y++) {
-        if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
-        float fy = dy > 0 ? ((float)y - y0 / 16.0f) / dy : 0.0f;
-        for (int x = px0; x < px1; x++) {
-            float fx = dx > 0 ? ((float)x - x0 / 16.0f) / dx : 0.0f;
-            rs.z = b.z;
-            (this->*sh)(d, rs, x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
+    dispatch_shade(d, rs, pick_shade(d, rs), [&](auto sh) {
+        for (int y = py0; y < py1; y++) {
+            if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
+            float fy = dy > 0 ? ((float)y - y0 / 16.0f) / dy : 0.0f;
+            for (int x = px0; x < px1; x++) {
+                float fx = dx > 0 ? ((float)x - x0 / 16.0f) / dx : 0.0f;
+                rs.z = b.z;
+                sh(x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
+            }
         }
-    }
+    });
 }
 
 void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b, const Vertex& c) {
@@ -620,7 +651,7 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
         if (std::max(ys, (g + k) * 8) > ye) return;
     }
     for (int i = 0; i < 3; i++) tex_coords(d, *v[i], U[i], T[i]);
-    ShadeFn sh = pick_shade(d, rs);
+    dispatch_shade(d, rs, pick_shade(d, rs), [&](auto sh) {
     for (int y = ys; y <= ye; y++) {
         if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
         double py = y + 0.5;
@@ -636,9 +667,10 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
                 bb = w0 * a.b + w1 * b.b + w2 * c.b; al = w0 * a.a + w1 * b.a + w2 * c.a;
             } else { r = (float)c.r; g = (float)c.g; bb = (float)c.b; al = (float)c.a; }
             rs.z = (uint32_t)std::min(4294967295.0, std::max(0.0, (double)w0 * a.z + (double)w1 * b.z + (double)w2 * c.z));
-            (this->*sh)(d, rs, x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
+            sh(x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
         }
     }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -696,7 +728,6 @@ bool write_png(const std::string& path, uint32_t w, uint32_t h, const std::vecto
 // The frame the display circuits show: read circuit 1 (or 2) through DISPFB/DISPLAY.
 // The displayed frame (DISPFB/DISPLAY of the enabled read circuit) as 0x00BBGGRR pixels.
 void Gs::display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const {
-    gs_sync();
     bool en1 = priv[0] & 1;
     uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];
     uint32_t fbp = (dispfb & 0x1FF) * 32, fbw = (dispfb >> 9) & 0x3F, psm = (dispfb >> 15) & 0x1F;
@@ -704,6 +735,14 @@ void Gs::display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) con
     uint32_t magh = ((display >> 23) & 0xF) + 1, dw = ((display >> 32) & 0xFFF) + 1, dh = ((display >> 44) & 0x7FF) + 1;
     w = std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640));
     h = std::max(1u, std::min(dh, 1024u));
+    if (gpu_mode == 1) {   // only the displayed buffer comes back from the GPU (every frame)
+        flush_stage();
+        PageSpan s = page_span(fbp, fbw, psm, dbx + w, dby + h);
+        gs_gpu_flush_pages(*gpu, const_cast<uint32_t*>(vram.data()), s.first, s.count + 1);
+        hazard_reset();
+    } else {
+        gs_sync();
+    }
     out.resize((size_t)w * h);
     bool c16 = psm == 0x02 || psm == 0x0A;
     uint32_t rpsm = c16 ? psm : (psm == 1 ? 1 : 0);

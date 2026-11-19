@@ -34,6 +34,7 @@
 #include <intrin.h>
 
 #include "gs.h"
+#include "gs_gpu.h"
 #include "gs_psm.h"
 #include "profiler.h"
 
@@ -42,6 +43,18 @@ void Gs::gs_start_worker() {
     threaded = !(env && env[0] == '0');
     rast_stats = std::getenv("MGO_GS_STATS") != nullptr;
     rasters[0] = Raster{};
+    if (const char* g = std::getenv("MGO_GS_GPU"); g && g[0] != '0') {
+        std::string info;
+        gpu = gs_gpu_create(*this, info);
+        if (gpu) {
+            gpu_mode = g[0] == '2' ? 2 : 1;
+            std::printf("[gs] Vulkan renderer on %s%s\n", info.c_str(), gpu_mode == 2 ? " (compared with the software renderer)" : "");
+            if (gpu_mode == 1) { threaded = false; return; }
+            gs_gpu_quiet(*gpu);
+        } else {
+            std::printf("[gs] Vulkan renderer unavailable (%s); drawing in software\n", info.c_str());
+        }
+    }
     if (!threaded) return;
     int n = 4;
     unsigned hw = std::thread::hardware_concurrency();
@@ -56,6 +69,17 @@ void Gs::gs_start_worker() {
         rasters[k].nbands = nworkers;
         workers.emplace_back([this, k] { worker_loop(k); });
     }
+}
+
+Gs::~Gs() {
+    gs_stop_worker();
+    gs_gpu_free(gpu);
+}
+
+void Gs::state_loaded() {
+    trx_banded = false;
+    dctx_dirty = true;
+    if (gpu) gs_gpu_upload(*gpu, vram.data());
 }
 
 void Gs::gs_stop_worker() {
@@ -125,17 +149,30 @@ void Gs::worker_loop(int k) {
 
 void Gs::submit(GsCmd&& c) const {
     Gs& g = const_cast<Gs&>(*this);
+    if (gpu) {
+        gs_gpu_push(*gpu, c);
+        if (gpu_mode == 1) return;
+    }
     if (!threaded) { if (c.kind != 5) g.exec(c, rasters[0]); return; }
-    uint64_t h = head.load(std::memory_order_relaxed);
+    uint64_t h = head_local;
     if (h - tail_seen >= RING_SIZE) {   // (the slowest worker was at least here: reload only when that looks full)
         tail_seen = min_tail();
         if (h - tail_seen >= RING_SIZE) {   // queue full
             full_waits++;
+            gs_publish();
             while (h - (tail_seen = min_tail()) >= RING_SIZE) std::this_thread::yield();
         }
     }
     ring[h % RING_SIZE] = std::move(c);   // (frees the old slot's data: every worker is past it)
-    head.store(h + 1, std::memory_order_seq_cst);
+    head_local = h + 1;
+    // Commands are handed to the workers in groups (the store + sleeper check is a
+    // full fence); gs_publish() also runs before any wait and at every device step.
+    if (head_local - head.load(std::memory_order_relaxed) >= 32) gs_publish();
+}
+
+void Gs::gs_publish() const {
+    if (!threaded || head_local == head.load(std::memory_order_relaxed)) return;
+    head.store(head_local, std::memory_order_seq_cst);
     if (sleepers.load(std::memory_order_seq_cst) > 0 && !wake_sent.exchange(true)) wake_cv.notify_all();
 }
 
@@ -152,16 +189,33 @@ void Gs::flush_stage() const {
 void Gs::gs_sync() const {
     flush_stage();
     Gs& g = const_cast<Gs&>(*this);
+    if (gpu_mode == 1) {
+        gs_gpu_flush(*gpu, g.vram.data());
+        hazard_reset();
+        return;
+    }
     if (threaded) {
-        if (min_tail() != head.load(std::memory_order_acquire)) {
+        gs_publish();
+        if (min_tail() != head_local) {
             sync_waits++;
-            while (min_tail() != head.load(std::memory_order_acquire)) std::this_thread::yield();
+            while (min_tail() != head_local) std::this_thread::yield();
         }
         hazard_reset();
         for (int k = 0; k < nworkers; k++) { g.pixels_drawn += rasters[k].pixels; rasters[k].pixels = 0; }
     } else {
         g.pixels_drawn += rasters[0].pixels;
         rasters[0].pixels = 0;
+    }
+    if (gpu_mode == 2) {   // compare, then continue from the software result
+        std::vector<uint32_t> mine(1024 * 1024);   // (not static: a Gs can sync from its destructor at exit)
+        gs_gpu_flush(*gpu, mine.data());
+        uint64_t diff = 0;
+        for (size_t i = 0; i < mine.size(); i++) diff += mine[i] != vram[i];
+        g.gpu_syncs++;
+        g.gpu_diff_words += diff;
+        if (diff) g.gpu_diff_syncs++;
+        if (diff && g.gpu_diff_syncs <= 8) std::printf("[gpu] sync %llu: %llu of 1048576 words differ\n", (unsigned long long)g.gpu_syncs, (unsigned long long)diff);
+        if (diff) gs_gpu_upload(*gpu, vram.data());
     }
 }
 
@@ -232,7 +286,7 @@ void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c
     cmd.d = dctx_cache;
     cmd.d.dbg_path = cur_path; cmd.d.dbg_prog = last_mscal; cmd.d.dbg_run = vu1.programs;
     cmd.v[0] = a; cmd.v[1] = b; cmd.v[2] = c;
-    if (threaded && nworkers > 1) {
+    if ((threaded && nworkers > 1) || gpu) {
         auto spans_overlap = [](PageSpan x, PageSpan y) {
             if (x.count >= 512 || y.count >= 512) return x.count && y.count;
             for (uint32_t i = 0; i < x.count; i++)
@@ -281,7 +335,7 @@ void Gs::trx_start(uint32_t dir) {
     c.kind = 3;
     c.excl = true;
     c.dir = dir; c.bb = reg[0x50]; c.pos = reg[0x51]; c.rr = reg[0x52];
-    if (threaded && nworkers > 1) {
+    if ((threaded && nworkers > 1) || gpu) {
         uint64_t bb = c.bb, pos = c.pos, rr = c.rr;
         uint32_t sbp = bb & 0x3FFF, sbw = (bb >> 16) & 0x3F, spsm = (bb >> 24) & 0x3F;
         uint32_t dbp = (bb >> 32) & 0x3FFF, dbw = (bb >> 48) & 0x3F, dpsm = (bb >> 56) & 0x3F;
