@@ -84,6 +84,29 @@ With `--window` you play with the keyboard (see `runtime/README.md`; circle = L,
 and type on the game's on-screen keyboard; `--pad <script>` replays scripted presses instead
 (or as well).
 
+## Joining from PCSX2 too
+
+Inside PCSX2, 127.0.0.1 is the PS2's own loopback: the emulated console has to reach
+the servers at this PC's **LAN address**. PCSX2's "Sockets" network mode opens host
+sockets to whatever address the game uses.
+
+1. Restart the servers on the LAN address (mgops listens on, and hands clients, the
+   lobby address from its database, which the script sets):
+   `tools\play_local.cmd -Stop`, then `tools\play_local.cmd -Address lan` (the game
+   window starts too, pointed at the same address). The servers can then be reached
+   from your local network; if Windows asks about Java or Python, allow private
+   networks only.
+2. `python -I tools\make_pnach.py` writes `disc\pcsx2\SLUS-21243_D46FD7EB.pnach`
+   (git-ignored, it holds your address). It skips the DNAS check, turns off KMsg
+   Blowfish (as mgo1-run does) and writes the address into the online config's web
+   base, gateway and STUN host. No DNS setup needed: the game uses dotted IPv4 hosts
+   as they are.
+3. In PCSX2's `cheats` folder, keep a copy of the existing `SLUS-21243_D46FD7EB.pnach`
+   (the revival cheats) and put the generated one in its place; enable cheats for the
+   game and set the network adapter to Sockets.
+
+`tools\play_local.cmd -Stop` and a plain `tools\play_local.cmd` return to 127.0.0.1 only.
+
 ## Accounts
 
 mgops checks logins as `users.password == hex(16 bytes the client sends)`. The
