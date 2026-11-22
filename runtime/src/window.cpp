@@ -6,12 +6,15 @@
 // Controllers: any connected XInput pad (Xbox layout: A cross, B circle, X square,
 // Y triangle, Back select, Start start, shoulders L1/R1, triggers L2/R2, sticks),
 // or else the first other game controller Windows knows (joystick API: generic
-// USB/DirectInput pads, DualShock 4 / DualSense, PS2-to-USB adapters). Those use
-// the PlayStation-style DirectInput layout by default (buttons 1-4 square /
-// cross / circle / triangle, 5-8 L1 R1 L2 R2, 9 select, 10 start, 11-12 L3 R3,
-// hat = D-pad, X/Y left stick, Z/R right stick); MGO_PAD_MAP changes it, e.g.
-// MGO_PAD_MAP="triangle=1,circle=2,cross=3,square=4,rx=u,ry=r" (buttons are
-// 1-based, axes x y z r u v; up/down/left/right can be buttons too).
+// USB/DirectInput pads, DualShock 4 / DualSense, PS2-to-USB adapters), by default
+// with the PlayStation-style DirectInput layout (buttons 1-4 square / cross /
+// circle / triangle, 5-8 L1 R1 L2 R2, 9 select, 10 start, 11-12 L3 R3, hat = D-pad,
+// X/Y left stick, Z/R right stick).
+//
+// pad.ini (MGO_PAD_INI, else pad.ini in the current folder, else next to the exe)
+// changes the keyboard keys and the controller buttons/axes; see the commented
+// pad.ini at the top of the repository. MGO_PAD_MAP="cross=3,rx=u,..." still
+// overrides controller entries.
 #include "window.h"
 
 #include <windows.h>
@@ -21,7 +24,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <string>
+#include <vector>
 
 namespace {
 // libpad2 digital bit numbers (pad_button_bit order)
@@ -48,38 +53,179 @@ const wchar_t* CLASS_NAME = L"mgo1-run-window";
 
 // Generic controller mapping: per PS2 button (pad_button_bit order) the joystick
 // button number (0-based, -1 none), and per stick axis (RX RY LX LY) the joystick
-// axis (0 X, 1 Y, 2 Z, 3 R, 4 U, 5 V).
+// axis (0 X, 1 Y, 2 Z, 3 R, 4 U, 5 V, -1 none).
 struct JoyMap {
     int button[16] = {8, 10, 11, 9, -1, -1, -1, -1, 6, 7, 4, 5, 3, 2, 1, 0};
     int axis[4] = {2, 3, 0, 1};
 };
 
-JoyMap joy_map_from_env() {
-    JoyMap m;
-    const char* e = std::getenv("MGO_PAD_MAP");
-    if (!e) return m;
-    static const char* names[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
-                                    "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
-    static const char* sticks[4] = {"rx", "ry", "lx", "ly"};
-    std::string s = e;
-    size_t i = 0;
-    while (i < s.size()) {
-        size_t comma = s.find(',', i);
-        std::string item = s.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
-        i = comma == std::string::npos ? s.size() : comma + 1;
-        size_t eq = item.find('=');
-        if (eq == std::string::npos) continue;
-        std::string key = item.substr(0, eq), val = item.substr(eq + 1);
-        for (char& c : key) c = (char)std::tolower((unsigned char)c);
-        for (char& c : val) c = (char)std::tolower((unsigned char)c);
-        for (int b = 0; b < 16; b++) if (key == names[b]) m.button[b] = val == "none" ? -1 : std::atoi(val.c_str()) - 1;
-        for (int a = 0; a < 4; a++)
-            if (key == sticks[a] && val.size() == 1) {
-                const char* ax = std::strchr("xyzruv", val[0]);
-                if (ax) m.axis[a] = (int)(ax - "xyzruv");
-            }
+// Everything pad.ini can change.
+struct PadConfig {
+    std::vector<KeyMap> keys = std::vector<KeyMap>(std::begin(KEYS), std::end(KEYS));
+    JoyMap joy;
+    int deadzone = 31;            // stick dead zone around the centre, in 0..127 steps
+    bool show_input = false;      // print raw controller buttons / hat / axes as they change
+};
+
+const char* const BUTTON_NAMES[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
+                                      "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+const char* const STICK_NAMES[4] = {"rx", "ry", "lx", "ly"};
+
+std::string lower_trim(std::string v) {
+    size_t a = v.find_first_not_of(" \t\r\n"), b = v.find_last_not_of(" \t\r\n");
+    v = a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
+    for (char& c : v) c = (char)std::tolower((unsigned char)c);
+    return v;
+}
+
+int button_index(const std::string& name) {
+    for (int b = 0; b < 16; b++) if (name == BUTTON_NAMES[b]) return b;
+    if (name == "x") return 14;   // (common aliases)
+    if (name == "o") return 13;
+    return -1;
+}
+
+// Key name -> virtual-key code (0 if unknown).
+int vk_from_name(const std::string& n) {
+    if (n.size() == 1 && ((n[0] >= 'a' && n[0] <= 'z') || (n[0] >= '0' && n[0] <= '9'))) return std::toupper((unsigned char)n[0]);
+    static const struct { const char* name; int vk; } table[] = {
+        {"up", VK_UP}, {"down", VK_DOWN}, {"left", VK_LEFT}, {"right", VK_RIGHT},
+        {"enter", VK_RETURN}, {"return", VK_RETURN}, {"backspace", VK_BACK}, {"space", VK_SPACE}, {"tab", VK_TAB},
+        {"escape", VK_ESCAPE}, {"esc", VK_ESCAPE}, {"shift", VK_SHIFT}, {"lshift", VK_LSHIFT}, {"rshift", VK_RSHIFT},
+        {"ctrl", VK_CONTROL}, {"control", VK_CONTROL}, {"alt", VK_MENU}, {"insert", VK_INSERT}, {"delete", VK_DELETE},
+        {"home", VK_HOME}, {"end", VK_END}, {"pageup", VK_PRIOR}, {"pagedown", VK_NEXT},
+        {"comma", VK_OEM_COMMA}, {"period", VK_OEM_PERIOD}, {"minus", VK_OEM_MINUS}, {"equals", VK_OEM_PLUS},
+        {"semicolon", VK_OEM_1}, {"slash", VK_OEM_2}, {"grave", VK_OEM_3}, {"lbracket", VK_OEM_4},
+        {"backslash", VK_OEM_5}, {"rbracket", VK_OEM_6}, {"quote", VK_OEM_7},
+        {"num0", VK_NUMPAD0}, {"num1", VK_NUMPAD1}, {"num2", VK_NUMPAD2}, {"num3", VK_NUMPAD3}, {"num4", VK_NUMPAD4},
+        {"num5", VK_NUMPAD5}, {"num6", VK_NUMPAD6}, {"num7", VK_NUMPAD7}, {"num8", VK_NUMPAD8}, {"num9", VK_NUMPAD9},
+        {"numplus", VK_ADD}, {"numminus", VK_SUBTRACT}, {"nummultiply", VK_MULTIPLY}, {"numdivide", VK_DIVIDE},
+        {"numdecimal", VK_DECIMAL},
+    };
+    for (auto& t : table) if (n == t.name) return t.vk;
+    if (n.size() >= 2 && n[0] == 'f') {
+        int k = std::atoi(n.c_str() + 1);
+        if (k >= 1 && k <= 12) return VK_F1 + k - 1;
     }
-    return m;
+    return 0;
+}
+
+// One controller entry ("cross = 3", "rx = u", "deadzone = 25", "show_input = 1").
+bool apply_controller(PadConfig& c, const std::string& key, const std::string& val) {
+    int b = button_index(key);
+    if (b >= 0) {
+        if (val == "none") c.joy.button[b] = -1;
+        else if (std::atoi(val.c_str()) >= 1 && std::atoi(val.c_str()) <= 32) c.joy.button[b] = std::atoi(val.c_str()) - 1;
+        else return false;
+        return true;
+    }
+    for (int a = 0; a < 4; a++)
+        if (key == STICK_NAMES[a]) {
+            if (val == "none") { c.joy.axis[a] = -1; return true; }
+            const char* ax = val.size() == 1 ? std::strchr("xyzruv", val[0]) : nullptr;
+            if (!ax || !*ax) return false;
+            c.joy.axis[a] = (int)(ax - "xyzruv");
+            return true;
+        }
+    if (key == "deadzone") {   // percent of the stick's travel
+        int pct = std::atoi(val.c_str());
+        if (pct < 0 || pct > 90) return false;
+        c.deadzone = pct * 127 / 100;
+        return true;
+    }
+    if (key == "show_input") { c.show_input = val == "1" || val == "yes" || val == "true" || val == "on"; return true; }
+    return false;
+}
+
+std::string exe_dir() {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring w(path, n);
+    size_t slash = w.find_last_of(L"\\/");
+    w = slash == std::wstring::npos ? std::wstring() : w.substr(0, slash + 1);
+    return std::string(w.begin(), w.end());
+}
+
+PadConfig load_pad_config() {
+    PadConfig c;
+    std::string path;
+    if (const char* e = std::getenv("MGO_PAD_INI")) path = e;
+    else {
+        for (const std::string& cand : {std::string("pad.ini"), exe_dir() + "pad.ini"})
+            if (FILE* t = std::fopen(cand.c_str(), "r")) { std::fclose(t); path = cand; break; }
+    }
+    if (!path.empty()) {
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f) {
+            std::printf("[pad] cannot open %s\n", path.c_str());
+        } else {
+            std::string section;
+            bool cleared[16] = {};   // (a [keyboard] entry replaces that button's default keys)
+            char line[512];
+            int lineno = 0, used = 0;
+            while (std::fgets(line, sizeof line, f)) {
+                lineno++;
+                std::string l = line;
+                size_t cm = l.find_first_of(";#");
+                if (cm != std::string::npos) l = l.substr(0, cm);
+                l = lower_trim(l);
+                if (l.empty()) continue;
+                if (l.front() == '[') { section = lower_trim(l.substr(1, l.find(']') - 1)); continue; }
+                size_t eq = l.find('=');
+                if (eq == std::string::npos) { std::printf("[pad] %s:%d: expected name = value\n", path.c_str(), lineno); continue; }
+                std::string key = lower_trim(l.substr(0, eq)), val = lower_trim(l.substr(eq + 1));
+                bool ok = false;
+                if (section == "keyboard") {
+                    int b = button_index(key);
+                    if (b >= 0) {
+                        ok = true;
+                        bool none = false;
+                        std::vector<int> vks;
+                        size_t i = 0;
+                        while (i <= val.size()) {   // several keys: "cross = k, space"
+                            size_t comma = val.find(',', i);
+                            std::string name = lower_trim(val.substr(i, comma == std::string::npos ? std::string::npos : comma - i));
+                            i = comma == std::string::npos ? val.size() + 1 : comma + 1;
+                            if (name.empty()) continue;
+                            if (name == "none") { none = true; continue; }
+                            int vk = vk_from_name(name);
+                            if (!vk) { std::printf("[pad] %s:%d: unknown key \"%s\"\n", path.c_str(), lineno, name.c_str()); ok = false; continue; }
+                            if (vk == VK_TAB || vk == VK_F5 || vk == VK_F10 || vk == VK_F11 || vk == VK_F12)
+                                std::printf("[pad] %s:%d: note: \"%s\" is also a window hotkey\n", path.c_str(), lineno, name.c_str());
+                            vks.push_back(vk);
+                        }
+                        // The button's default keys go only when this line gives it keys (or "none").
+                        if ((!vks.empty() || none) && !cleared[b]) {
+                            cleared[b] = true;
+                            for (KeyMap& k : c.keys) if (k.bit == (1u << b)) k.bit = 0;
+                        }
+                        for (int vk : vks) c.keys.push_back({vk, 1u << b});
+                    }
+                } else if (section == "controller") {
+                    ok = apply_controller(c, key, val);
+                } else {
+                    std::printf("[pad] %s:%d: entry outside [keyboard] / [controller]\n", path.c_str(), lineno);
+                    continue;
+                }
+                if (ok) used++;
+                else std::printf("[pad] %s:%d: not understood: %s = %s\n", path.c_str(), lineno, key.c_str(), val.c_str());
+            }
+            std::fclose(f);
+            std::printf("[pad] mapping from %s (%d entries)\n", path.c_str(), used);
+        }
+    }
+    if (const char* e = std::getenv("MGO_PAD_MAP")) {   // controller entries, comma-separated (over pad.ini)
+        std::string s = e;
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t comma = s.find(',', i);
+            std::string item = s.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
+            i = comma == std::string::npos ? s.size() : comma + 1;
+            size_t eq = item.find('=');
+            if (eq != std::string::npos) apply_controller(c, lower_trim(item.substr(0, eq)), lower_trim(item.substr(eq + 1)));
+        }
+    }
+    return c;
 }
 }  // namespace
 
@@ -94,7 +240,9 @@ struct Window::Impl {
     int xpad = 0;                     // XInput slot last seen connected
     int joy = -1;                     // joystick id in use (-1: none found yet)
     JOYCAPSW joycaps{};
-    JoyMap joymap;
+    PadConfig pad;
+    DWORD shown_buttons = 0, shown_pov = JOY_POVCENTERED;   // (show_input: last state printed)
+    int shown_axes[6] = {};
     LARGE_INTEGER joy_scan_at{};      // (look for a controller again about once a second)
     Window::GpuPresent gpu_present;
     std::wstring title;
@@ -183,7 +331,7 @@ bool Window::open(const std::string& title, int client_w, int client_h) {
     impl->title_at = impl->base;
     for (const char* dll : {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"})
         if (HMODULE m = LoadLibraryA(dll)) { impl->xinput = (XInputGetStateFn)(void*)GetProcAddress(m, "XInputGetState"); if (impl->xinput) break; }
-    impl->joymap = joy_map_from_env();
+    impl->pad = load_pad_config();
     return true;
 }
 
@@ -289,8 +437,34 @@ bool Window::Impl::read_joystick(PadInput& in) {
     ji.dwSize = sizeof ji;
     ji.dwFlags = JOY_RETURNALL;
     if (joyGetPosEx((UINT)joy, &ji) != JOYERR_NOERROR) { joy = -1; joy_scan_at = now; return false; }   // unplugged
+    if (pad.show_input) {   // (pad.ini show_input = 1: which numbers to put in pad.ini)
+        const DWORD pos[6] = {ji.dwXpos, ji.dwYpos, ji.dwZpos, ji.dwRpos, ji.dwUpos, ji.dwVpos};
+        const UINT lo[6] = {joycaps.wXmin, joycaps.wYmin, joycaps.wZmin, joycaps.wRmin, joycaps.wUmin, joycaps.wVmin};
+        const UINT hi[6] = {joycaps.wXmax, joycaps.wYmax, joycaps.wZmax, joycaps.wRmax, joycaps.wUmax, joycaps.wVmax};
+        int axes[6];   // -1 / 0 / +1: pushed past half of its travel
+        for (int a = 0; a < 6; a++) {
+            axes[a] = 0;
+            if (hi[a] > lo[a]) {
+                int v = (int)(((uint64_t)(pos[a] - lo[a]) * 200) / (hi[a] - lo[a])) - 100;
+                axes[a] = v < -50 ? -1 : v > 50 ? 1 : 0;
+            }
+        }
+        DWORD pov = ji.dwPOV <= 36000 ? ji.dwPOV : JOY_POVCENTERED;
+        if (ji.dwButtons != shown_buttons || pov != shown_pov || std::memcmp(axes, shown_axes, sizeof axes)) {
+            std::printf("[pad] input:");
+            for (int k = 0; k < 32; k++) if ((ji.dwButtons >> k) & 1) std::printf(" button %d", k + 1);
+            if (pov != JOY_POVCENTERED) std::printf(" hat %u", (unsigned)(pov / 100));
+            for (int a = 0; a < 6; a++) if (axes[a]) std::printf(" axis %c%c", "xyzruv"[a], axes[a] < 0 ? '-' : '+');
+            if (!ji.dwButtons && pov == JOY_POVCENTERED && !axes[0] && !axes[1] && !axes[2] && !axes[3] && !axes[4] && !axes[5]) std::printf(" (released)");
+            std::printf("\n");
+            std::fflush(stdout);
+            shown_buttons = ji.dwButtons;
+            shown_pov = pov;
+            std::memcpy(shown_axes, axes, sizeof axes);
+        }
+    }
     for (int b = 0; b < 16; b++) {
-        int jb = joymap.button[b];
+        int jb = pad.joy.button[b];
         if (jb >= 0 && jb < 32 && (ji.dwButtons >> jb) & 1) in.buttons |= 1u << b;
     }
     if (ji.dwPOV != JOY_POVCENTERED && ji.dwPOV <= 36000) {   // hat in hundredths of a degree, 0 = up
@@ -304,10 +478,10 @@ bool Window::Impl::read_joystick(PadInput& in) {
     const UINT lo[6] = {joycaps.wXmin, joycaps.wYmin, joycaps.wZmin, joycaps.wRmin, joycaps.wUmin, joycaps.wVmin};
     const UINT hi[6] = {joycaps.wXmax, joycaps.wYmax, joycaps.wZmax, joycaps.wRmax, joycaps.wUmax, joycaps.wVmax};
     for (int a = 0; a < 4; a++) {
-        int ax = joymap.axis[a];
+        int ax = pad.joy.axis[a];
         if (ax < 0 || ax > 5 || hi[ax] <= lo[ax]) continue;
         int v = (int)(((uint64_t)(pos[ax] - lo[ax]) * 255) / (hi[ax] - lo[ax]));   // 0..255, down / right = 255 (as PS2)
-        if (v > 128 - 31 && v < 128 + 31) v = 0x80;   // dead zone
+        if (v > 128 - pad.deadzone && v < 128 + pad.deadzone) v = 0x80;   // dead zone
         in.sticks[a] = (uint8_t)std::min(std::max(v, 0), 255);
     }
     return true;
@@ -318,7 +492,7 @@ void Window::set_gpu_present(GpuPresent p) { impl->gpu_present = std::move(p); }
 PadInput Window::input() const {
     Impl& d = *impl;
     PadInput in;
-    for (const KeyMap& k : KEYS) if (k.bit && d.keys[k.vk]) in.buttons |= k.bit;
+    for (const KeyMap& k : d.pad.keys) if (k.bit && d.keys[k.vk]) in.buttons |= k.bit;
     if (!d.read_xinput(in)) d.read_joystick(in);
     return in;
 }

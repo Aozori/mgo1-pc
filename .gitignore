@@ -39,3 +39,6 @@ runtime/build/
 
 # Local test server (mgops + MariaDB, downloaded; not ours to commit)
 server/
+
+# Personal controls (pad.default.ini is the shipped template)
+pad.ini
