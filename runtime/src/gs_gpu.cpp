@@ -587,15 +587,17 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         int miny = std::max(0, (int)std::floor(std::min({Y[0], Y[1], Y[2]}))), maxy = std::min(2047, (int)std::ceil(std::max({Y[0], Y[1], Y[2]})));
         int xs = std::max(minx, d.scax0), xe = std::min(maxx, d.scax1), ys = std::max(miny, d.scay0), ye = std::min(maxy, d.scay1);
         if (xs > xe || ys > ye) return false;
-        for (int i = 0; i < 3; i++) gs.tex_coords(d, *v[i], U[i], T[i]);
+        float Q[3];
+        bool persp = gs.tex_stq(d, v, U, T, Q);
         w[0] = 2; w[1] = ctx_index(d);
         for (int i = 0; i < 3; i++) {
             w[2 + i] = fbits(X[i]); w[5 + i] = fbits(Y[i]);
             w[9 + i] = fbits(U[i]); w[12 + i] = fbits(T[i]);
             w[15 + i] = rgba(*v[i]); w[18 + i] = v[i]->z;
+            w[22 + i] = fbits(Q[i]);
         }
         w[8] = fbits((float)(1.0 / (double)area));
-        w[21] = d.gouraud ? 1 : 0;
+        w[21] = (d.gouraud ? 1u : 0u) | (persp ? 2u : 0u);
         out = rect_of(xs, ys, xe, ye);
         return true;
     } else if (c.kind == 0) {   // point

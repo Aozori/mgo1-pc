@@ -134,6 +134,11 @@ struct Gs {
     bool dctx_dirty = true;
     uint32_t sample_texture(const DrawCtx& d, float u, float v) const;
     void tex_coords(const DrawCtx& d, const Vertex& v, float& u, float& t) const;
+    // Triangle texturing as the GS does it: S, T and Q are interpolated across the
+    // triangle and divided per pixel (perspective correct). Fills S*width, T*height
+    // and Q per vertex and returns true; returns false (U/V in S/T, Q = 1, linear) for
+    // FST, equal Q at all vertices (the same result) or Q of mixed sign.
+    bool tex_stq(const DrawCtx& d, const Vertex* const v[3], float S[3], float T[3], float Q[3]) const;
     void shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v);
     // Specialised shade + put_pixel for the common layouts (CT32/CT24 frame, Z32/Z24
     // depth) per texture kind, picked once per primitive; same results as shade().

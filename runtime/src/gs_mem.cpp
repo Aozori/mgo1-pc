@@ -639,6 +639,20 @@ void Gs::tex_coords(const DrawCtx& d, const Vertex& v, float& u, float& t) const
     u = v.s / q * d.twf; t = v.t / q * d.thf;
 }
 
+bool Gs::tex_stq(const DrawCtx& d, const Vertex* const v[3], float S[3], float T[3], float Q[3]) const {
+    bool persp = !d.fst && !(v[0]->q == v[1]->q && v[1]->q == v[2]->q);
+    if (persp) {
+        bool pos = true, neg = true;
+        for (int i = 0; i < 3; i++) { pos = pos && v[i]->q > 0.0f; neg = neg && v[i]->q < 0.0f; }
+        persp = pos || neg;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (persp) { S[i] = v[i]->s * d.twf; T[i] = v[i]->t * d.thf; Q[i] = v[i]->q; }
+        else { tex_coords(d, *v[i], S[i], T[i]); Q[i] = 1.0f; }
+    }
+    return persp;
+}
+
 void Gs::draw_point(const DrawCtx& d, Raster& rs, const Vertex& v) {
     int x = (v.x - d.ofx16) >> 4, y = (v.y - d.ofy16) >> 4;
     if (!owns_row(rs, y)) return;
@@ -713,7 +727,8 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
         int g = ys >> 3, k = ((rs.band - g % rs.nbands) + rs.nbands) % rs.nbands;
         if (std::max(ys, (g + k) * 8) > ye) return;
     }
-    for (int i = 0; i < 3; i++) tex_coords(d, *v[i], U[i], T[i]);
+    float Q[3];
+    const bool persp = tex_stq(d, v, U, T, Q);
     dispatch_shade(d, rs, pick_shade(d, rs), [&](auto sh) {
     for (int y = ys; y <= ye; y++) {
         if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
@@ -730,7 +745,9 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
                 bb = w0 * a.b + w1 * b.b + w2 * c.b; al = w0 * a.a + w1 * b.a + w2 * c.a;
             } else { r = (float)c.r; g = (float)c.g; bb = (float)c.b; al = (float)c.a; }
             rs.z = (uint32_t)std::min(4294967295.0, std::max(0.0, (double)w0 * a.z + (double)w1 * b.z + (double)w2 * c.z));
-            sh(x, y, r, g, bb, al, w0 * U[0] + w1 * U[1] + w2 * U[2], w0 * T[0] + w1 * T[1] + w2 * T[2]);
+            float uu = w0 * U[0] + w1 * U[1] + w2 * U[2], tt = w0 * T[0] + w1 * T[1] + w2 * T[2];
+            if (persp) { float iq = 1.0f / (w0 * Q[0] + w1 * Q[1] + w2 * Q[2]); uu *= iq; tt *= iq; }
+            sh(x, y, r, g, bb, al, uu, tt);
         }
     }
     });

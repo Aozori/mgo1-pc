@@ -205,7 +205,8 @@ float uf(uint w) { return uintBitsToFloat(w); }
 // ---- primitive kinds ----
 // 0 point:    ctx, x, y, rgba, z, u, v
 // 1 sprite:   ctx, x0, y0, x1, y1 (12.4, window), u0, v0, u1, v1, rgba, z
-// 2 triangle: ctx, X0..2, Y0..2, inv_area, U0..2, T0..2, rgba0..2, z0..2, gouraud
+// 2 triangle: ctx, X0..2, Y0..2, inv_area, U0..2, T0..2, rgba0..2, z0..2, flags (1 gouraud,
+//             2 perspective: U/T are S*w/T*h, divided per pixel by Q), Q0..2
 // 3 upload:   bp, bw, psm, x0, y0, w, h, first pixel, count, data byte offset, bpp
 // 4 copy:     sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, w, h (source from the snapshot)
 
@@ -236,7 +237,8 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) return 0u;
         uint ca = up[o + 15], cb = up[o + 16], cc = up[o + 17];
         float r, g, bb, al;
-        if (up[o + 21] != 0u) {
+        uint flags = up[o + 21];
+        if ((flags & 1u) != 0u) {
             r = w0 * float(ca & 0xFFu) + w1 * float(cb & 0xFFu) + w2 * float(cc & 0xFFu);
             g = w0 * float((ca >> 8) & 0xFFu) + w1 * float((cb >> 8) & 0xFFu) + w2 * float((cc >> 8) & 0xFFu);
             bb = w0 * float((ca >> 16) & 0xFFu) + w1 * float((cb >> 16) & 0xFFu) + w2 * float((cc >> 16) & 0xFFu);
@@ -248,9 +250,13 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         int64_t za = int64_t(up[o + 18]), zb = int64_t(up[o + 19]), zc = int64_t(up[o + 20]);
         float zf = w0 * float(za - zc) + w1 * float(zb - zc);
         int64_t z = clamp(zc + int64_t(floor(zf)), int64_t(0), int64_t(4294967295L));
-        return shade(d, x, y, r, g, bb, al,
-                     w0 * uf(up[o + 9]) + w1 * uf(up[o + 10]) + w2 * uf(up[o + 11]),
-                     w0 * uf(up[o + 12]) + w1 * uf(up[o + 13]) + w2 * uf(up[o + 14]), uint(z), phase, texel);
+        float uu = w0 * uf(up[o + 9]) + w1 * uf(up[o + 10]) + w2 * uf(up[o + 11]);
+        float tt = w0 * uf(up[o + 12]) + w1 * uf(up[o + 13]) + w2 * uf(up[o + 14]);
+        if ((flags & 2u) != 0u) {   // perspective: S, T, Q interpolated, divided per pixel
+            float iq = 1.0 / (w0 * uf(up[o + 22]) + w1 * uf(up[o + 23]) + w2 * uf(up[o + 24]));
+            uu *= iq; tt *= iq;
+        }
+        return shade(d, x, y, r, g, bb, al, uu, tt, uint(z), phase, texel);
     } else if (kind == 0u) {
         if (x != int(up[o + 2]) || y != int(up[o + 3])) return 0u;
         Ctx d = load_ctx(up[o + 1]);
