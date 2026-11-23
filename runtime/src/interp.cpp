@@ -1,6 +1,7 @@
 // EE (R5900) interpreter: one instruction per call. Reference implementation for
 // the future static recompiler; unimplemented instructions halt with a report.
-// Also an experimental block cache + x86 recompiler (MGO_EE_BLOCKS=1, off by default).
+// Also a block cache + x86 recompiler for common integer, load/store and branch code (on by
+// default; MGO_EE_BLOCKS=0 turns it off).
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -1078,9 +1079,10 @@ void run_block(Emu& e, Cpu& c, Memory& m, const Block& b, uint32_t k0, uint64_t 
 }
 
 bool use_blocks() {
-    // Off by default: exact (same instruction counts and results), but not yet faster
-    // than execute() (see docs/NOTES.md). MGO_EE_BLOCKS=1 turns it on (MGO_EE_JIT=0: no x86).
-    static const bool on = [] { const char* v = std::getenv("MGO_EE_BLOCKS"); return v && v[0] == '1'; }();
+    // On by default: same instruction counts and results as execute() (savestates equal
+    // except struct padding and Cpu::branch_target, which is only read while a branch is
+    // pending). MGO_EE_BLOCKS=0: the plain interpreter; MGO_EE_JIT=0: blocks without x86.
+    static const bool on = [] { const char* v = std::getenv("MGO_EE_BLOCKS"); return !(v && v[0] == '0'); }();
     return on;
 }
 
@@ -1095,6 +1097,7 @@ bool use_blocks() {
 
 uint64_t g_ep = 0;   // interrupt epoch at ee_run's entry (what the helpers compare against)
 uint32_t g_entry_k = 0;   // operation a compiled block is entered at
+uint8_t* g_ram = nullptr;   // EE RAM (inline loads / stores of plain RAM addresses)
 
 template <int K>
 int mem_helper(Emu* ep, Cpu* cp, const Block* bp, uint32_t k) {
@@ -1225,9 +1228,11 @@ void* compile(Block& b) {
     auto G = [&](int r) { return at(RBX, GPR + r * 16); };
     auto set_pc_imm = [&](uint32_t v) { as.movi(at(RBX, PC), v); };
 
-    // Prologue: 7 pushes + return address = 64 bytes; 32 bytes of shadow space keep rsp aligned.
-    for (int r : {RBX, RSI, RDI, R12, R13, R14, R15}) as.push(r);
-    as.alui64(5, RSP, 32);
+    // Prologue: 8 pushes + return address = 72 bytes; 40 (32 of shadow space) keep rsp aligned.
+    // rbp = EE RAM for inline loads / stores.
+    for (int r : {RBX, RSI, RDI, R12, R13, R14, R15, RBP}) as.push(r);
+    as.alui64(5, RSP, 40);
+    as.movri64(RBP, (uint64_t)g_ram);
     as.movrr64(RBX, RCX);
     as.movrr64(RSI, RDX);
     as.movrr64(RDI, R8);
@@ -1256,11 +1261,65 @@ void* compile(Block& b) {
         const uint32_t pc = b.pc + k * 4;
         const bool slot = b.ends_in_branch && k == n - 1;
         b.entries[k] = (uint64_t)as.p;
-        as.alu64(0x39, R12, R13);                    // cmp steps, target
-        budget_fix.push_back({as.jcc(3), slot ? 1 : 0, pc});   // jae
         const int d = o.d, s = o.s, t = o.t;
         auto st_lo = [&](int reg) { as.mov64(G(d), reg); };
         bool helper = false;
+        auto call_helper = [&] {
+            HelperFn fn = helper_for(o.k);
+            as.mov64(at(RDI, 0), R12);
+            as.movrr64(RCX, RSI);
+            as.movrr64(RDX, RBX);
+            as.movri64(R8, (uint64_t)&b);
+            as.movri(R9, k);
+            as.call((const void*)fn);
+            as.mov64(R12, at(RDI, 0));
+            as.alu(0x85, RAX, RAX);
+            if (o.k == OP_INTERP) to_epilogue.push_back(as.jcc(C_NE));   // (execute set pc)
+            else exit_fix.push_back({as.jcc(C_NE), slot ? 1 : 0, pc});
+        };
+        // Loads / stores: plain RAM (address < 32 MB - 16, as the game addresses it) inline
+        // through rbp; anything else (mirrors, scratchpad, hardware) through the helper.
+        if (o.k >= OP_LB && o.k <= OP_SWC1) {
+            const bool quad = o.k == OP_LQ || o.k == OP_SQ;
+            as.mov(RAX, G(s));
+            if (o.imm) as.alui(0, RAX, o.imm);
+            if (quad) as.alui(4, RAX, 0xFFFFFFF0u);
+            as.alui(7, RAX, 0x01FFFFF0u);   // cmp eax, RAM - 16
+            uint8_t* slow = as.jcc(7);       // ja
+            const Mem M = at(RBP, RAX, 0), M8 = at(RBP, RAX, 8);
+            const int32_t FPR = (int32_t)offsetof(Cpu, fpr);
+            uint32_t size = 0;
+            switch (o.k) {
+                case OP_LB: as.m(0, true, {0x0F, 0xBE}, RCX, M); st_lo(RCX); break;    // movsx rcx, byte
+                case OP_LBU: as.m(0, false, {0x0F, 0xB6}, RCX, M); st_lo(RCX); break;  // movzx ecx, byte
+                case OP_LH: as.m(0, true, {0x0F, 0xBF}, RCX, M); st_lo(RCX); break;
+                case OP_LHU: as.m(0, false, {0x0F, 0xB7}, RCX, M); st_lo(RCX); break;
+                case OP_LW: as.m(0, true, {0x63}, RCX, M); st_lo(RCX); break;          // movsxd rcx, dword
+                case OP_LWU: as.mov(RCX, M); st_lo(RCX); break;
+                case OP_LD: as.mov64(RCX, M); st_lo(RCX); break;
+                case OP_LQ: as.mov64(RCX, M); as.mov64(RDX, M8); st_lo(RCX); as.mov64(at(RBX, GPR + d * 16 + 8), RDX); break;
+                case OP_LWC1: as.mov(RCX, M); as.mov(at(RBX, FPR + d * 4), RCX); break;
+                case OP_SB: as.mov(RCX, G(t)); as.m(0, false, {0x88}, RCX, M); size = 1; break;
+                case OP_SH: as.mov(RCX, G(t)); as.m(0x66, false, {0x89}, RCX, M); size = 2; break;
+                case OP_SW: as.mov(RCX, G(t)); as.mov(M, RCX); size = 4; break;
+                case OP_SD: as.mov64(RCX, G(t)); as.mov64(M, RCX); size = 8; break;
+                case OP_SQ: as.mov64(RCX, G(t)); as.mov64(M, RCX); as.mov64(RCX, at(RBX, GPR + t * 16 + 8)); as.mov64(M8, RCX); size = 16; break;
+                case OP_SWC1: as.mov(RCX, at(RBX, FPR + t * 4)); as.mov(M, RCX); size = 4; break;
+                default: break;
+            }
+            as.alui64(0, R12, 1);   // steps++
+            if (size && b.phys < 0x02000000u) {   // a store into this block's own code: stop after it
+                as.movrr(RCX, RAX);
+                as.alui(5, RCX, b.phys - (size - 1));
+                as.alui(7, RCX, n * 4 + size - 1);
+                exit_fix.push_back({as.jcc(C_B), slot ? 1 : 0, pc});
+            }
+            uint8_t* done = as.jmp();
+            as.bind(slow);
+            call_helper();
+            as.bind(done);
+            continue;
+        }
         switch (o.k) {
             case OP_SLL: as.mov(RAX, G(t)); as.shift(4, RAX, (int)o.imm, false); as.movsxd(RAX, RAX); st_lo(RAX); break;
             case OP_SRL: as.mov(RAX, G(t)); as.shift(5, RAX, (int)o.imm, false); as.movsxd(RAX, RAX); st_lo(RAX); break;
@@ -1342,17 +1401,7 @@ void* compile(Block& b) {
             default: helper = true; break;
         }
         if (helper) {
-            HelperFn fn = helper_for(o.k);
-            as.mov64(at(RDI, 0), R12);
-            as.movrr64(RCX, RSI);
-            as.movrr64(RDX, RBX);
-            as.movri64(R8, (uint64_t)&b);
-            as.movri(R9, k);
-            as.call((const void*)fn);
-            as.mov64(R12, at(RDI, 0));
-            as.alu(0x85, RAX, RAX);
-            if (o.k == OP_INTERP) to_epilogue.push_back(as.jcc(C_NE));   // (execute set pc)
-            else exit_fix.push_back({as.jcc(C_NE), slot ? 1 : 0, pc});
+            call_helper();
         } else {
             as.alui64(0, R12, 1);   // steps++
         }
@@ -1400,8 +1449,8 @@ void* compile(Block& b) {
     // Epilogue.
     for (uint8_t* j : to_epilogue) as.bind(j);
     as.mov64(at(RDI, 0), R12);
-    as.alui64(0, RSP, 32);
-    for (int r : {R15, R14, R13, R12, RDI, RSI, RBX}) as.pop(r);
+    as.alui64(0, RSP, 40);
+    for (int r : {RBP, R15, R14, R13, R12, RDI, RSI, RBX}) as.pop(r);
     as.ret();
     if (as.full) return nullptr;
     g_code.used = (size_t)(as.p - g_code.base + 15) & ~(size_t)15;
@@ -1476,6 +1525,7 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
     };
     const bool blocks = use_blocks();
     const bool jit = blocks && use_jit();
+    g_ram = m.ram.data();
     while (!e.halted && e.steps < target) {
         const uint64_t s0 = e.steps;
         const uint64_t ep = e.dev ? e.dev->irq_epoch : 0;
@@ -1513,7 +1563,7 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
                     }
                     g_blocks.runs++;
                     g_blocks.run_ops += b->ops.size() - k0;
-                    if (jit && b->fn) {
+                    if (jit && b->fn && target - e.steps >= b->ops.size() - k0) {   // (else the block runner stops at the budget)
                         g_ep = ep;
                         g_entry_k = k0;
                         ((BlockFn)b->fn)(&c, &e, &e.steps, target);
