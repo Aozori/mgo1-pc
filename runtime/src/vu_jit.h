@@ -7,6 +7,7 @@
 // pair for pair. Operations it doesn't translate call back into the interpreter.
 #pragma once
 #include <cstdint>
+#include <string>
 
 struct Vu1;
 struct VuJit;
@@ -19,5 +20,7 @@ void vu_jit_free(VuJit* j);
 // `steps` grows by the pairs run.
 int vu_jit_step(VuJit& j, uint32_t& steps);
 
-struct VuJitStats { uint64_t blocks = 0, flushes = 0, runs = 0; };
+struct VuJitStats { uint64_t blocks = 0, flushes = 0, runs = 0, dead_flags = 0; };   // dead_flags: FMAC results whose MAC flags were never landed
 VuJitStats vu_jit_stats(const VuJit* j);
+// Profiling: <prefix>.vumap (code range, first pc, pairs per block) and <prefix>.vucode (the code).
+void vu_jit_dump(const VuJit* j, const std::string& prefix);

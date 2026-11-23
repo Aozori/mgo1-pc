@@ -75,6 +75,7 @@ struct Ctx {
     uint tme, tbp, tbw, tpsm, tw, th, wms, wmt, cbp, cpsm, csa, tfx, tcc, four;
     uint texa_lo, texa_hi;
     uint minu, maxu, minv, maxv;
+    uint linear;
 };
 
 Ctx load_ctx(uint o) {
@@ -88,6 +89,7 @@ Ctx load_ctx(uint o) {
     c.wms = up[o + 31]; c.wmt = up[o + 32]; c.cbp = up[o + 33]; c.cpsm = up[o + 34]; c.csa = up[o + 35]; c.tfx = up[o + 36];
     c.tcc = up[o + 37]; c.four = up[o + 38]; c.texa_lo = up[o + 39]; c.texa_hi = up[o + 40];
     c.minu = up[o + 41]; c.maxu = up[o + 42]; c.minv = up[o + 43]; c.maxv = up[o + 44];
+    c.linear = up[o + 45];
     return c;
 }
 
@@ -104,9 +106,8 @@ uint expand16(Ctx d, uint c) {
     return o | (a << 24);
 }
 
-uint sample_texture(Ctx d, float u, float v) {
+uint texel(Ctx d, uint x, uint y) {   // (as Gs::texel)
     bool sn = (pc.mode & 1u) != 0u;
-    uint x = wrap_coord(int(floor(u)), d.tw, d.wms, d.minu, d.maxu), y = wrap_coord(int(floor(v)), d.th, d.wmt, d.minv, d.maxv);
     uint t = read_pixel(d.tbp, d.tbw, d.tpsm, x, y, sn);
     switch (d.tpsm) {
         case PSMCT32: return t;
@@ -121,6 +122,24 @@ uint sample_texture(Ctx d, float u, float v) {
         }
         default: return t;
     }
+}
+
+uint sample_texture(Ctx d, float u, float v) {   // (as Gs::sample_texture)
+    if (d.linear == 0u)
+        return texel(d, wrap_coord(int(floor(u)), d.tw, d.wms, d.minu, d.maxu), wrap_coord(int(floor(v)), d.th, d.wmt, d.minv, d.maxv));
+    int iu = int(floor((u - 0.5) * 16.0)), iv = int(floor((v - 0.5) * 16.0));
+    int x0 = iu >> 4, y0 = iv >> 4;
+    uint fx = uint(iu) & 15u, fy = uint(iv) & 15u;
+    uint xa = wrap_coord(x0, d.tw, d.wms, d.minu, d.maxu), xb = wrap_coord(x0 + 1, d.tw, d.wms, d.minu, d.maxu);
+    uint ya = wrap_coord(y0, d.th, d.wmt, d.minv, d.maxv), yb = wrap_coord(y0 + 1, d.th, d.wmt, d.minv, d.maxv);
+    uint c00 = texel(d, xa, ya), c10 = texel(d, xb, ya), c01 = texel(d, xa, yb), c11 = texel(d, xb, yb);
+    uint outc = 0u;
+    for (int sh = 0; sh < 32; sh += 8) {
+        uint top = ((c00 >> sh) & 0xFFu) * (16u - fx) + ((c10 >> sh) & 0xFFu) * fx;
+        uint bot = ((c01 >> sh) & 0xFFu) * (16u - fx) + ((c11 >> sh) & 0xFFu) * fx;
+        outc |= ((top * (16u - fy) + bot * fy) >> 8) << sh;
+    }
+    return outc;
 }
 
 void put_pixel(Ctx d, int x, int y, uint r, uint g, uint b, uint a, uint zin) {

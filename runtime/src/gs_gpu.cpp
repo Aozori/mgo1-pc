@@ -434,6 +434,7 @@ uint32_t GsGpu::ctx_index(const Gs::DrawCtx& d) {
     w[31] = d.wms; w[32] = d.wmt; w[33] = d.cbp; w[34] = d.cpsm; w[35] = d.csa; w[36] = d.tfx;
     w[37] = d.tcc; w[38] = d.four; w[39] = (uint32_t)d.texa; w[40] = (uint32_t)(d.texa >> 32);
     w[41] = d.minu; w[42] = d.maxu; w[43] = d.minv; w[44] = d.maxv;
+    w[45] = d.linear ? 1u : 0u;
     size_t n = seg_ctx.size() / CTX_WORDS;
     if (n && std::memcmp(w, &seg_ctx[(n - 1) * CTX_WORDS], sizeof w) == 0) return (uint32_t)(n - 1);   // (most primitives share it)
     seg_ctx.insert(seg_ctx.end(), w, w + CTX_WORDS);

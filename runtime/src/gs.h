@@ -114,6 +114,7 @@ struct Gs {
         bool abe; uint32_t sa, sb, sc, sd, fix;
         bool tme, fst; uint32_t tbp, tbw, tpsm, tw, th, wms, wmt, cbp, cpsm, csa, tfx, tcc; bool four; uint64_t texa;
         uint32_t minu, maxu, minv, maxv;   // CLAMP region (REGION_CLAMP bounds; REGION_REPEAT mask / fixed bits)
+        bool linear;                       // TEX1: bilinear filtering for this primitive (else nearest)
         uint32_t prim; int ofx16, ofy16; bool gouraud; float twf, thf;   // PRIM, XYOFFSET (12.4), texture size for STQ
         uint32_t dbg_path, dbg_prog; uint64_t dbg_run;                   // where the primitive came from (traces)
     };
@@ -133,6 +134,7 @@ struct Gs {
     DrawCtx dctx_cache{};
     bool dctx_dirty = true;
     uint32_t sample_texture(const DrawCtx& d, float u, float v) const;
+    uint32_t texel(const DrawCtx& d, uint32_t x, uint32_t y) const;   // RGBA of the texel at (wrapped) x, y
     void tex_coords(const DrawCtx& d, const Vertex& v, float& u, float& t) const;
     // Triangle texturing as the GS does it: S, T and Q are interpolated across the
     // triangle and divided per pixel (perspective correct). Fills S*width, T*height
@@ -166,6 +168,8 @@ struct Gs {
     // maps it (the whole texture when it wraps), inclusive. False without TME.
     bool tex_read_rect(const GsCmd& c, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const;
     void gs_sync() const;                 // wait until every queued command has run (before reading VRAM)
+    GsCmd& ring_slot() const;             // (threaded) the next queue slot to fill, once the workers are past it
+    void ring_commit() const;             // (threaded) hand the filled slot to the workers
     void gpu_drain() const;               // Vulkan: wait until the GPU worker has pushed every queued command
     void drain_workers() const;           // (wait until every worker has run every queued command)
     void gs_publish() const;              // hand queued commands to the workers now
@@ -195,6 +199,7 @@ struct Gs {
     void display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;   // displayed frame, 0x00BBGGRR
     bool vram_png(const std::string& path) const;     // all of VRAM as a 1024x1024 CT32 PNG
     uint64_t local_copies = 0, trx_pixels = 0, pixels_drawn = 0, sprites_drawn = 0, triangles_drawn = 0;
+    uint64_t fog_prims = 0;   // primitives with PRIM.FGE (fog is not applied yet)
     mutable uint64_t barriers = 0, excl_cmds = 0;   // drawing workers: hazard barriers, whole-primitive commands
     mutable uint64_t full_waits = 0, sync_waits = 0;   // emulation thread waited: queue full, gs_sync
     int gs_workers() const { return nworkers; }

@@ -230,6 +230,11 @@ void Gs::submit(GsCmd&& c) const {
         if (gpu_mode == 1) return;
     }
     if (!threaded) { if (c.kind != 5) g.exec(c, rasters[0]); return; }
+    ring_slot() = std::move(c);   // (frees the old slot's data: every worker is past it)
+    ring_commit();
+}
+
+Gs::GsCmd& Gs::ring_slot() const {
     uint64_t h = head_local;
     if (h - tail_seen >= RING_SIZE) {   // (the slowest worker was at least here: reload only when that looks full)
         tail_seen = min_tail();
@@ -239,8 +244,11 @@ void Gs::submit(GsCmd&& c) const {
             while (h - (tail_seen = min_tail()) >= RING_SIZE) std::this_thread::yield();
         }
     }
-    ring[h % RING_SIZE] = std::move(c);   // (frees the old slot's data: every worker is past it)
-    head_local = h + 1;
+    return const_cast<Gs*>(this)->ring[h % RING_SIZE];
+}
+
+void Gs::ring_commit() const {
+    head_local++;
     // Commands are handed to the workers in groups (the store + sleeper check is a
     // full fence); gs_publish() also runs before any wait and at every device step.
     if (head_local - head.load(std::memory_order_relaxed) >= 32) gs_publish();
@@ -367,12 +375,9 @@ void Gs::span_mark(PageSpan s, uint32_t owner, bool write) const {
 void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c) {
     if (skip_source && skip_source == source_id()) return;   // debugging (replay)
     flush_stage();
-    GsCmd cmd;
-    cmd.kind = (uint8_t)kind;
     if (dctx_dirty) { dctx_cache = draw_ctx(); dctx_dirty = false; }
-    cmd.d = dctx_cache;
-    cmd.d.dbg_path = cur_path; cmd.d.dbg_prog = last_mscal; cmd.d.dbg_run = vu1.programs;
-    cmd.v[0] = a; cmd.v[1] = b; cmd.v[2] = c;
+    if (dctx_cache.prim & 0x20) fog_prims++;   // PRIM.FGE: fog requested (not drawn yet; report)
+    bool cmd_excl = false;
     if ((threaded && nworkers > 1) || gpu) {
         auto spans_overlap = [](PageSpan x, PageSpan y) {
             if (x.count >= 512 || y.count >= 512) return x.count && y.count;
@@ -380,14 +385,14 @@ void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c
                 if ((((x.first + i) - y.first) & 511) < y.count) return true;
             return false;
         };
-        const DrawCtx& d = cmd.d;
+        const DrawCtx& d = dctx_cache;
         bool zuse = d.zte && (d.ztst >= 2 || d.zwrite);
         bool clut = d.tme && (d.tpsm == PSMT8 || d.tpsm == PSMT8H || d.four);
         // Most primitives use the same buffers as the one before: nothing new to check.
         uint32_t key[13] = {d.fbp, d.fbw, d.psm, (uint32_t)d.scax1, (uint32_t)d.scay1, zuse ? d.zbp : ~0u, d.zpsm,
                             d.tme ? d.tbp : ~0u, d.tbw, d.tpsm, d.tw, d.th, clut ? d.cbp : ~0u};
         if (last_key_epoch == pg_epoch && std::memcmp(key, last_key, sizeof key) == 0) {
-            cmd.excl = last_key_excl;
+            cmd_excl = last_key_excl;
         } else {
             PageSpan fs = page_span(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1);
             PageSpan zs = zuse ? page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1) : PageSpan{};
@@ -409,10 +414,29 @@ void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c
             span_mark(zs, zown, true);
             span_mark(ts, 0, false);
             span_mark(cs, 0, false);
-            cmd.excl = excl;
+            cmd_excl = excl;
             std::memcpy(last_key, key, sizeof key); last_key_epoch = pg_epoch; last_key_excl = excl;
         }
     }
+    // (Any barrier above is queued before this command.) Threaded: built in its ring
+    // slot, one copy of the context and vertices (this runs for every primitive).
+    if (threaded && gpu_mode != 2 && !cmd_log) {
+        GsCmd& s = ring_slot();
+        s.kind = (uint8_t)kind;
+        s.excl = cmd_excl;
+        s.d = dctx_cache;
+        s.d.dbg_path = cur_path; s.d.dbg_prog = last_mscal; s.d.dbg_run = vu1.programs;
+        s.v[0] = a; s.v[1] = b; s.v[2] = c;
+        if (s.data.capacity()) std::vector<uint8_t>().swap(s.data);   // (an old transfer's data)
+        ring_commit();
+        return;
+    }
+    GsCmd cmd;
+    cmd.kind = (uint8_t)kind;
+    cmd.excl = cmd_excl;
+    cmd.d = dctx_cache;
+    cmd.d.dbg_path = cur_path; cmd.d.dbg_prog = last_mscal; cmd.d.dbg_run = vu1.programs;
+    cmd.v[0] = a; cmd.v[1] = b; cmd.v[2] = c;
     submit(std::move(cmd));
 }
 

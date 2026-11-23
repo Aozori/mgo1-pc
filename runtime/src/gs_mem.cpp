@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -296,10 +297,24 @@ void Gs::vertex_kick(bool draw) {
     if (nverts < 3) verts[nverts++] = v;
     else { verts[0] = verts[1]; verts[1] = verts[2]; verts[2] = v; }   // strips keep the last two
     auto need = [&](uint32_t n) { return nverts >= n; };
+    // A line is drawn as a one-pixel-wide quad (two triangles) offset by one pixel
+    // across its major axis: with pixel centres and the top-left rule that covers
+    // the pixels a line walk rounds to, end pixel excluded, so the corners of a
+    // line strip are drawn once. Flat lines take the second vertex's colour.
+    auto line = [&](const Vertex& a, const Vertex& b) {
+        if (!draw) return;
+        int dx = b.x - a.x, dy = b.y - a.y;
+        if (!dx && !dy) return;
+        Vertex a1 = a, a2 = a, b2 = b;
+        if (std::abs(dx) >= std::abs(dy)) { a2.y += 16; b2.y += 16; } else { a2.x += 16; b2.x += 16; }
+        if (!(prim & 0x08)) { a1.r = a2.r = b.r; a1.g = a2.g = b.g; a1.b = a2.b = b.b; a1.a = a2.a = b.a; }
+        submit_draw(2, a1, b, b2);
+        submit_draw(2, a1, b2, a2);
+    };
     switch (type) {
         case 0: if (draw) submit_draw(0, verts[0], verts[0], verts[0]); nverts = 0; break;
-        case 1: if (need(2)) { nverts = 0; } break;                     // lines: not drawn yet
-        case 2: if (need(2)) { verts[0] = verts[1]; nverts = 1; } break;
+        case 1: if (need(2)) { line(verts[0], verts[1]); nverts = 0; } break;
+        case 2: if (need(2)) { line(verts[0], verts[1]); verts[0] = verts[1]; nverts = 1; } break;
         case 3: if (need(3)) { if (draw) submit_draw(2, verts[0], verts[1], verts[2]); nverts = 0; } break;
         case 4: if (need(3)) { if (draw) submit_draw(2, verts[0], verts[1], verts[2]); nverts = 3; } break;
         case 5:
@@ -342,6 +357,17 @@ Gs::DrawCtx Gs::draw_ctx() const {
     d.wms = clamp & 3; d.wmt = (clamp >> 2) & 3;
     d.minu = (clamp >> 4) & 0x3FF; d.maxu = (clamp >> 14) & 0x3FF; d.minv = (clamp >> 24) & 0x3FF; d.maxv = (clamp >> 34) & 0x3FF;
     d.texa = reg[0x3B];
+    // TEX1: magnification / minification filter. The LOD is taken as K (the GS adds
+    // log2(1/Q) << L when LCM = 0; that only matters when the two filters differ).
+    // LOD <= 0 magnifies (MMAG: 1 = linear); else MMIN (1, 4, 5 sample bilinearly
+    // within a level; without mipmaps the base level is used).
+    uint64_t tex1 = reg[c ? 0x15 : 0x14];
+    int k = (int)((tex1 >> 32) & 0xFFF);
+    if (k & 0x800) k -= 0x1000;   // signed 7.4
+    uint32_t mmin = (uint32_t)(tex1 >> 6) & 7;
+    d.linear = k <= 0 ? ((tex1 >> 5) & 1) != 0 : (mmin == 1 || mmin == 4 || mmin == 5);
+    static const bool filter = [] { const char* v = std::getenv("MGO_TEX_FILTER"); return !(v && v[0] == '0'); }();
+    if (!filter) d.linear = false;   // MGO_TEX_FILTER=0: nearest everywhere (faster software drawing)
     d.prim = prim;
     uint64_t of = reg[c ? 0x19 : 0x18];
     d.ofx16 = (int)(of & 0xFFFF); d.ofy16 = (int)((of >> 32) & 0xFFFF);
@@ -351,8 +377,27 @@ Gs::DrawCtx Gs::draw_ctx() const {
 }
 
 uint32_t Gs::sample_texture(const DrawCtx& d, float u, float v) const {
-    int iu = (int)std::floor(u), iv = (int)std::floor(v);
-    uint32_t x = wrap_tex(iu, d.tw, d.wms, d.minu, d.maxu), y = wrap_tex(iv, d.th, d.wmt, d.minv, d.maxv);
+    if (!d.linear) {
+        int iu = (int)std::floor(u), iv = (int)std::floor(v);
+        return texel(d, wrap_tex(iu, d.tw, d.wms, d.minu, d.maxu), wrap_tex(iv, d.th, d.wmt, d.minv, d.maxv));
+    }
+    // Bilinear, as the GS: texel centres at +0.5, weights with 4 fractional bits.
+    int iu = (int)std::floor((u - 0.5f) * 16.0f), iv = (int)std::floor((v - 0.5f) * 16.0f);
+    int x0 = iu >> 4, y0 = iv >> 4;
+    uint32_t fx = (uint32_t)iu & 15, fy = (uint32_t)iv & 15;
+    uint32_t xa = wrap_tex(x0, d.tw, d.wms, d.minu, d.maxu), xb = wrap_tex(x0 + 1, d.tw, d.wms, d.minu, d.maxu);
+    uint32_t ya = wrap_tex(y0, d.th, d.wmt, d.minv, d.maxv), yb = wrap_tex(y0 + 1, d.th, d.wmt, d.minv, d.maxv);
+    uint32_t c00 = texel(d, xa, ya), c10 = texel(d, xb, ya), c01 = texel(d, xa, yb), c11 = texel(d, xb, yb);
+    uint32_t out = 0;
+    for (int sh = 0; sh < 32; sh += 8) {
+        uint32_t top = ((c00 >> sh) & 0xFF) * (16 - fx) + ((c10 >> sh) & 0xFF) * fx;
+        uint32_t bot = ((c01 >> sh) & 0xFF) * (16 - fx) + ((c11 >> sh) & 0xFF) * fx;
+        out |= ((top * (16 - fy) + bot * fy) >> 8) << sh;
+    }
+    return out;
+}
+
+uint32_t Gs::texel(const DrawCtx& d, uint32_t x, uint32_t y) const {
     uint32_t t = read_pixel(d.tbp, d.tbw, d.tpsm, x, y);
     auto expand16 = [&](uint32_t c) {
         uint32_t o = c16to32(c) & 0xFFFFFF;
@@ -534,19 +579,33 @@ template <int TK>
         if (TK == TK_GENERIC) {
             t = sample_texture(d, u, v);
         } else {
-            uint32_t tx = wrap_tex((int)std::floor(u), d.tw, d.wms, d.minu, d.maxu), ty = wrap_tex((int)std::floor(v), d.th, d.wmt, d.minv, d.maxv);
             const uint8_t* bytes = (const uint8_t*)vram.data();
-            if (TK == TK_CT32) {
-                t = vram[addr32(d.tbp, d.tbw, tx, ty)];
-            } else if (TK == TK_CT24) {
-                t = (vram[addr32(d.tbp, d.tbw, tx, ty)] & 0xFFFFFF) | ((uint32_t)(d.texa & 0xFF) << 24);
-            } else if (TK == TK_T8) {
-                uint32_t cx, cy;
-                clut8_index(bytes[addr8(d.tbp, d.tbw, tx, ty)], cx, cy);
-                t = vram[(d.cbp * 64 + addr32_off(1, cx, cy)) & 0xFFFFF];
-            } else {   // TK_T4
-                uint32_t na = addr4(d.tbp, d.tbw, tx, ty);
-                t = rs.pal[(bytes[na >> 1] >> ((na & 1) * 4)) & 0xF];
+            auto fetch = [&](uint32_t tx, uint32_t ty) -> uint32_t {   // (as texel(), per kind)
+                if (TK == TK_CT32) return vram[addr32(d.tbp, d.tbw, tx, ty)];
+                if (TK == TK_CT24) return (vram[addr32(d.tbp, d.tbw, tx, ty)] & 0xFFFFFF) | ((uint32_t)(d.texa & 0xFF) << 24);
+                if (TK == TK_T8) {
+                    uint32_t cx, cy;
+                    clut8_index(bytes[addr8(d.tbp, d.tbw, tx, ty)], cx, cy);
+                    return vram[(d.cbp * 64 + addr32_off(1, cx, cy)) & 0xFFFFF];
+                }
+                uint32_t na = addr4(d.tbp, d.tbw, tx, ty);   // TK_T4
+                return rs.pal[(bytes[na >> 1] >> ((na & 1) * 4)) & 0xF];
+            };
+            if (!d.linear) {
+                t = fetch(wrap_tex((int)std::floor(u), d.tw, d.wms, d.minu, d.maxu), wrap_tex((int)std::floor(v), d.th, d.wmt, d.minv, d.maxv));
+            } else {   // bilinear (as sample_texture)
+                int iu = (int)std::floor((u - 0.5f) * 16.0f), iv = (int)std::floor((v - 0.5f) * 16.0f);
+                int x0 = iu >> 4, y0 = iv >> 4;
+                uint32_t fx = (uint32_t)iu & 15, fy = (uint32_t)iv & 15;
+                uint32_t xa = wrap_tex(x0, d.tw, d.wms, d.minu, d.maxu), xb = wrap_tex(x0 + 1, d.tw, d.wms, d.minu, d.maxu);
+                uint32_t ya = wrap_tex(y0, d.th, d.wmt, d.minv, d.maxv), yb = wrap_tex(y0 + 1, d.th, d.wmt, d.minv, d.maxv);
+                uint32_t c00 = fetch(xa, ya), c10 = fetch(xb, ya), c01 = fetch(xa, yb), c11 = fetch(xb, yb);
+                t = 0;
+                for (int sh = 0; sh < 32; sh += 8) {
+                    uint32_t top = ((c00 >> sh) & 0xFF) * (16 - fx) + ((c10 >> sh) & 0xFF) * fx;
+                    uint32_t bot = ((c01 >> sh) & 0xFF) * (16 - fx) + ((c11 >> sh) & 0xFF) * fx;
+                    t |= ((top * (16 - fy) + bot * fy) >> 8) << sh;
+                }
             }
         }
         uint32_t tr = t & 0xFF, tg = (t >> 8) & 0xFF, tb = (t >> 16) & 0xFF, ta = t >> 24;
@@ -668,6 +727,10 @@ bool Gs::tex_read_rect(const GsCmd& c, uint32_t& x0, uint32_t& y0, uint32_t& x1,
     // Q of one sign); 1/64 texel covers float rounding.
     const float m = 1.0f / 64;
     int iu0 = (int)std::floor(umin - m), iu1 = (int)std::floor(umax + m), iv0 = (int)std::floor(vmin - m), iv1 = (int)std::floor(vmax + m);
+    if (d.linear) {   // (bilinear reads the texel at floor(u - 0.5) and the next one)
+        iu0 = (int)std::floor(umin - 0.5f - m); iu1 = (int)std::floor(umax - 0.5f + m) + 1;
+        iv0 = (int)std::floor(vmin - 0.5f - m); iv1 = (int)std::floor(vmax - 0.5f + m) + 1;
+    }
     auto span = [](int c0, int c1, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx, uint32_t& lo, uint32_t& hi) {
         if (mode == 0 && (c0 < 0 || c1 >= (int)size)) { lo = 0; hi = size - 1; return; }
         if (c1 - c0 > 2048) { lo = 0; hi = mode == 3 ? 1023 : size - 1; return; }

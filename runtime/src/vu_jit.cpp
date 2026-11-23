@@ -120,12 +120,14 @@ bool is_branch(uint32_t lower) {
 constexpr uint32_t MAX_PAIRS = 128;
 constexpr int32_t SPILL = 32;    // [rsp+32]: xmm0 across a call
 constexpr int32_t WR = 48;       // [rsp+48]: a Vu1::Write for upper ops left to the interpreter
-constexpr int32_t FRAME = 96;
+constexpr int32_t XSAVE = 96;     // [rsp+96]: xmm6-xmm15 (callee-saved) used by the register cache
+constexpr int32_t FRAME = 96 + 160;
 static_assert(sizeof(Vu1::Write) <= FRAME - WR, "Write must fit the frame");
 static_assert(sizeof(Vu1::Slot) == 16, "slot layout");
 
 struct Block {
     void* fn = nullptr;
+    uint32_t size = 0, pc0 = 0;   // code bytes, first pc (profiling map)
     uint32_t n = 0, gen = 0;
     bool interp = false;
     std::vector<uint32_t> src;   // lower, upper per pair this block was made from
@@ -188,8 +190,82 @@ struct Compiler {
     const Off& o;
     uint32_t mask;
     std::vector<uint8_t> pushes;   // per pair: what lands 4 pairs later (1 MAC, 2 clip, 4 FSSET, 8 unknown)
+    // MAC flag elimination. A dry run of the block records, per pair, whether
+    // anything there may read MAC / status or reset the sticky bits (`observed`:
+    // FS*/FM* lower ops, upper helpers other than CLIP, landings of FSSET or helper
+    // results, and the first 4 pairs' landings of earlier results) and whether its
+    // upper op sets the FMAC flags
+    // (`flagop`). An op's MAC result is dead (`dead`) when the next flag op's result
+    // lands inside the block with no observer from the pair after it up to that
+    // landing: its MAC and status bits are overwritten unseen. Only its sticky
+    // status bits (zero / sign, ORed in by every landing) still count, so a dead op
+    // ORs them in at once instead of pushing a result to land 4 pairs later.
+    std::vector<uint8_t> dead = {}, observed = {}, flagop = {};
+    uint32_t cur = 0;   // pair being compiled
+    void observe() { if (!observed.empty()) observed[cur] = 1; }
 
     Mem VF(uint32_t r, uint32_t lane = 0) const { return at(RBX, o.vf + (int32_t)(r * 16 + lane * 4)); }
+
+    // Register cache: VF0-VF31 and ACC (index 32) live in xmm6-xmm15 within a block.
+    // A register is loaded on first use; writes go to the cached copy (dirty) and
+    // reach memory at eviction, before helpers that read VU registers (writeback),
+    // and at the block's end. Helpers that may write them drop the cache
+    // (invalidate). xmm0-xmm5 stay scratch, as before.
+    int8_t creg[33] = {};     // cached in xmm creg[r] (or -1; set by cache_reset)
+    bool cdirty[33] = {};
+    int8_t owner[16] = {};    // register held by xmm k (or -1)
+    uint32_t lru[16] = {};
+    uint32_t clock = 0;
+    uint16_t xused = 0;       // xmm6-xmm15 touched (saved in the prologue)
+    void cache_reset() {
+        for (int r = 0; r < 33; r++) { creg[r] = -1; cdirty[r] = false; }
+        for (int k = 0; k < 16; k++) owner[k] = -1;
+    }
+    Mem RM(uint32_t r) const { return r == 32 ? at(RBX, o.acc) : VF(r); }
+    int take(uint32_t r) {   // an xmm for r (not loaded)
+        int x = -1;
+        for (int k = 6; k < 16 && x < 0; k++) if (owner[k] < 0) x = k;
+        if (x < 0) {
+            x = 6;
+            for (int k = 7; k < 16; k++) if (lru[k] < lru[x]) x = k;
+            uint32_t old = (uint32_t)owner[x];
+            if (cdirty[old]) a.movups(RM(old), x);
+            creg[old] = -1; cdirty[old] = false;
+        }
+        owner[x] = (int8_t)r; creg[r] = (int8_t)x; cdirty[r] = false;
+        lru[x] = ++clock;
+        xused |= (uint16_t)(1u << x);
+        return x;
+    }
+    int get(uint32_t r) {   // xmm holding r's current value
+        if (creg[r] >= 0) { lru[creg[r]] = ++clock; return creg[r]; }
+        int x = take(r);
+        a.movups(x, RM(r));
+        return x;
+    }
+    void put(uint32_t r, int src, uint32_t dest) {   // r.lanes(dest) = xmm src (src in xmm0-xmm3; uses xmm4/xmm5)
+        if (!dest) return;
+        int x;
+        if (dest == 15) {
+            x = creg[r] >= 0 ? creg[r] : take(r);
+            a.movaps(x, src);
+        } else {
+            x = get(r);
+            a.ps(0x28, 4, KM(KOFF(mask) + (int32_t)dest * 16));
+            a.ps(0x55, 4, x);                                    // old & ~mask
+            a.movaps(5, src);
+            a.ps(0x54, 5, KM(KOFF(mask) + (int32_t)dest * 16));  // new & mask
+            a.ps(0x56, 4, 5);
+            a.movaps(x, 4);
+        }
+        cdirty[r] = true;
+        lru[x] = ++clock;
+    }
+    void sync(uint32_t r) {   // memory up to date for r (stays cached)
+        if (creg[r] >= 0 && cdirty[r]) { a.movups(RM(r), creg[r]); cdirty[r] = false; }
+    }
+    void writeback() { for (uint32_t r = 0; r < 33; r++) sync(r); }
+    void invalidate() { writeback(); cache_reset(); }
     Mem VI(uint32_t r) const { return at(RBX, o.vi + (int32_t)(r * 2)); }
     static Mem KM(int32_t off) { return at(R15, off); }
 
@@ -223,6 +299,7 @@ struct Compiler {
     // Results landing at pair k (tick entry + k + 1), as Vu1::run does before the pair.
     void land(uint32_t k) {
         if (k < 4) {   // may hold results from before this block
+            observe();   // (unknown contents: may be an FSSET)
             slot_offset(k + 1);
             a.alumi8(7, at(RBX, R9, o.ring), 0);
             uint8_t* skip = a.jcc(C_E);
@@ -233,6 +310,7 @@ struct Compiler {
         uint8_t what = pushes[k - 4];
         if (!what) return;
         slot_offset(k + 1);
+        if (what & 0xC) observe();   // FSSET or a helper's result lands here
         if (what != 1) { call_land(); return; }
         // MAC only: mac = slot.mac; status = sticky | st | st << 6; slot.has = 0.
         a.mov(RAX, at(RBX, R9, o.ring + 4));
@@ -293,6 +371,8 @@ struct Compiler {
     struct UpRes { int type = 0; int target = -1; uint32_t dest = 0; bool flags = false; };   // type 1: xmm0, 2: Write on the stack
 
     void call_upper(uint32_t k, uint32_t upper, uint32_t pc) {
+        if (decode_upper(upper).k != U_CLIP) observe();   // (CLIP only touches the clip flags)
+        writeback();   // (reads VF / ACC; results go to the Write, applied by jit_commit)
         store_tick(k);
         a.movrr64(RCX, RBX);
         a.movri(RDX, upper);
@@ -309,16 +389,16 @@ struct Compiler {
         switch (d.k) {
             case U_NOP: return r;
             case U_ARITH: {
-                a.movups(0, VF(fs));
-                if (d.kind == 0) a.movups(1, VF(ft));
-                else if (d.kind == 1) { a.movss(1, VF(ft, up & 3)); a.shufps(1, 1, 0); }
+                a.movaps(0, get(fs));
+                if (d.kind == 0) a.movaps(1, get(ft));
+                else if (d.kind == 1) { a.movaps(1, get(ft)); a.shufps(1, 1, (int)(up & 3) * 0x55); }   // broadcast lane
                 else if (d.kind == 2) { q_ready_check(k); a.movss(1, at(RBX, o.q)); a.shufps(1, 1, 0); }
                 else { a.movss(1, at(RBX, o.i)); a.shufps(1, 1, 0); }
                 switch (d.op) {
                     case 0: a.ps(0x58, 0, 1); break;
                     case 1: a.ps(0x5C, 0, 1); break;
-                    case 2: a.ps(0x59, 0, 1); a.movups(2, at(RBX, o.acc)); a.ps(0x58, 2, 0); a.movaps(0, 2); break;
-                    case 3: a.ps(0x59, 0, 1); a.movups(2, at(RBX, o.acc)); a.ps(0x5C, 2, 0); a.movaps(0, 2); break;
+                    case 2: a.ps(0x59, 0, 1); a.movaps(2, get(32)); a.ps(0x58, 2, 0); a.movaps(0, 2); break;
+                    case 3: a.ps(0x59, 0, 1); a.movaps(2, get(32)); a.ps(0x5C, 2, 0); a.movaps(0, 2); break;
                     case 4: a.ps(0x59, 0, 1); break;
                     case 5: a.ps(0x5F, 0, 1); break;
                     default: a.ps(0x5D, 0, 1); break;
@@ -328,13 +408,13 @@ struct Compiler {
                 return r;
             }
             case U_ITOF:
-                a.movups(0, VF(fs));
+                a.movaps(0, get(fs));
                 a.ps(0x5B, 0, 0);
                 if (d.sc) a.ps(0x59, 0, KM(KOFF(itof) + d.sc * 16));
                 r.type = 1; r.target = (int)ft; r.dest = dest;
                 return r;
             case U_FTOI:   // truncate; >= 2^31 saturates to INT32_MAX (cvttps2dq gives 0x80000000 there)
-                a.movups(1, VF(fs));
+                a.movaps(1, get(fs));
                 if (d.sc) a.ps(0x59, 1, KM(KOFF(ftoi) + d.sc * 16));
                 a.cvttps2dq(0, 1);
                 a.ps(0x28, 2, KM(KOFF(two31)));
@@ -343,7 +423,7 @@ struct Compiler {
                 r.type = 1; r.target = (int)ft; r.dest = dest;
                 return r;
             case U_ABS:
-                a.movups(0, VF(fs));
+                a.movaps(0, get(fs));
                 a.ps(0x54, 0, KM(KOFF(abs)));
                 r.type = 1; r.target = (int)ft; r.dest = dest;
                 return r;
@@ -361,6 +441,11 @@ struct Compiler {
     }
 
     void call_lower(uint32_t k, const Pair& p, bool spill) {
+        // Only FSEQ / FSSET / FSAND / FSOR (0x14-0x17) and FMEQ / FMAND / FMOR (0x18,
+        // 0x1A, 0x1B) read or set MAC / status (see Vu1::exec_lower).
+        uint32_t lop = p.lower >> 25;
+        if ((lop >= 0x14 && lop <= 0x18) || lop == 0x1A || lop == 0x1B) observe();
+        invalidate();   // (may read or write any VF)
         if (spill) a.movups(at(RSP, SPILL), 0);
         store_tick(k);
         a.movrr64(RCX, RBX);
@@ -413,11 +498,11 @@ struct Compiler {
                 if (!ftr) return;
                 data_addr(is, imm11);
                 a.movups(1, at(R14, RAX, 0));
-                store_masked(VF(ftr), 1, dest);
+                put(ftr, 1, dest);
                 return;
             case 0x01:   // SQ
                 data_addr(it, imm11);
-                a.movups(1, VF(fsr));
+                a.movaps(1, get(fsr));
                 store_masked(at(R14, RAX, 0), 1, dest);
                 return;
             case 0x04:   // ILW
@@ -484,31 +569,32 @@ struct Compiler {
         switch (op2) {
             case 0x30:   // MOVE
                 if (!ftr) return;
-                a.movups(1, VF(fsr));
-                store_masked(VF(ftr), 1, dest);
+                a.movaps(1, get(fsr));
+                put(ftr, 1, dest);
                 return;
             case 0x31:   // MR32
                 if (!ftr) return;
-                a.movups(1, VF(fsr));
+                a.movaps(1, get(fsr));
                 a.shufps(1, 1, 0x39);
-                store_masked(VF(ftr), 1, dest);
+                put(ftr, 1, dest);
                 return;
             case 0x34: case 0x36:   // LQI / LQD
                 if (op2 == 0x36 && is) vi_add(is, -1);
                 data_addr(is, 0);
-                if (ftr) { a.movups(1, at(R14, RAX, 0)); store_masked(VF(ftr), 1, dest); }
+                if (ftr) { a.movups(1, at(R14, RAX, 0)); put(ftr, 1, dest); }
                 if (op2 == 0x34 && is) vi_add(is, 1);
                 return;
             case 0x35: case 0x37:   // SQI / SQD
                 if (op2 == 0x37 && it) vi_add(it, -1);
                 data_addr(it, 0);
-                a.movups(1, VF(fsr));
+                a.movaps(1, get(fsr));
                 store_masked(at(R14, RAX, 0), 1, dest);
                 if (op2 == 0x35 && it) vi_add(it, 1);
                 return;
             case 0x3B: return;   // WAITQ (done before the upper op)
             case 0x3C:           // MTIR
                 if (!it) return;
+                sync(fsr);   // (a lane read from memory)
                 a.movzx16(RAX, VF(fsr, fsf));
                 a.mov16(VI(it), RAX);
                 return;
@@ -517,7 +603,7 @@ struct Compiler {
                 a.movsx16(RAX, VI(is));
                 a.movd(1, RAX);
                 a.shufps(1, 1, 0);
-                store_masked(VF(ftr), 1, dest);
+                put(ftr, 1, dest);
                 return;
             case 0x3E:           // ILWR
                 if (!it) return;
@@ -537,6 +623,8 @@ struct Compiler {
 
     void commit(uint32_t k, const UpRes& r) {
         if (r.type == 2) {
+            observe();
+            invalidate();   // (writes VF / ACC)
             store_tick(k);
             a.movrr64(RCX, RBX);
             a.lea64(RDX, at(RSP, WR));
@@ -544,10 +632,36 @@ struct Compiler {
             return;
         }
         if (r.type != 1) return;
-        if (r.target > 0) store_masked(r.target == 32 ? at(RBX, o.acc) : VF((uint32_t)r.target), 0, r.dest);
+        if (r.target > 0) put((uint32_t)r.target, 0, r.dest);
         if (!r.flags) return;
-        // MAC: zero (either sign) bits 0-3, negative non-zero bits 4-7 (x = bit 3), dest lanes only.
+        if (!flagop.empty()) flagop[k] = 1;
         uint32_t lanes = REV4[r.dest];
+        if (!dead.empty() && dead[k]) {
+            // status |= (any zero lane) << 6 | (any negative non-zero lane) << 7, dest lanes only
+            a.movaps(4, 0);
+            a.ps(0x54, 4, KM(KOFF(abs)));
+            a.pi(0xEF, 5, 5);
+            a.pi(0x76, 4, 5);
+            a.movmskps(RAX, 4);                    // zero lanes
+            a.movmskps(RCX, 0);                    // sign lanes
+            a.movrr(RDX, RAX);
+            a.alui(6, RDX, 0xF);
+            a.alu(0x21, RCX, RDX);                 // negative and non-zero
+            a.alui(4, RAX, lanes);
+            a.alui(4, RCX, lanes);
+            a.alu(0x31, RDX, RDX);
+            a.alu(0x85, RAX, RAX);
+            a.setcc(C_NE, RDX);
+            a.alu(0x31, R8, R8);
+            a.alu(0x85, RCX, RCX);
+            a.setcc(C_NE, R8);
+            a.shl(R8, 1);
+            a.alu(0x09, RDX, R8);
+            a.shl(RDX, 6);
+            a.m(0, false, {0x09}, RDX, at(RBX, o.status));   // or [status], edx
+            return;
+        }
+        // MAC: zero (either sign) bits 0-3, negative non-zero bits 4-7 (x = bit 3), dest lanes only.
         a.movaps(4, 0);
         a.ps(0x54, 4, KM(KOFF(abs)));
         a.pi(0xEF, 5, 5);
@@ -616,27 +730,61 @@ Block* VuJit::compile(uint32_t pc0) {
     for (const Pair& p : ps) { b.src.push_back(p.lower); b.src.push_back(p.upper); }
     b.n = (uint32_t)ps.size();
 
+    auto pairs = [&](Compiler& c, Asm& a) {
+        for (uint32_t k = 0; k < b.n; k++) {
+            const Pair& p = ps[k];
+            c.cur = k;
+            c.land(k);
+            bool waitq = !p.ibit && (p.lower & 0x800007FFu) == 0x800003BFu;
+            if (waitq) c.q_force();
+            Compiler::UpRes r = c.upper(k, p);
+            if (p.ibit) a.movi(at(RBX, o.i), p.lower);   // LOI (after the upper op read the old I)
+            else c.lower(k, p, r.type == 1);
+            c.commit(k, r);
+        }
+    };
+    // Dry run (scratch buffer): which pairs call helpers and which set FMAC flags.
+    std::vector<uint8_t> dead(ps.size(), 0);
+    uint16_t xsave = 0;   // xmm6-xmm15 the block uses (saved / restored)
+    {
+        static std::vector<uint8_t> scratch(256 * 1024);
+        Asm da{scratch.data(), scratch.data() + scratch.size()};
+        Compiler dc{*this, da, o, mask, std::vector<uint8_t>(ps.size(), 0)};
+        dc.cache_reset();
+        dc.observed.assign(ps.size(), 0);
+        dc.flagop.assign(ps.size(), 0);
+        pairs(dc, da);
+        dc.writeback();
+        xsave = dc.xused;
+        if (!da.full) {
+            for (uint32_t k = 0; k < b.n; k++) {
+                if (!dc.flagop[k] || k + 4 >= b.n) continue;
+                uint32_t nx = k + 1;
+                while (nx < b.n && !dc.flagop[nx]) nx++;
+                if (nx >= b.n || nx + 4 >= b.n) continue;   // the newer result must land inside the block
+                bool seen = false;
+                for (uint32_t t = k + 1; t <= nx + 4 && !seen; t++) seen = dc.observed[t] != 0;
+                if (!seen) { dead[k] = 1; stats.dead_flags++; }
+            }
+        }
+    }
+
     Asm a{arena + used, arena + size};
     uint8_t* start = a.p;
     Compiler c{*this, a, o, mask, std::vector<uint8_t>(ps.size(), 0)};
+    c.dead = dead;
+    c.cache_reset();
 
     a.push(RBX); a.push(R12); a.push(R13); a.push(R14); a.push(R15);
     a.r(0, true, {0x81}, 5, RSP); a.d(FRAME);   // sub rsp, FRAME
+    for (int x = 6; x < 16; x++) if (xsave & (1u << x)) a.movups(at(RSP, XSAVE + (x - 6) * 16), x);
     a.movrr64(RBX, RCX);
     a.mov64(R12, at(RBX, o.tick));
     a.mov64(R14, at(RBX, o.data_mem));
     a.movri64(R15, (uint64_t)&K);
 
-    for (uint32_t k = 0; k < b.n; k++) {
-        const Pair& p = ps[k];
-        c.land(k);
-        bool waitq = !p.ibit && (p.lower & 0x800007FFu) == 0x800003BFu;
-        if (waitq) c.q_force();
-        Compiler::UpRes r = c.upper(k, p);
-        if (p.ibit) a.movi(at(RBX, o.i), p.lower);   // LOI (after the upper op read the old I)
-        else c.lower(k, p, r.type == 1);
-        c.commit(k, r);
-    }
+    pairs(c, a);
+    c.writeback();   // (the cached registers reach memory before the block returns)
 
     bool ended = false;
     if (special_end) {
@@ -650,16 +798,20 @@ Block* VuJit::compile(uint32_t pc0) {
     a.lea64(RAX, at(R12, (int32_t)b.n));
     a.mov64(at(RBX, o.tick), RAX);
     a.movri(RAX, ended ? 1 : 0);
+    for (int x = 6; x < 16; x++) if (xsave & (1u << x)) a.movups(x, at(RSP, XSAVE + (x - 6) * 16));
     a.r(0, true, {0x81}, 0, RSP); a.d(FRAME);   // add rsp, FRAME
     a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBX);
     a.b(0xC3);
 
+    if ((c.xused & ~xsave) != 0) a.full = true;   // (the dry run saw every register used; else interpret)
     if (a.full) {   // (can't happen with 256 KB free; stay correct anyway)
         b.interp = true;
         b.n = 0;
         return &b;
     }
     b.fn = start;
+    b.size = (uint32_t)(a.p - start);
+    b.pc0 = pc0;
     used = ((size_t)(a.p - arena) + 15) & ~(size_t)15;
     FlushInstructionCache(GetCurrentProcess(), start, (size_t)(a.p - start));
     stats.blocks++;
@@ -702,3 +854,22 @@ int vu_jit_step(VuJit& j, uint32_t& steps) {
 }
 
 VuJitStats vu_jit_stats(const VuJit* j) { return j ? j->stats : VuJitStats{}; }
+
+void vu_jit_dump(const VuJit* j, const std::string& prefix) {
+    if (!j || !j->arena) return;
+    if (FILE* f = std::fopen((prefix + ".vumap").c_str(), "w")) {
+        std::fprintf(f, "# arena 0x%llx used %zu\n", (unsigned long long)(uintptr_t)j->arena, j->used);
+        for (const auto& b : j->blocks)
+            if (b->fn && !b->interp) {
+                std::fprintf(f, "0x%llx 0x%llx %u %u", (unsigned long long)(uintptr_t)b->fn,
+                             (unsigned long long)(uintptr_t)b->fn + b->size, b->pc0, b->n);
+                for (uint32_t w : b->src) std::fprintf(f, " %08X", w);   // (lower, upper per pair)
+                std::fputc('\n', f);
+            }
+        std::fclose(f);
+    }
+    if (FILE* f = std::fopen((prefix + ".vucode").c_str(), "wb")) {
+        std::fwrite(j->arena, 1, j->used, f);
+        std::fclose(f);
+    }
+}

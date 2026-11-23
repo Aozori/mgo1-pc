@@ -59,6 +59,13 @@ int main(int argc, char** argv) {
         // treat denormals as zero; SSE: RC = toward zero, FTZ, DAZ.
         _mm_setcsr((_mm_getcsr() & ~0x6000u) | 0x6000u | 0x8000u | 0x0040u);
         std::printf("FPU: round toward zero, flush denormals\n");
+    } else if (!std::getenv("MGO_FPU_DENORMALS")) {
+        // The EE FPU and the VUs have no denormals (they read and produce zero). On
+        // x86 an SSE operation that meets one takes a microcode assist (~100+ cycles):
+        // in grass-heavy scenes one multiply in VU1's vertex loop took ~40% of that
+        // loop. FTZ + DAZ on the emulation thread (the drawing threads keep their own
+        // state); MGO_FPU_DENORMALS=1 keeps x86 denormals (the old behaviour).
+        _mm_setcsr(_mm_getcsr() | 0x8000u | 0x0040u);
     }
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <image at 0x00100000> [--entry HEX] [--max-steps N] [--trace] [--trace-hw] [--quiet]\n", argv[0]);
@@ -328,7 +335,11 @@ int main(int argc, char** argv) {
     }
 
     gs.gs_sync();   // the drawing thread finishes before the report reads its counters
-    if (std::getenv("MGO_PROFILE")) profiler_stop(std::getenv("MGO_PROFILE_OUT") ? std::getenv("MGO_PROFILE_OUT") : "profile.txt");
+    if (std::getenv("MGO_PROFILE")) {
+        const char* out = std::getenv("MGO_PROFILE_OUT") ? std::getenv("MGO_PROFILE_OUT") : "profile.txt";
+        profiler_stop(out);
+        vu_jit_dump(gs.vu1.jit, out);   // (VU1 code map, to attribute samples in generated code)
+    }
     std::printf("\n=== stopped after %llu instructions ===\n", (unsigned long long)emu.steps);
     std::printf("reason: %s\n", emu.halted ? emu.halt_reason.c_str() : stop_reason);
     std::printf("pc 0x%08X  ra 0x%08X  sp 0x%08X  thread %d\n", emu.cpu.pc, emu.cpu.r32(31), emu.cpu.r32(29), kernel.current);
@@ -367,6 +378,7 @@ int main(int argc, char** argv) {
                                  gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds,
                                  (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits);
     ee_block_report();
+    if (gs.fog_prims) std::printf("  fog requested (PRIM.FGE) by %llu primitives, not applied; FOGCOL %06llX\n",(unsigned long long)gs.fog_prims, (unsigned long long)(gs.reg[0x3D] & 0xFFFFFF));
     if (gs.rast_stats) gs.print_rast_stats();
     if (gs.gpu) {
         gs.gpu_drain();
@@ -394,9 +406,10 @@ int main(int argc, char** argv) {
                 (unsigned long long)gs.vu1.instructions, (unsigned long long)gs.vu1.kicks, (unsigned long long)gs.vu1.errors);
     if (gs.vu1.jit) {
         VuJitStats js = vu_jit_stats(gs.vu1.jit);
-        std::printf("\n  recompiler: %llu blocks compiled (%llu flushes), %llu block runs, %.1f%% of instructions compiled",
+        std::printf("\n  recompiler: %llu blocks compiled (%llu flushes), %llu block runs, %.1f%% of instructions compiled, %llu dead MAC results",
                     (unsigned long long)js.blocks, (unsigned long long)js.flushes, (unsigned long long)js.runs,
-                    gs.vu1.instructions ? 100.0 * (double)gs.vu1.jit_pairs / (double)gs.vu1.instructions : 0.0);
+                    gs.vu1.instructions ? 100.0 * (double)gs.vu1.jit_pairs / (double)gs.vu1.instructions : 0.0,
+                    (unsigned long long)js.dead_flags);
     }
     std::printf("\n  microprogram starts (byte address:count):");
     int shown = 0;
