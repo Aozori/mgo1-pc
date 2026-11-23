@@ -230,6 +230,8 @@ int main(int argc, char** argv) {
 
     if (std::getenv("MGO_PROFILE")) profiler_start(!std::getenv("MGO_PROFILE_GS"));   // debugging: sample where the emulator spends its time
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
+    // EXPERIMENT: device tick length (instructions between Devices::advance calls; 16 normally).
+    const uint64_t tick_len = [] { const char* v = std::getenv("MGO_TICK"); uint64_t t = v ? std::strtoull(v, nullptr, 10) : 16; return (t >= 16 && (t & (t - 1)) == 0) ? t : 16; }();
     while (!emu.halted && emu.steps < max_steps) {
         if (max_vblanks && dev.vblanks >= max_vblanks) { stop_reason = "VBlank limit reached"; break; }
         if (save_state_at && dev.vblanks == save_state_at) {
@@ -309,10 +311,10 @@ int main(int argc, char** argv) {
             uint64_t before = emu.steps;
             uint32_t step_pc = emu.cpu.pc, step_ra = emu.cpu.r32(31);
             if (per_step) ee_step(emu);
-            else ee_run(emu, std::min<uint64_t>(16 - (emu.steps & 15), max_steps - emu.steps));
+            else ee_run(emu, std::min<uint64_t>(tick_len - (emu.steps & (tick_len - 1)), max_steps - emu.steps));
             // 1 EE cycle per executed instruction; advance devices in small batches.
-            const bool tick = emu.steps != before && (emu.steps & 15) == 0;
-            if (tick) { dev.advance(16); gs.gs_publish(); }
+            const bool tick = emu.steps != before && (emu.steps & (tick_len - 1)) == 0;
+            if (tick) { dev.advance(tick_len); gs.gs_publish(); }
             if (watch_mem) {
                 uint32_t v = emu.mem.read32(watch_mem);
                 if (v != watch_val) {
@@ -364,8 +366,10 @@ int main(int argc, char** argv) {
     if (gs.threaded) std::printf("  GS workers: %d, %llu barriers, %llu whole-primitive commands; waited %llu times for queue space, %llu at syncs\n",
                                  gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds,
                                  (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits);
+    ee_block_report();
     if (gs.rast_stats) gs.print_rast_stats();
     if (gs.gpu) {
+        gs.gpu_drain();
         GsGpuStats st = gs_gpu_stats(*gs.gpu);
         std::printf("  Vulkan: %llu segments, %llu primitives, %llu tile passes, %llu submits, %llu frames presented, %.1f ms GPU time",
                     (unsigned long long)st.segments, (unsigned long long)st.prims, (unsigned long long)st.tiles, (unsigned long long)st.submits,

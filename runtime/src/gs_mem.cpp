@@ -653,6 +653,32 @@ bool Gs::tex_stq(const DrawCtx& d, const Vertex* const v[3], float S[3], float T
     return persp;
 }
 
+bool Gs::tex_read_rect(const GsCmd& c, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const {
+    const DrawCtx& d = c.d;
+    if (!d.tme) return false;
+    float umin = 0, umax = 0, vmin = 0, vmax = 0;
+    int nv = c.kind == 2 ? 3 : c.kind == 1 ? 2 : 1;
+    for (int i = 0; i < nv; i++) {
+        float u, t;
+        tex_coords(d, c.v[i], u, t);
+        if (i == 0) { umin = umax = u; vmin = vmax = t; }
+        else { umin = std::min(umin, u); umax = std::max(umax, u); vmin = std::min(vmin, t); vmax = std::max(vmax, t); }
+    }
+    // Sampled coordinates stay within the vertices' range (also with perspective, for
+    // Q of one sign); 1/64 texel covers float rounding.
+    const float m = 1.0f / 64;
+    int iu0 = (int)std::floor(umin - m), iu1 = (int)std::floor(umax + m), iv0 = (int)std::floor(vmin - m), iv1 = (int)std::floor(vmax + m);
+    auto span = [](int c0, int c1, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx, uint32_t& lo, uint32_t& hi) {
+        if (mode == 0 && (c0 < 0 || c1 >= (int)size)) { lo = 0; hi = size - 1; return; }
+        if (c1 - c0 > 2048) { lo = 0; hi = mode == 3 ? 1023 : size - 1; return; }
+        lo = ~0u; hi = 0;
+        for (int k = c0; k <= c1; k++) { uint32_t t = wrap_tex(k, size, mode, mn, mx); lo = std::min(lo, t); hi = std::max(hi, t); }
+    };
+    span(iu0, iu1, d.tw, d.wms, d.minu, d.maxu, x0, x1);
+    span(iv0, iv1, d.th, d.wmt, d.minv, d.maxv, y0, y1);
+    return true;
+}
+
 void Gs::draw_point(const DrawCtx& d, Raster& rs, const Vertex& v) {
     int x = (v.x - d.ofx16) >> 4, y = (v.y - d.ofy16) >> 4;
     if (!owns_row(rs, y)) return;
@@ -713,9 +739,22 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
     // Edge functions: w0 = E0 / area with E0 = A0*px + B0*py + C0 (and the same for
     // w1); stepping one pixel right adds A, so the loop has no division. Sums in
     // double keep the error far below a pixel even for large coordinates.
-    const double inv_area = 1.0 / (double)area;
-    const double A0 = (double)Y[1] - Y[2], B0 = (double)X[2] - X[1], C0 = (double)X[1] * Y[2] - (double)X[2] * Y[1];
-    const double A1 = (double)Y[2] - Y[0], B1 = (double)X[0] - X[2], C1 = (double)X[2] * Y[0] - (double)X[0] * Y[2];
+    double A0 = (double)Y[1] - Y[2], B0 = (double)X[2] - X[1], C0 = (double)X[1] * Y[2] - (double)X[2] * Y[1];
+    double A1 = (double)Y[2] - Y[0], B1 = (double)X[0] - X[2], C1 = (double)X[2] * Y[0] - (double)X[0] * Y[2];
+    double A2 = (double)Y[0] - Y[1], B2 = (double)X[1] - X[0], C2 = (double)X[0] * Y[1] - (double)X[1] * Y[0];
+    // Coverage is decided on the exact edge values (12.4 coordinates and pixel centres
+    // make every term an exact multiple of 1/256 in double) with a top-left rule: a
+    // pixel centre exactly on an edge belongs to the triangle for which that edge is a
+    // left or top edge, so two triangles sharing an edge draw each pixel on it exactly
+    // once (testing rounded float weights could drop it from both, or draw it twice).
+    // The edges are oriented so the interior is positive; the rule becomes a bias of
+    // +-1/512 per edge, so the test is three additions and compares.
+    const double area2 = C0 + C1 + C2;   // twice the signed area (exact)
+    if (area2 == 0) return;
+    if (area2 < 0) { A0 = -A0; B0 = -B0; C0 = -C0; A1 = -A1; B1 = -B1; C1 = -C1; A2 = -A2; B2 = -B2; C2 = -C2; }
+    const double inv_area = 1.0 / std::fabs(area2);
+    auto bias = [](double A, double B) { return A > 0 || (A == 0 && B > 0) ? 1.0 / 512 : -1.0 / 512; };
+    const double k0 = bias(A0, B0), k1 = bias(A1, B1), k2 = bias(A2, B2);
     // Only pixels inside the scissor can be written (put_pixel rejects the rest
     // before any effect). Rows outside it are skipped outright; on a row, the edge
     // sums still start at minx and are stepped across the clipped part, so every
@@ -733,18 +772,28 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
     for (int y = ys; y <= ye; y++) {
         if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
         double py = y + 0.5;
-        double e0 = A0 * (minx + 0.5) + B0 * py + C0, e1 = A1 * (minx + 0.5) + B1 * py + C1;
-        for (int x = minx; x < xs; x++) { e0 += A0; e1 += A1; }
-        for (int x = xs; x <= xe; x++, e0 += A0, e1 += A1) {
-            float w0 = (float)(e0 * inv_area), w1 = (float)(e1 * inv_area);
+        double e0 = A0 * (minx + 0.5) + B0 * py + C0 + k0, e1 = A1 * (minx + 0.5) + B1 * py + C1 + k1, e2 = A2 * (minx + 0.5) + B2 * py + C2 + k2;
+        for (int x = minx; x < xs; x++) { e0 += A0; e1 += A1; e2 += A2; }
+        for (int x = xs; x <= xe; x++, e0 += A0, e1 += A1, e2 += A2) {
+            if (!(e0 > 0) || !(e1 > 0) || !(e2 > 0)) continue;
+            float w0 = (float)((e0 - k0) * inv_area), w1 = (float)((e1 - k1) * inv_area);
             float w2 = 1.0f - w0 - w1;
-            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
             float r, g, bb, al;
             if (gouraud) {
                 r = w0 * a.r + w1 * b.r + w2 * c.r; g = w0 * a.g + w1 * b.g + w2 * c.g;
                 bb = w0 * a.b + w1 * b.b + w2 * c.b; al = w0 * a.a + w1 * b.a + w2 * c.a;
             } else { r = (float)c.r; g = (float)c.g; bb = (float)c.b; al = (float)c.a; }
-            rs.z = (uint32_t)std::min(4294967295.0, std::max(0.0, (double)w0 * a.z + (double)w1 * b.z + (double)w2 * c.z));
+            // Depth relative to vertex c's integer depth (as the GPU renderer): exact for
+            // constant depth. (w0*za + w1*zb + w2*zc with weights summing to 1 - epsilon
+            // dropped a constant depth by 1, failing GEQUAL against an equal depth: the
+            // dashed HUD bars.)
+            {
+                float zf = w0 * (float)((int64_t)a.z - (int64_t)c.z) + w1 * (float)((int64_t)b.z - (int64_t)c.z);
+                int64_t fl = (int64_t)zf;
+                if ((float)fl > zf) fl--;   // floor
+                int64_t zi = (int64_t)c.z + fl;
+                rs.z = (uint32_t)std::clamp<int64_t>(zi, 0, 4294967295LL);
+            }
             float uu = w0 * U[0] + w1 * U[1] + w2 * U[2], tt = w0 * T[0] + w1 * T[1] + w2 * T[2];
             if (persp) { float iq = 1.0f / (w0 * Q[0] + w1 * Q[1] + w2 * Q[2]); uu *= iq; tt *= iq; }
             sh(x, y, r, g, bb, al, uu, tt);
@@ -816,7 +865,7 @@ bool Gs::present_gpu(void* hwnd, int cw, int ch) const {
     uint32_t disp[7] = {(uint32_t)(dispfb & 0x1FF) * 32, fbw, (uint32_t)(dispfb >> 15) & 0x1F, (uint32_t)(dispfb >> 32) & 0x7FF,
                         (uint32_t)(dispfb >> 43) & 0x7FF, std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640)),
                         std::max(1u, std::min(dh, 1024u))};
-    flush_stage();
+    gpu_drain();
     return gs_gpu_present(*gpu, hwnd, disp, cw, ch);
 }
 
@@ -829,7 +878,7 @@ void Gs::display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) con
     w = std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640));
     h = std::max(1u, std::min(dh, 1024u));
     if (gpu_mode == 1) {   // only the displayed buffer comes back from the GPU (every frame)
-        flush_stage();
+        gpu_drain();
         PageSpan s = page_span(fbp, fbw, psm, dbx + w, dby + h);
         gs_gpu_flush_pages(*gpu, const_cast<uint32_t*>(vram.data()), s.first, s.count + 1);
         hazard_reset();

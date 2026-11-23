@@ -70,8 +70,7 @@ void Gs::gs_start_worker() {
         if (gpu) {
             gpu_mode = g && g[0] == '2' ? 2 : 1;
             std::printf("[gs] Vulkan renderer on %s%s\n", info.c_str(), gpu_mode == 2 ? " (compared with the software renderer)" : "");
-            if (gpu_mode == 1) { threaded = false; return; }
-            gs_gpu_quiet(*gpu);
+            if (gpu_mode != 1) gs_gpu_quiet(*gpu);
         } else {
             std::printf("[gs] Vulkan renderer unavailable (%s); drawing in software\n", info.c_str());
         }
@@ -81,6 +80,10 @@ void Gs::gs_start_worker() {
     unsigned hw = std::thread::hardware_concurrency();
     if (hw && hw < 6) n = std::max(1, (int)hw - 2);
     if (const char* e = std::getenv("MGO_GS_THREADS")) n = std::atoi(e);
+    // Vulkan: one worker feeds the GPU (binning, segments, driver submits and fence
+    // waits leave the emulation thread). Everything else that touches the GPU state
+    // (sync, readback, present, state load) first waits until it has caught up.
+    if (gpu_mode == 1) n = 1;
     nworkers = std::min(std::max(n, 1), MAX_WORKERS);
     ring.resize(RING_SIZE);
     stop_worker = false;
@@ -100,7 +103,7 @@ Gs::~Gs() {
 void Gs::state_loaded() {
     trx_banded = false;
     dctx_dirty = true;
-    if (gpu) gs_gpu_upload(*gpu, vram.data());
+    if (gpu) { gpu_drain(); gs_gpu_upload(*gpu, vram.data()); }
 }
 
 void Gs::gs_stop_worker() {
@@ -149,7 +152,9 @@ void Gs::worker_loop(int k) {
             }
         }
         GsCmd& c = ring[t % RING_SIZE];
-        if (c.kind == 5) {
+        if (gpu_mode == 1) {
+            gs_gpu_push(*gpu, c);
+        } else if (c.kind == 5) {
             // Barrier: wait until every worker has reached it (so all finished what came before).
             uint64_t target = (++barriers_passed) * (uint64_t)nworkers;
             barrier_arrive.fetch_add(1, std::memory_order_acq_rel);
@@ -220,7 +225,7 @@ void Gs::log_cmd(const GsCmd& c) const {
 void Gs::submit(GsCmd&& c) const {
     Gs& g = const_cast<Gs&>(*this);
     if (cmd_log) log_cmd(c);
-    if (gpu) {
+    if (gpu && !(gpu_mode == 1 && threaded)) {   // (threaded Vulkan: the worker pushes it)
         gs_gpu_push(*gpu, c);
         if (gpu_mode == 1) return;
     }
@@ -241,6 +246,19 @@ void Gs::submit(GsCmd&& c) const {
     if (head_local - head.load(std::memory_order_relaxed) >= 32) gs_publish();
 }
 
+void Gs::drain_workers() const {
+    gs_publish();
+    if (min_tail() != head_local) {
+        sync_waits++;
+        while (min_tail() != head_local) std::this_thread::yield();
+    }
+}
+
+void Gs::gpu_drain() const {
+    flush_stage();
+    if (threaded) drain_workers();
+}
+
 void Gs::gs_publish() const {
     if (!threaded || head_local == head.load(std::memory_order_relaxed)) return;
     head.store(head_local, std::memory_order_seq_cst);
@@ -248,12 +266,13 @@ void Gs::gs_publish() const {
 }
 
 void Gs::flush_stage() const {
-    if (trx_stage.empty()) return;
+    if (!trx_len) return;
     GsCmd c;
     c.kind = 4;
     c.excl = !trx_banded;
-    trx_left_bytes -= std::min<uint64_t>(trx_left_bytes, trx_stage.size());
-    c.data.swap(trx_stage);
+    trx_left_bytes -= std::min<uint64_t>(trx_left_bytes, trx_len);
+    c.data.assign(trx_stage.data(), trx_stage.data() + trx_len);
+    trx_len = 0;
     submit(std::move(c));
 }
 
@@ -261,16 +280,13 @@ void Gs::gs_sync() const {
     flush_stage();
     Gs& g = const_cast<Gs&>(*this);
     if (gpu_mode == 1) {
+        gpu_drain();
         gs_gpu_flush(*gpu, g.vram.data());
         hazard_reset();
         return;
     }
     if (threaded) {
-        gs_publish();
-        if (min_tail() != head_local) {
-            sync_waits++;
-            while (min_tail() != head_local) std::this_thread::yield();
-        }
+        drain_workers();
         hazard_reset();
         for (int k = 0; k < nworkers; k++) { g.pixels_drawn += rasters[k].pixels; rasters[k].pixels = 0; }
     } else {
@@ -441,8 +457,11 @@ void Gs::trx_start(uint32_t dir) {
 }
 
 void Gs::trx_data(const uint8_t* q) {
-    trx_stage.insert(trx_stage.end(), q, q + 16);
-    if (trx_stage.size() >= 64 * 1024) flush_stage();
+    // (A fixed buffer and a plain copy: this runs for every IMAGE qword, tens of
+    // millions per minute on busy maps; the batch is copied into its command once.)
+    std::memcpy(trx_stage.data() + trx_len, q, 16);
+    trx_len += 16;
+    if (trx_len >= TRX_STAGE) flush_stage();
 }
 
 namespace {
@@ -495,8 +514,10 @@ void Gs::exec(GsCmd& c, Raster& rs) {
 }
 
 void Gs::exec_cmd(GsCmd& c, Raster& rs) {
-    cmd_count++;
-    cur_cmd = &c;
+    if (watch_word >= 0) {   // (MGO_WATCH_PIXEL only: every worker writing these per command shares their cache line)
+        cmd_count++;
+        cur_cmd = &c;
+    }
     switch (c.kind) {
         case 0: draw_point(c.d, rs, c.v[0]); break;
         case 1: draw_sprite(c.d, rs, c.v[0], c.v[1]); break;

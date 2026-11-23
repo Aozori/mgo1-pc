@@ -702,30 +702,8 @@ void GsGpu::push(const Gs::GsCmd& c) {
                 std::vector<uint32_t> rd, wr;
                 auto add_rd = [&](uint32_t blk) { rd.push_back(blk); };
                 auto add_wr = [&](uint32_t blk) { wr.push_back(blk); };
-                if (d.tme) {   // texels it can sample: its coordinates' range (the whole texture when they wrap)
-                    float umin = 0, umax = 0, vmin = 0, vmax = 0;
-                    int nv = c.kind == 2 ? 3 : c.kind == 1 ? 2 : 1;
-                    for (int i = 0; i < nv; i++) {
-                        float u, t;
-                        gs.tex_coords(d, c.v[i], u, t);
-                        if (i == 0) { umin = umax = u; vmin = vmax = t; }
-                        else { umin = std::min(umin, u); umax = std::max(umax, u); vmin = std::min(vmin, t); vmax = std::max(vmax, t); }
-                    }
-                    // (Sampled coordinates stay within the vertices' range; 1/64 texel covers float rounding.)
-                    const float m = 1.0f / 64;
-                    int iu0 = (int)std::floor(umin - m), iu1 = (int)std::floor(umax + m), iv0 = (int)std::floor(vmin - m), iv1 = (int)std::floor(vmax + m);
-                    // Range of wrapped coordinates (as Gs::wrap_tex maps them).
-                    auto span = [](int c0, int c1, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx, uint32_t& lo, uint32_t& hi) {
-                        if (mode == 0 && (c0 < 0 || c1 >= (int)size)) { lo = 0; hi = size - 1; return; }
-                        if (c1 - c0 > 2048) { lo = 0; hi = mode == 3 ? 1023 : size - 1; return; }
-                        lo = ~0u; hi = 0;
-                        for (int c = c0; c <= c1; c++) { uint32_t t = Gs::wrap_tex(c, size, mode, mn, mx); lo = std::min(lo, t); hi = std::max(hi, t); }
-                    };
-                    uint32_t tx0, tx1, ty0, ty1;
-                    span(iu0, iu1, d.tw, d.wms, d.minu, d.maxu, tx0, tx1);
-                    span(iv0, iv1, d.th, d.wmt, d.minv, d.maxv, ty0, ty1);
-                    for_blocks(d.tbp, d.tbw, d.tpsm, tx0, ty0, tx1, ty1, add_rd);
-                }
+                uint32_t tx0, ty0, tx1, ty1;   // texels it can sample (the whole texture when its coordinates wrap)
+                if (gs.tex_read_rect(c, tx0, ty0, tx1, ty1)) for_blocks(d.tbp, d.tbw, d.tpsm, tx0, ty0, tx1, ty1, add_rd);
                 if (clut) for_blocks(d.cbp, 1, PSMCT32, 0, 0, 15, 15, add_rd);
                 for_blocks(d.fbp, d.fbw, d.psm, q.x0, q.y0, q.x1, q.y1, add_wr);
                 if (d.zte && d.zwrite) for_blocks(d.zbp, d.fbw, d.zpsm, q.x0, q.y0, q.x1, q.y1, add_wr);

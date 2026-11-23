@@ -172,6 +172,13 @@ void Gs::vif1_words(const uint8_t* data, size_t bytes) {
             }
             if (any) continue;
         } else if (vif_left && vif_cmd >= 0x60) {
+            if (vif_buf.empty() && (bytes - i) / 4 >= vif_left) {   // whole payload here: unpack in place
+                size_t n = vif_left;
+                vif_left = 0;
+                vif_unpack(data + i, n * 4);
+                i += n * 4;
+                continue;
+            }
             size_t n = std::min<size_t>(vif_left, (bytes - i) / 4);
             vif_buf.insert(vif_buf.end(), data + i, data + i + n * 4);
             vif_left -= (uint32_t)n;
@@ -276,19 +283,63 @@ void Gs::vif_data_word(uint32_t w) {
     }
 }
 
+namespace {
+// UNPACK fast path: no write mask, every element from the data (WL <= CL), mode 0
+// (as is) or 1 (plus ROW). COMPS components of BYTES each per element, packed.
+// Same results as the general loop in vif_unpack_flush.
+template <int COMPS, int BYTES>
+void unpack_fast(const uint8_t* src, uint8_t* vu, size_t vu_mask, uint32_t qaddr, uint32_t n, uint32_t wl, uint32_t cl,
+                 bool usn, const uint32_t* row) {
+    for (uint32_t i = 0, pos = 0; i < n; i++) {
+        uint32_t v[4];
+        for (int c = 0; c < COMPS; c++) {
+            if (BYTES == 4) std::memcpy(&v[c], src, 4);
+            else if (BYTES == 2) { uint16_t h; std::memcpy(&h, src, 2); v[c] = usn ? h : (uint32_t)(int32_t)(int16_t)h; }
+            else { uint8_t b = *src; v[c] = usn ? b : (uint32_t)(int32_t)(int8_t)b; }
+            src += BYTES;
+        }
+        if (COMPS == 1) v[1] = v[2] = v[3] = v[0];
+        else if (COMPS == 2) { v[2] = v[0]; v[3] = v[1]; }
+        if (row) for (int c = 0; c < (COMPS == 3 ? 3 : 4); c++) v[c] += row[c];
+        std::memcpy(vu + ((qaddr * 16) & vu_mask), v, COMPS == 3 ? 12 : 16);   // (V3: w left as is)
+        qaddr++;
+        if (++pos == wl) { pos = 0; qaddr += cl - wl; }
+    }
+}
+}  // namespace
+
 // Expand the collected UNPACK data into VU1 data memory.
 void Gs::vif_unpack_flush(bool) {
+    vif_unpack(vif_buf.data(), vif_buf.size());
+    vif_buf.clear();
+}
+
+void Gs::vif_unpack(const uint8_t* buf, size_t buf_size) {
     uint32_t cmd = vif_cmd, imm = vif_code & 0xFFFF;
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, comps = vn + 1;
     bool masked = (cmd >> 4) & 1, usn = (imm >> 14) & 1;
     uint32_t cl = vif_cycle & 0xFF, wl = (vif_cycle >> 8) & 0xFF;
     if (!cl || !wl) cl = wl = 1;
     uint32_t qaddr = vif_addr;
+    if (!masked && vif_mode <= 1 && wl <= cl && vl != 3 && buf_size >= (size_t)vif_num * comps * (4u >> vl)) {
+        const uint8_t* src = buf;
+        uint8_t* vu = vu1_data.data();
+        size_t m = vu1_data.size() - 16;
+        const uint32_t* row = vif_mode == 1 ? vif_row : nullptr;
+        switch (vn * 4 + vl) {
+#define MGO_UNPACK(VN, VL) case VN * 4 + VL: unpack_fast<VN + 1, (4 >> VL)>(src, vu, m, qaddr, vif_num, wl, cl, usn, row); break;
+            MGO_UNPACK(0, 0) MGO_UNPACK(0, 1) MGO_UNPACK(0, 2)
+            MGO_UNPACK(1, 0) MGO_UNPACK(1, 1) MGO_UNPACK(1, 2)
+            MGO_UNPACK(2, 0) MGO_UNPACK(2, 1) MGO_UNPACK(2, 2)
+            MGO_UNPACK(3, 0) MGO_UNPACK(3, 1) MGO_UNPACK(3, 2)
+#undef MGO_UNPACK
+        }
+        vif_unpack_qwords += vif_num;
+        return;
+    }
     size_t bitpos = 0;
     // Fields are 8, 16 or 32 bits, so they always start on a byte; bytes past the
     // data read as zero.
-    const uint8_t* buf = vif_buf.data();
-    const size_t buf_size = vif_buf.size();
     auto take_raw = [&](uint32_t width) -> uint32_t {
         uint32_t v = 0;
         size_t byte = bitpos / 8, nb = width / 8;
@@ -338,7 +389,6 @@ void Gs::vif_unpack_flush(bool) {
         qaddr++;
         if (wl < cl && pos == wl - 1) qaddr += cl - wl;
     }
-    vif_buf.clear();
 }
 
 // ---------------------------------------------------------------------------

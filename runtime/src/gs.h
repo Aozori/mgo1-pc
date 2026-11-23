@@ -162,7 +162,12 @@ struct Gs {
         uint32_t dir = 0;
         std::vector<uint8_t> data;        // IMAGE qwords
     };
+    // Texels a draw can sample: its vertices' coordinate range, wrapped as wrap_tex
+    // maps it (the whole texture when it wraps), inclusive. False without TME.
+    bool tex_read_rect(const GsCmd& c, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const;
     void gs_sync() const;                 // wait until every queued command has run (before reading VRAM)
+    void gpu_drain() const;               // Vulkan: wait until the GPU worker has pushed every queued command
+    void drain_workers() const;           // (wait until every worker has run every queued command)
     void gs_publish() const;              // hand queued commands to the workers now
     // After loading a state: any open transfer continues on one worker (its cursor
     // is `trx`), and the cached DrawCtx is decoded again.
@@ -263,7 +268,9 @@ struct Gs {
     mutable std::atomic<uint64_t> barrier_arrive{0};
     mutable Raster rasters[MAX_WORKERS];
     int nworkers = 0;
-    mutable std::vector<uint8_t> trx_stage;
+    static constexpr size_t TRX_STAGE = 64 * 1024;
+    mutable std::vector<uint8_t> trx_stage = std::vector<uint8_t>(TRX_STAGE);   // IMAGE qwords not yet queued (trx_len bytes)
+    mutable size_t trx_len = 0;
     mutable std::mutex wake_mtx;
     mutable std::condition_variable wake_cv;
     mutable std::atomic<int> sleepers{0};
@@ -307,6 +314,7 @@ struct Gs {
     void vif_start(uint32_t code);
     void vif_data_word(uint32_t w);
     void vif_unpack_flush(bool final);
+    void vif_unpack(const uint8_t* data, size_t bytes);   // UNPACK of the current command from data (bytes past it read as 0)
     void vif_msc(uint32_t addr_bytes);
 };
 

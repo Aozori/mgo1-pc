@@ -202,6 +202,10 @@ uint shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, flo
 
 float uf(uint w) { return uintBitsToFloat(w); }
 
+// Top-left rule on an oriented edge value e (interior > 0) with gradient (a, b):
+// inside, or exactly on a left (a > 0) or top (a == 0, b > 0) edge.
+bool covers(int64_t e, int64_t a, int64_t b) { return e > 0 || (e == 0 && (a > 0 || (a == 0 && b > 0))); }
+
 // ---- primitive kinds ----
 // 0 point:    ctx, x, y, rgba, z, u, v
 // 1 sprite:   ctx, x0, y0, x1, y1 (12.4, window), u0, v0, u1, v1, rgba, z
@@ -234,7 +238,19 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         float w0 = ((Y1 - Y2) * (qx - X1) + (X2 - X1) * (qy - Y1)) * inv_area;
         float w1 = ((Y2 - Y0) * (qx - X2) + (X0 - X2) * (qy - Y2)) * inv_area;
         float w2 = 1.0 - w0 - w1;
-        if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) return 0u;
+        // Coverage on exact edge values in 1/16 pixel (as Gs::draw_triangle): pixel
+        // centres on an edge belong to the triangle for which it is a left/top edge.
+        {
+            int64_t x0 = int64_t(round(X0 * 16.0)), x1 = int64_t(round(X1 * 16.0)), x2 = int64_t(round(X2 * 16.0));
+            int64_t y0 = int64_t(round(Y0 * 16.0)), y1 = int64_t(round(Y1 * 16.0)), y2 = int64_t(round(Y2 * 16.0));
+            int64_t px = int64_t(x) * 16 + 8, py = int64_t(y) * 16 + 8;
+            int64_t a0 = y1 - y2, b0 = x2 - x1, a1 = y2 - y0, b1 = x0 - x2, a2 = y0 - y1, b2 = x1 - x0;
+            int64_t e0 = a0 * (px - x1) + b0 * (py - y1);
+            int64_t e1 = a1 * (px - x2) + b1 * (py - y2);
+            int64_t e2 = a2 * (px - x0) + b2 * (py - y0);
+            int64_t s = (b2 * a1 - a2 * b1) > 0 ? int64_t(1) : int64_t(-1);   // orientation (sign of e0+e1+e2)
+            if (!covers(e0 * s, a0 * s, b0 * s) || !covers(e1 * s, a1 * s, b1 * s) || !covers(e2 * s, a2 * s, b2 * s)) return 0u;
+        }
         uint ca = up[o + 15], cb = up[o + 16], cc = up[o + 17];
         float r, g, bb, al;
         uint flags = up[o + 21];

@@ -1,16 +1,27 @@
 // EE (R5900) interpreter: one instruction per call. Reference implementation for
 // the future static recompiler; unimplemented instructions halt with a report.
+// Also an experimental block cache + x86 recompiler (MGO_EE_BLOCKS=1, off by default).
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
 
 #include "devices.h"
 #include "emu.h"
 #include "hle.h"
 #include "iop.h"
 #include "kernel.h"
+#include "x64_asm.h"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>   // (after the project headers: its macros clash with names in them)
 
 namespace {
 
@@ -664,6 +675,738 @@ inline void execute(Emu& e, Cpu& c, Memory& m, uint32_t pc, uint32_t iw) {
     // threads, emu.cpu now belongs to another thread and its own state applies.)
     if (in_delay && !e.halted && c.pc == pc + 4) c.pc = delay_target;
 }
+
+// ---------------------------------------------------------------------------
+// Block cache: straight-line runs of code decoded once into compact operations.
+//
+// A block starts at a pc and runs to a branch plus its delay slot, to the end of
+// its 4 KB page, to the next HLE-hooked pc, or to MAX_OPS. Common integer, load,
+// store and branch instructions run inline; anything else runs through execute()
+// one instruction at a time (OP_INTERP). The results are those of execute(), with
+// the same instruction count: a block stops at the budget (also between a branch
+// and its delay slot, leaving the branch pending as execute() would), and after
+// anything that can change what ee_run checks between instructions (a hardware
+// access, an interpreted instruction that bumped the interrupt epoch, changed pc
+// or left a branch pending, a store into the block itself).
+// A block is checked against the code in memory each time it is entered (its
+// words are kept), so code loaded or patched at runtime is never run stale.
+
+enum OpKind : uint8_t {
+    OP_INTERP,
+    OP_SLL, OP_SRL, OP_SRA, OP_SLLV, OP_SRLV, OP_SRAV, OP_DSLLV, OP_DSRLV, OP_DSRAV,
+    OP_MOVZ, OP_MOVN, OP_MFHI, OP_MTHI, OP_MFLO, OP_MTLO,
+    OP_ADDU, OP_SUBU, OP_AND, OP_OR, OP_XOR, OP_NOR, OP_SLT, OP_SLTU, OP_DADDU, OP_DSUBU,
+    OP_DSLL, OP_DSRL, OP_DSRA, OP_DSLL32, OP_DSRL32, OP_DSRA32,
+    OP_ADDIU, OP_SLTI, OP_SLTIU, OP_ANDI, OP_ORI, OP_XORI, OP_LUI, OP_DADDIU,
+    OP_LB, OP_LBU, OP_LH, OP_LHU, OP_LW, OP_LWU, OP_LD, OP_LQ, OP_LWC1,
+    OP_SB, OP_SH, OP_SW, OP_SD, OP_SQ, OP_SWC1,
+    OP_NOP,   // (SYNC, PREF, CACHE)
+    // Branches (the delay slot follows as the block's last operation).
+    OP_BEQ, OP_BNE, OP_BLEZ, OP_BGTZ, OP_BLTZ, OP_BGEZ, OP_J, OP_JR, OP_JALR,
+};
+constexpr uint8_t F_LIKELY = 1, F_LINK = 2;
+
+struct Op {
+    uint8_t k, d, s, t;   // kind, destination (rd/rt), sources
+    uint8_t f = 0;        // branch flags
+    uint32_t imm = 0;     // sign-extended immediate, shift amount, or jump target
+};
+
+struct Block {
+    uint32_t pc = 0, phys = 0;
+    std::vector<uint32_t> words;
+    std::vector<Op> ops;
+    bool ends_in_branch = false;
+    void* fn = nullptr;     // compiled code (x86), or none yet
+    uint64_t gen = 0;       // code buffer generation fn belongs to
+    uint32_t hits = 0;      // runs since built (compiled once hot)
+    std::vector<uint64_t> entries;   // compiled code address of each operation (entry at any of them)
+};
+
+constexpr uint32_t MAX_OPS = 64;
+
+inline bool is_branch(uint8_t k) { return k >= OP_BEQ; }
+
+// The operation for one instruction (OP_INTERP when it isn't run inline).
+Op decode(uint32_t w, uint32_t pc) {
+    Ins i{w};
+    const uint8_t rs = (uint8_t)i.rs(), rt = (uint8_t)i.rt(), rd = (uint8_t)i.rd();
+    Op o{OP_INTERP, 0, rs, rt};
+    auto rr = [&](uint8_t k) { if (rd) { o.k = k; o.d = rd; } };                         // rd = f(rs, rt)
+    auto sh = [&](uint8_t k, uint32_t amount) { if (rd) { o.k = k; o.d = rd; o.imm = amount; } };
+    auto ri = [&](uint8_t k, uint32_t v) { if (rt) { o.k = k; o.d = rt; o.imm = v; } };  // rt = f(rs, imm)
+    auto ld = [&](uint8_t k) { if (rt) { o.k = k; o.d = rt; o.imm = (uint32_t)i.simm(); } };
+    auto st = [&](uint8_t k) { o.k = k; o.imm = (uint32_t)i.simm(); };
+    auto br = [&](uint8_t k, uint8_t f) { o.k = k; o.f = f; o.imm = pc + 4 + ((uint32_t)i.simm() << 2); };
+    switch (i.op()) {
+        case 0x00:
+            switch (i.fn()) {
+                case 0x00: sh(OP_SLL, i.sa()); break;
+                case 0x02: sh(OP_SRL, i.sa()); break;
+                case 0x03: sh(OP_SRA, i.sa()); break;
+                case 0x04: rr(OP_SLLV); break;
+                case 0x06: rr(OP_SRLV); break;
+                case 0x07: rr(OP_SRAV); break;
+                case 0x08: o.k = OP_JR; break;
+                case 0x09: if (rd) { o.k = OP_JALR; o.d = rd; } break;
+                case 0x0A: rr(OP_MOVZ); break;
+                case 0x0B: rr(OP_MOVN); break;
+                case 0x0F: o.k = OP_NOP; break;
+                case 0x10: rr(OP_MFHI); break;
+                case 0x11: o.k = OP_MTHI; break;
+                case 0x12: rr(OP_MFLO); break;
+                case 0x13: o.k = OP_MTLO; break;
+                case 0x14: rr(OP_DSLLV); break;
+                case 0x16: rr(OP_DSRLV); break;
+                case 0x17: rr(OP_DSRAV); break;
+                case 0x20: case 0x21: rr(OP_ADDU); break;
+                case 0x22: case 0x23: rr(OP_SUBU); break;
+                case 0x24: rr(OP_AND); break;
+                case 0x25: rr(OP_OR); break;
+                case 0x26: rr(OP_XOR); break;
+                case 0x27: rr(OP_NOR); break;
+                case 0x2A: rr(OP_SLT); break;
+                case 0x2B: rr(OP_SLTU); break;
+                case 0x2C: case 0x2D: rr(OP_DADDU); break;
+                case 0x2E: case 0x2F: rr(OP_DSUBU); break;
+                case 0x38: sh(OP_DSLL, i.sa()); break;
+                case 0x3A: sh(OP_DSRL, i.sa()); break;
+                case 0x3B: sh(OP_DSRA, i.sa()); break;
+                case 0x3C: sh(OP_DSLL32, i.sa() + 32); break;
+                case 0x3E: sh(OP_DSRL32, i.sa() + 32); break;
+                case 0x3F: sh(OP_DSRA32, i.sa() + 32); break;
+            }
+            break;
+        case 0x01:
+            switch (rt) {
+                case 0x00: br(OP_BLTZ, 0); break;
+                case 0x01: br(OP_BGEZ, 0); break;
+                case 0x02: br(OP_BLTZ, F_LIKELY); break;
+                case 0x03: br(OP_BGEZ, F_LIKELY); break;
+                case 0x10: br(OP_BLTZ, F_LINK); break;
+                case 0x11: br(OP_BGEZ, F_LINK); break;
+                case 0x12: br(OP_BLTZ, F_LINK | F_LIKELY); break;
+                case 0x13: br(OP_BGEZ, F_LINK | F_LIKELY); break;
+            }
+            break;
+        case 0x02: o.k = OP_J; o.imm = ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2); break;
+        case 0x03: o.k = OP_J; o.f = F_LINK; o.imm = ((pc + 4) & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2); break;
+        case 0x04: br(OP_BEQ, 0); break;
+        case 0x05: br(OP_BNE, 0); break;
+        case 0x06: br(OP_BLEZ, 0); break;
+        case 0x07: br(OP_BGTZ, 0); break;
+        case 0x14: br(OP_BEQ, F_LIKELY); break;
+        case 0x15: br(OP_BNE, F_LIKELY); break;
+        case 0x16: br(OP_BLEZ, F_LIKELY); break;
+        case 0x17: br(OP_BGTZ, F_LIKELY); break;
+        case 0x08: case 0x09: ri(OP_ADDIU, (uint32_t)i.simm()); break;
+        case 0x0A: ri(OP_SLTI, (uint32_t)i.simm()); break;
+        case 0x0B: ri(OP_SLTIU, (uint32_t)i.simm()); break;
+        case 0x0C: ri(OP_ANDI, i.imm()); break;
+        case 0x0D: ri(OP_ORI, i.imm()); break;
+        case 0x0E: ri(OP_XORI, i.imm()); break;
+        case 0x0F: ri(OP_LUI, i.imm() << 16); break;
+        case 0x18: case 0x19: ri(OP_DADDIU, (uint32_t)i.simm()); break;
+        case 0x1E: ld(OP_LQ); break;
+        case 0x1F: st(OP_SQ); break;
+        case 0x20: ld(OP_LB); break;
+        case 0x21: ld(OP_LH); break;
+        case 0x23: ld(OP_LW); break;
+        case 0x24: ld(OP_LBU); break;
+        case 0x25: ld(OP_LHU); break;
+        case 0x27: ld(OP_LWU); break;
+        case 0x28: st(OP_SB); break;
+        case 0x29: st(OP_SH); break;
+        case 0x2B: st(OP_SW); break;
+        case 0x2F: case 0x33: o.k = OP_NOP; break;
+        case 0x31: o.k = OP_LWC1; o.d = rt; o.imm = (uint32_t)i.simm(); break;   // (fpr: no r0 rule)
+        case 0x39: st(OP_SWC1); break;
+        case 0x37: ld(OP_LD); break;
+        case 0x3F: st(OP_SD); break;
+    }
+    return o;
+}
+
+// RAM / scratchpad pointer for an address (as Memory::ptr), inline.
+inline uint8_t* fast_ptr(Memory& m, uint32_t a) {
+    if (a - SPR_BASE < SPR_SIZE) return &m.spr[a - SPR_BASE];
+    uint32_t p = ee_phys(a);
+    if (p < 0x10000000u) return &m.ram[p & (RAM_SIZE - 1)];
+    return nullptr;
+}
+
+struct BlockCache {
+    std::unordered_map<uint32_t, std::unique_ptr<Block>> blocks;
+    std::vector<Block*> table = std::vector<Block*>(1u << 16, nullptr);   // direct-mapped by pc
+    // Any pc inside a block (direct-mapped): entering there runs the rest of that block,
+    // so stopping at the budget doesn't start a new block at every resume point.
+    struct Cover { uint32_t pc = 1; uint32_t k = 0; Block* b = nullptr; };
+    std::vector<Cover> cover = std::vector<Cover>(1u << 16);
+    uint64_t built = 0, rebuilt = 0, compiled = 0, resets = 0, runs = 0, run_ops = 0;
+};
+BlockCache g_blocks;
+
+void build(Emu& e, Block& b, uint32_t pc, const uint8_t* page) {
+    b.pc = pc;
+    b.phys = ee_phys(pc);
+    b.words.clear();
+    b.ops.clear();
+    b.ends_in_branch = false;
+    b.fn = nullptr;
+    b.hits = 0;
+    const uint32_t page_end = (pc & ~0xFFFu) + 0x1000;
+    for (uint32_t a = pc; a < page_end && b.ops.size() < MAX_OPS; a += 4) {
+        if (a != pc && e.hle && e.hle->hooked(a)) break;   // (ee_run calls the hook there)
+        uint32_t w;
+        std::memcpy(&w, page + (a & 0xFFF), 4);
+        Op o = decode(w, a);
+        if (is_branch(o.k)) {
+            // Inline only with an inline, non-branch delay slot in this page; else the
+            // interpreter runs the branch (and then the slot, with the branch pending).
+            if (a + 4 < page_end) {
+                uint32_t w2;
+                std::memcpy(&w2, page + ((a + 4) & 0xFFF), 4);
+                Op slot = decode(w2, a + 4);
+                if (slot.k != OP_INTERP && !is_branch(slot.k)) {
+                    b.words.push_back(w); b.ops.push_back(o);
+                    b.words.push_back(w2); b.ops.push_back(slot);
+                    b.ends_in_branch = true;
+                    break;
+                }
+            }
+            if (b.ops.empty()) { o = Op{OP_INTERP, 0, 0, 0}; b.words.push_back(w); b.ops.push_back(o); }
+            break;
+        }
+        b.words.push_back(w);
+        b.ops.push_back(o);
+    }
+    for (uint32_t k = 1; k < (uint32_t)b.ops.size(); k++) {
+        uint32_t a = pc + k * 4;
+        g_blocks.cover[(a >> 2) & 0xFFFF] = BlockCache::Cover{a, k, &b};
+    }
+}
+
+// The block at pc, built or rebuilt as needed (nullptr: none for this pc).
+Block* block_at(Emu& e, Memory& m, uint32_t pc, uint32_t& k0) {
+    const uint8_t* code = fast_ptr(m, pc);
+    if (!code) return nullptr;
+    k0 = 0;
+    Block*& slot = g_blocks.table[(pc >> 2) & 0xFFFF];
+    Block* b = slot;
+    if (!b || b->pc != pc) {
+        const BlockCache::Cover& cv = g_blocks.cover[(pc >> 2) & 0xFFFF];
+        if (cv.pc == pc && cv.b && cv.b->pc + cv.k * 4 == pc && cv.k < cv.b->words.size() &&
+            std::memcmp(cv.b->words.data() + cv.k, code, (cv.b->words.size() - cv.k) * 4) == 0) {
+            k0 = cv.k;
+            return cv.b;
+        }
+        std::unique_ptr<Block>& owned = g_blocks.blocks[pc];
+        if (!owned) {
+            owned = std::make_unique<Block>();
+            build(e, *owned, pc, code - (pc & 0xFFF));
+            g_blocks.built++;
+            slot = owned.get();
+            return owned.get();
+        }
+        b = slot = owned.get();
+    }
+    if (std::memcmp(b->words.data(), code, b->words.size() * 4) != 0) {
+        build(e, *b, pc, code - (pc & 0xFFF));
+        g_blocks.rebuilt++;
+    }
+    return b;
+}
+
+// Runs block b from its start while e.steps < target (see the comment above).
+void run_block(Emu& e, Cpu& c, Memory& m, const Block& b, uint32_t k0, uint64_t target, uint64_t ep) {
+    u128* g = c.gpr;
+    const uint32_t n = (uint32_t)b.ops.size();
+    uint64_t steps = e.steps;
+    bool in_slot = false, taken = false;   // (the last operation ran a branch; this one is its delay slot)
+    uint32_t btarget = 0;
+    const uint32_t end_pc = b.pc + n * 4;
+    // pc after the operation at `pc`: the branch target after a taken branch's slot.
+    auto next_pc = [&](uint32_t pc) { return in_slot && taken ? btarget : pc + 4; };
+    auto stop = [&](uint32_t pc_next) { c.pc = pc_next; e.steps = steps; };
+    auto hw_changed = [&] { return e.halted || e.dev->irq_epoch != ep; };
+    for (uint32_t k = k0; k < n; k++) {
+        const uint32_t pc = b.pc + k * 4;
+        if (steps >= target) {   // budget used up: continue from here next time
+            c.pc = pc;
+            if (in_slot && taken) { c.branch_pending = true; c.branch_target = btarget; }
+            e.steps = steps;
+            return;
+        }
+        const Op& o = b.ops[k];
+        const uint8_t d = o.d;
+        const uint64_t a64 = g[o.s].lo, b64 = g[o.t].lo;
+        auto addr = [&] { return (uint32_t)(a64 + (uint64_t)(int64_t)(int32_t)o.imm); };
+        bool hw = false;   // a hardware access: check what ee_run checks
+        bool self_store = false;
+        auto store_check = [&](uint32_t a, uint32_t size) {
+            uint32_t p = ee_phys(a);
+            if (p < b.phys + n * 4 && p + size > b.phys) self_store = true;
+        };
+        switch (o.k) {
+            case OP_INTERP: {
+                e.steps = steps;
+                execute(e, c, m, pc, b.words[k]);
+                steps = e.steps;
+                if (hw_changed() || c.pc != pc + 4 || c.branch_pending) return;   // (pc, steps already set)
+                continue;
+            }
+            case OP_SLL: g[d].lo = sx32((uint32_t)b64 << o.imm); break;
+            case OP_SRL: g[d].lo = sx32((uint32_t)b64 >> o.imm); break;
+            case OP_SRA: g[d].lo = sx32((uint32_t)((int32_t)b64 >> o.imm)); break;
+            case OP_SLLV: g[d].lo = sx32((uint32_t)b64 << (a64 & 31)); break;
+            case OP_SRLV: g[d].lo = sx32((uint32_t)b64 >> (a64 & 31)); break;
+            case OP_SRAV: g[d].lo = sx32((uint32_t)((int32_t)b64 >> (a64 & 31))); break;
+            case OP_DSLLV: g[d].lo = b64 << (a64 & 63); break;
+            case OP_DSRLV: g[d].lo = b64 >> (a64 & 63); break;
+            case OP_DSRAV: g[d].lo = (uint64_t)((int64_t)b64 >> (a64 & 63)); break;
+            case OP_MOVZ: if (b64 == 0) g[d].lo = a64; break;
+            case OP_MOVN: if (b64 != 0) g[d].lo = a64; break;
+            case OP_MFHI: g[d].lo = c.hi; break;
+            case OP_MTHI: c.hi = a64; break;
+            case OP_MFLO: g[d].lo = c.lo; break;
+            case OP_MTLO: c.lo = a64; break;
+            case OP_ADDU: g[d].lo = sx32((uint32_t)a64 + (uint32_t)b64); break;
+            case OP_SUBU: g[d].lo = sx32((uint32_t)a64 - (uint32_t)b64); break;
+            case OP_AND: g[d].lo = a64 & b64; break;
+            case OP_OR: g[d].lo = a64 | b64; break;
+            case OP_XOR: g[d].lo = a64 ^ b64; break;
+            case OP_NOR: g[d].lo = ~(a64 | b64); break;
+            case OP_SLT: g[d].lo = (int64_t)a64 < (int64_t)b64; break;
+            case OP_SLTU: g[d].lo = a64 < b64; break;
+            case OP_DADDU: g[d].lo = a64 + b64; break;
+            case OP_DSUBU: g[d].lo = a64 - b64; break;
+            case OP_DSLL: case OP_DSLL32: g[d].lo = b64 << o.imm; break;
+            case OP_DSRL: case OP_DSRL32: g[d].lo = b64 >> o.imm; break;
+            case OP_DSRA: case OP_DSRA32: g[d].lo = (uint64_t)((int64_t)b64 >> o.imm); break;
+            case OP_ADDIU: g[d].lo = sx32((uint32_t)a64 + o.imm); break;
+            case OP_SLTI: g[d].lo = (int64_t)a64 < (int64_t)(int32_t)o.imm; break;
+            case OP_SLTIU: g[d].lo = a64 < (uint64_t)(int64_t)(int32_t)o.imm; break;
+            case OP_ANDI: g[d].lo = a64 & o.imm; break;
+            case OP_ORI: g[d].lo = a64 | o.imm; break;
+            case OP_XORI: g[d].lo = a64 ^ o.imm; break;
+            case OP_LUI: g[d].lo = sx32(o.imm); break;
+            case OP_DADDIU: g[d].lo = a64 + (uint64_t)(int64_t)(int32_t)o.imm; break;
+#define MGO_LOAD(KIND, T, READ, EXPR)                                                        \
+            case KIND: {                                                                     \
+                uint32_t a = addr();                                                         \
+                T v;                                                                         \
+                if (uint8_t* p = fast_ptr(m, a)) std::memcpy(&v, p, sizeof v);               \
+                else { e.steps = steps; c.pc = pc + 4; v = (T)m.READ(a); hw = true; }                        \
+                g[d].lo = EXPR;                                                              \
+                break;                                                                       \
+            }
+            MGO_LOAD(OP_LB, uint8_t, read8, (uint64_t)(int64_t)(int8_t)v)
+            MGO_LOAD(OP_LBU, uint8_t, read8, (uint64_t)v)
+            MGO_LOAD(OP_LH, uint16_t, read16, (uint64_t)(int64_t)(int16_t)v)
+            MGO_LOAD(OP_LHU, uint16_t, read16, (uint64_t)v)
+            MGO_LOAD(OP_LW, uint32_t, read32, (uint64_t)sx32(v))
+            MGO_LOAD(OP_LWU, uint32_t, read32, (uint64_t)v)
+            MGO_LOAD(OP_LD, uint64_t, read64, v)
+#undef MGO_LOAD
+            case OP_LQ: {
+                uint32_t a = addr() & ~15u;
+                if (uint8_t* p = fast_ptr(m, a)) { std::memcpy(&g[d].lo, p, 8); std::memcpy(&g[d].hi, p + 8, 8); }
+                else { e.steps = steps; c.pc = pc + 4; g[d].lo = m.read64(a); g[d].hi = m.read64(a + 8); hw = true; }
+                break;
+            }
+            case OP_LWC1: {
+                uint32_t a = addr(), v;
+                if (uint8_t* p = fast_ptr(m, a)) std::memcpy(&v, p, 4);
+                else { e.steps = steps; c.pc = pc + 4; v = m.read32(a); hw = true; }
+                std::memcpy(&c.fpr[d], &v, 4);
+                break;
+            }
+#define MGO_STORE(KIND, T, WRITE, VAL)                                                       \
+            case KIND: {                                                                     \
+                uint32_t a = addr();                                                         \
+                T v = (T)(VAL);                                                              \
+                if (uint8_t* p = fast_ptr(m, a)) { std::memcpy(p, &v, sizeof v); store_check(a, sizeof v); } \
+                else { e.steps = steps; c.pc = pc + 4; m.WRITE(a, v); hw = true; }                           \
+                break;                                                                       \
+            }
+            MGO_STORE(OP_SB, uint8_t, write8, b64)
+            MGO_STORE(OP_SH, uint16_t, write16, b64)
+            MGO_STORE(OP_SW, uint32_t, write32, b64)
+            MGO_STORE(OP_SD, uint64_t, write64, b64)
+#undef MGO_STORE
+            case OP_SWC1: {
+                uint32_t a = addr(), v;
+                std::memcpy(&v, &c.fpr[o.t], 4);
+                if (uint8_t* p = fast_ptr(m, a)) { std::memcpy(p, &v, 4); store_check(a, 4); }
+                else { e.steps = steps; c.pc = pc + 4; m.write32(a, v); hw = true; }
+                break;
+            }
+            case OP_SQ: {
+                uint32_t a = addr() & ~15u;
+                if (uint8_t* p = fast_ptr(m, a)) { std::memcpy(p, &g[o.t].lo, 8); std::memcpy(p + 8, &g[o.t].hi, 8); store_check(a, 16); }
+                else { e.steps = steps; c.pc = pc + 4; m.write64(a, g[o.t].lo); m.write64(a + 8, g[o.t].hi); hw = true; }
+                break;
+            }
+            case OP_NOP: break;
+            default: {   // branches (never in a delay slot: the builder puts an inline non-branch there)
+                bool cond = true;
+                uint32_t t = o.imm;
+                switch (o.k) {
+                    case OP_BEQ: cond = a64 == b64; break;
+                    case OP_BNE: cond = a64 != b64; break;
+                    case OP_BLEZ: cond = (int64_t)a64 <= 0; break;
+                    case OP_BGTZ: cond = (int64_t)a64 > 0; break;
+                    case OP_BLTZ: cond = (int64_t)a64 < 0; break;
+                    case OP_BGEZ: cond = (int64_t)a64 >= 0; break;
+                    case OP_JR: t = (uint32_t)a64; break;
+                    case OP_JALR: t = (uint32_t)a64; g[d].lo = pc + 8; break;
+                    default: break;   // OP_J (JAL with F_LINK)
+                }
+                if (o.f & F_LINK) g[31].lo = pc + 8;
+                steps++;
+                if (!cond && (o.f & F_LIKELY)) { stop(pc + 8); return; }   // delay slot annulled
+                in_slot = true; taken = cond; btarget = t;
+                continue;
+            }
+        }
+        steps++;
+        if (hw && hw_changed()) { stop(next_pc(pc)); return; }
+        if (self_store) { stop(next_pc(pc)); return; }   // (the block's own code may have changed)
+        if (in_slot) { stop(next_pc(pc)); return; }      // (the slot is a block's last operation)
+    }
+    stop(end_pc);
+}
+
+bool use_blocks() {
+    // Off by default: exact (same instruction counts and results), but not yet faster
+    // than execute() (see docs/NOTES.md). MGO_EE_BLOCKS=1 turns it on (MGO_EE_JIT=0: no x86).
+    static const bool on = [] { const char* v = std::getenv("MGO_EE_BLOCKS"); return v && v[0] == '1'; }();
+    return on;
+}
+
+// ---------------------------------------------------------------------------
+// x86-64 code for blocks (Windows ABI). A compiled block is
+//   void fn(Cpu* c, Emu* e, uint64_t* steps, uint64_t target)
+// and leaves exactly the state run_block() would. Integer ALU operations and
+// branches are inline; loads, stores and OP_INTERP call one C++ helper per kind
+// (mem_helper<K>), which does what run_block() does for that operation.
+// Registers: rbx = Cpu*, rsi = Emu*, rdi = &e.steps, r12 = steps, r13 = target,
+// r14 = branch taken (0/1), r15 = branch target.
+
+uint64_t g_ep = 0;   // interrupt epoch at ee_run's entry (what the helpers compare against)
+uint32_t g_entry_k = 0;   // operation a compiled block is entered at
+
+template <int K>
+int mem_helper(Emu* ep, Cpu* cp, const Block* bp, uint32_t k) {
+    Emu& e = *ep;
+    Cpu& c = *cp;
+    Memory& m = e.mem;
+    const Block& b = *bp;
+    const Op& o = b.ops[k];
+    const uint32_t pc = b.pc + k * 4;
+    u128* g = c.gpr;
+    if (K == OP_INTERP) {
+        execute(e, c, m, pc, b.words[k]);
+        return e.halted || e.dev->irq_epoch != g_ep || c.pc != pc + 4 || c.branch_pending;
+    }
+    const uint32_t a = (uint32_t)(g[o.s].lo + (uint64_t)(int64_t)(int32_t)o.imm);
+    const uint8_t d = o.d;
+    bool hw = false, self_store = false;
+    auto store_check = [&](uint32_t addr, uint32_t size) {
+        uint32_t p = ee_phys(addr);
+        if (p < b.phys + (uint32_t)b.ops.size() * 4 && p + size > b.phys) self_store = true;
+    };
+    auto slow = [&] { c.pc = pc + 4; hw = true; };
+    switch (K) {
+#define MGO_LOAD(KIND, T, READ, EXPR)                                             \
+        case KIND: {                                                              \
+            T v;                                                                  \
+            if (uint8_t* p = fast_ptr(m, a)) std::memcpy(&v, p, sizeof v);        \
+            else { slow(); v = (T)m.READ(a); }                                    \
+            g[d].lo = EXPR;                                                       \
+            break;                                                                \
+        }
+        MGO_LOAD(OP_LB, uint8_t, read8, (uint64_t)(int64_t)(int8_t)v)
+        MGO_LOAD(OP_LBU, uint8_t, read8, (uint64_t)v)
+        MGO_LOAD(OP_LH, uint16_t, read16, (uint64_t)(int64_t)(int16_t)v)
+        MGO_LOAD(OP_LHU, uint16_t, read16, (uint64_t)v)
+        MGO_LOAD(OP_LW, uint32_t, read32, (uint64_t)sx32(v))
+        MGO_LOAD(OP_LWU, uint32_t, read32, (uint64_t)v)
+        MGO_LOAD(OP_LD, uint64_t, read64, v)
+#undef MGO_LOAD
+        case OP_LQ: {
+            uint32_t q = a & ~15u;
+            if (uint8_t* p = fast_ptr(m, q)) { std::memcpy(&g[d].lo, p, 8); std::memcpy(&g[d].hi, p + 8, 8); }
+            else { slow(); g[d].lo = m.read64(q); g[d].hi = m.read64(q + 8); }
+            break;
+        }
+        case OP_LWC1: {
+            uint32_t v;
+            if (uint8_t* p = fast_ptr(m, a)) std::memcpy(&v, p, 4);
+            else { slow(); v = m.read32(a); }
+            std::memcpy(&c.fpr[d], &v, 4);
+            break;
+        }
+#define MGO_STORE(KIND, T, WRITE)                                                 \
+        case KIND: {                                                              \
+            T v = (T)g[o.t].lo;                                                   \
+            if (uint8_t* p = fast_ptr(m, a)) { std::memcpy(p, &v, sizeof v); store_check(a, sizeof v); } \
+            else { slow(); m.WRITE(a, v); }                                       \
+            break;                                                                \
+        }
+        MGO_STORE(OP_SB, uint8_t, write8)
+        MGO_STORE(OP_SH, uint16_t, write16)
+        MGO_STORE(OP_SW, uint32_t, write32)
+        MGO_STORE(OP_SD, uint64_t, write64)
+#undef MGO_STORE
+        case OP_SWC1: {
+            uint32_t v;
+            std::memcpy(&v, &c.fpr[o.t], 4);
+            if (uint8_t* p = fast_ptr(m, a)) { std::memcpy(p, &v, 4); store_check(a, 4); }
+            else { slow(); m.write32(a, v); }
+            break;
+        }
+        case OP_SQ: {
+            uint32_t q = a & ~15u;
+            if (uint8_t* p = fast_ptr(m, q)) { std::memcpy(p, &g[o.t].lo, 8); std::memcpy(p + 8, &g[o.t].hi, 8); store_check(q, 16); }
+            else { slow(); m.write64(q, g[o.t].lo); m.write64(q + 8, g[o.t].hi); }
+            break;
+        }
+        default: break;
+    }
+    e.steps++;
+    return (hw && (e.halted || e.dev->irq_epoch != g_ep)) || self_store;
+}
+
+using HelperFn = int (*)(Emu*, Cpu*, const Block*, uint32_t);
+HelperFn helper_for(uint8_t k) {
+    switch (k) {
+#define H(K) case K: return &mem_helper<K>;
+        H(OP_INTERP) H(OP_LB) H(OP_LBU) H(OP_LH) H(OP_LHU) H(OP_LW) H(OP_LWU) H(OP_LD) H(OP_LQ) H(OP_LWC1)
+        H(OP_SB) H(OP_SH) H(OP_SW) H(OP_SD) H(OP_SQ) H(OP_SWC1)
+#undef H
+        default: return nullptr;
+    }
+}
+
+using BlockFn = void (*)(Cpu*, Emu*, uint64_t*, uint64_t);
+
+struct CodeBuf {
+    uint8_t* base = nullptr;
+    size_t size = 0, used = 0, committed = 0;
+    uint64_t generation = 1;   // bumped when the buffer is reset (compiled code dropped)
+    bool tried = false;
+};
+CodeBuf g_code;
+
+bool use_jit() {
+    static const bool on = [] { const char* v = std::getenv("MGO_EE_JIT"); return !(v && v[0] == '0'); }();
+    return on;
+}
+
+// x86 for block b; nullptr when out of code space (the caller resets and retries)
+// or without executable memory.
+void* compile(Block& b) {
+    using namespace x64;
+    if (!g_code.tried) {
+        g_code.tried = true;
+        g_code.size = 256u << 20;   // reserved; committed 4 MB at a time as it fills
+        g_code.base = (uint8_t*)VirtualAlloc(nullptr, g_code.size, MEM_RESERVE, PAGE_NOACCESS);
+    }
+    if (g_code.base && g_code.used + (64u << 10) > g_code.committed && g_code.committed < g_code.size) {
+        size_t grow = std::min<size_t>(4u << 20, g_code.size - g_code.committed);
+        if (VirtualAlloc(g_code.base + g_code.committed, grow, MEM_COMMIT, PAGE_EXECUTE_READWRITE)) g_code.committed += grow;
+    }
+    if (!g_code.base) return nullptr;
+    Asm as{g_code.base + g_code.used, g_code.base + g_code.committed};
+    uint8_t* start = as.p;
+    const int32_t GPR = (int32_t)offsetof(Cpu, gpr), HI = (int32_t)offsetof(Cpu, hi), LO = (int32_t)offsetof(Cpu, lo);
+    const int32_t PC = (int32_t)offsetof(Cpu, pc), BP = (int32_t)offsetof(Cpu, branch_pending), BT = (int32_t)offsetof(Cpu, branch_target);
+    auto G = [&](int r) { return at(RBX, GPR + r * 16); };
+    auto set_pc_imm = [&](uint32_t v) { as.movi(at(RBX, PC), v); };
+
+    // Prologue: 7 pushes + return address = 64 bytes; 32 bytes of shadow space keep rsp aligned.
+    for (int r : {RBX, RSI, RDI, R12, R13, R14, R15}) as.push(r);
+    as.alui64(5, RSP, 32);
+    as.movrr64(RBX, RCX);
+    as.movrr64(RSI, RDX);
+    as.movrr64(RDI, R8);
+    as.movrr64(R13, R9);
+    as.mov64(R12, at(RDI, 0));
+    as.alu64(0x31, R14, R14);
+    as.alu64(0x31, R15, R15);
+    // Entered past the first operation: jump through the entry table.
+    b.entries.assign(b.ops.size(), 0);
+    as.movri64(RAX, (uint64_t)&g_entry_k);
+    as.mov(RAX, at(RAX, 0));
+    as.alu(0x85, RAX, RAX);
+    uint8_t* first = as.jcc(C_E);
+    as.shift(4, RAX, 3, true);
+    as.movri64(RCX, (uint64_t)b.entries.data());
+    as.m(0, false, {0xFF}, 4, at(RCX, RAX, 0));   // jmp [rcx + rax]
+    as.bind(first);
+
+    struct Fix { uint8_t* at; int stub; uint32_t pc; };
+    std::vector<Fix> budget_fix, exit_fix;   // stubs: budget (c.pc = pc), exit after op (c.pc = next pc)
+    std::vector<uint8_t*> to_epilogue, likely_fix;
+    std::vector<uint32_t> likely_pc;
+    const uint32_t n = (uint32_t)b.ops.size();
+    for (uint32_t k = 0; k < n; k++) {
+        const Op& o = b.ops[k];
+        const uint32_t pc = b.pc + k * 4;
+        const bool slot = b.ends_in_branch && k == n - 1;
+        b.entries[k] = (uint64_t)as.p;
+        as.alu64(0x39, R12, R13);                    // cmp steps, target
+        budget_fix.push_back({as.jcc(3), slot ? 1 : 0, pc});   // jae
+        const int d = o.d, s = o.s, t = o.t;
+        auto st_lo = [&](int reg) { as.mov64(G(d), reg); };
+        bool helper = false;
+        switch (o.k) {
+            case OP_SLL: as.mov(RAX, G(t)); as.shift(4, RAX, (int)o.imm, false); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_SRL: as.mov(RAX, G(t)); as.shift(5, RAX, (int)o.imm, false); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_SRA: as.mov(RAX, G(t)); as.shift(7, RAX, (int)o.imm, false); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_SLLV: as.mov(RCX, G(s)); as.mov(RAX, G(t)); as.shiftcl(4, RAX, false); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_SRLV: as.mov(RCX, G(s)); as.mov(RAX, G(t)); as.shiftcl(5, RAX, false); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_SRAV: as.mov(RCX, G(s)); as.mov(RAX, G(t)); as.shiftcl(7, RAX, false); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_DSLLV: as.mov(RCX, G(s)); as.mov64(RAX, G(t)); as.shiftcl(4, RAX, true); st_lo(RAX); break;
+            case OP_DSRLV: as.mov(RCX, G(s)); as.mov64(RAX, G(t)); as.shiftcl(5, RAX, true); st_lo(RAX); break;
+            case OP_DSRAV: as.mov(RCX, G(s)); as.mov64(RAX, G(t)); as.shiftcl(7, RAX, true); st_lo(RAX); break;
+            case OP_MOVZ: case OP_MOVN: {
+                as.mov64(RAX, G(t));
+                as.alu64(0x85, RAX, RAX);
+                uint8_t* skip = as.jcc(o.k == OP_MOVZ ? C_NE : C_E);
+                as.mov64(RAX, G(s));
+                st_lo(RAX);
+                as.bind(skip);
+                break;
+            }
+            case OP_MFHI: as.mov64(RAX, at(RBX, HI)); st_lo(RAX); break;
+            case OP_MFLO: as.mov64(RAX, at(RBX, LO)); st_lo(RAX); break;
+            case OP_MTHI: as.mov64(RAX, G(s)); as.mov64(at(RBX, HI), RAX); break;
+            case OP_MTLO: as.mov64(RAX, G(s)); as.mov64(at(RBX, LO), RAX); break;
+            case OP_ADDU: as.mov(RAX, G(s)); as.mov(RCX, G(t)); as.alu(0x01, RAX, RCX); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_SUBU: as.mov(RAX, G(s)); as.mov(RCX, G(t)); as.alu(0x29, RAX, RCX); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_AND: as.mov64(RAX, G(s)); as.mov64(RCX, G(t)); as.alu64(0x21, RAX, RCX); st_lo(RAX); break;
+            case OP_OR: as.mov64(RAX, G(s)); as.mov64(RCX, G(t)); as.alu64(0x09, RAX, RCX); st_lo(RAX); break;
+            case OP_XOR: as.mov64(RAX, G(s)); as.mov64(RCX, G(t)); as.alu64(0x31, RAX, RCX); st_lo(RAX); break;
+            case OP_NOR: as.mov64(RAX, G(s)); as.mov64(RCX, G(t)); as.alu64(0x09, RAX, RCX); as.not64(RAX); st_lo(RAX); break;
+            case OP_SLT: case OP_SLTU:
+                as.mov64(RCX, G(s)); as.mov64(RDX, G(t)); as.alu64(0x39, RCX, RDX);
+                as.setcc(o.k == OP_SLT ? C_L : C_B, RAX); as.movzx8r(RAX, RAX); st_lo(RAX);
+                break;
+            case OP_DADDU: as.mov64(RAX, G(s)); as.mov64(RCX, G(t)); as.alu64(0x01, RAX, RCX); st_lo(RAX); break;
+            case OP_DSUBU: as.mov64(RAX, G(s)); as.mov64(RCX, G(t)); as.alu64(0x29, RAX, RCX); st_lo(RAX); break;
+            case OP_DSLL: case OP_DSLL32: as.mov64(RAX, G(t)); if (o.imm) as.shift(4, RAX, (int)o.imm, true); st_lo(RAX); break;
+            case OP_DSRL: case OP_DSRL32: as.mov64(RAX, G(t)); if (o.imm) as.shift(5, RAX, (int)o.imm, true); st_lo(RAX); break;
+            case OP_DSRA: case OP_DSRA32: as.mov64(RAX, G(t)); if (o.imm) as.shift(7, RAX, (int)o.imm, true); st_lo(RAX); break;
+            case OP_ADDIU: as.mov(RAX, G(s)); as.alui(0, RAX, o.imm); as.movsxd(RAX, RAX); st_lo(RAX); break;
+            case OP_SLTI: case OP_SLTIU:
+                as.mov64(RCX, G(s)); as.alui64(7, RCX, o.imm);
+                as.setcc(o.k == OP_SLTI ? C_L : C_B, RAX); as.movzx8r(RAX, RAX); st_lo(RAX);
+                break;
+            case OP_ANDI: as.mov64(RAX, G(s)); as.alui64(4, RAX, o.imm); st_lo(RAX); break;
+            case OP_ORI: as.mov64(RAX, G(s)); as.alui64(1, RAX, o.imm); st_lo(RAX); break;
+            case OP_XORI: as.mov64(RAX, G(s)); as.alui64(6, RAX, o.imm); st_lo(RAX); break;
+            case OP_LUI: as.movri64s(RAX, o.imm); st_lo(RAX); break;
+            case OP_DADDIU: as.mov64(RAX, G(s)); as.alui64(0, RAX, o.imm); st_lo(RAX); break;
+            case OP_NOP: break;
+            case OP_BEQ: case OP_BNE: case OP_BLEZ: case OP_BGTZ: case OP_BLTZ: case OP_BGEZ: case OP_J: case OP_JR: case OP_JALR: {
+                // r14 = taken, r15 = target; links written after the sources are read.
+                switch (o.k) {
+                    case OP_BEQ: case OP_BNE:
+                        as.mov64(RCX, G(s)); as.mov64(RDX, G(t)); as.alu64(0x39, RCX, RDX);
+                        as.setcc(o.k == OP_BEQ ? C_E : C_NE, RAX); as.movzx8r(R14, RAX);
+                        as.movri(R15, o.imm);
+                        break;
+                    case OP_BLEZ: case OP_BGTZ: case OP_BLTZ: case OP_BGEZ: {
+                        as.mov64(RCX, G(s)); as.alui64(7, RCX, 0);
+                        int cc = o.k == OP_BLEZ ? C_LE : o.k == OP_BGTZ ? C_G : o.k == OP_BLTZ ? C_L : C_GE;
+                        as.setcc(cc, RAX); as.movzx8r(R14, RAX);
+                        as.movri(R15, o.imm);
+                        break;
+                    }
+                    case OP_J: as.movri(R14, 1); as.movri(R15, o.imm); break;
+                    case OP_JR: as.movri(R14, 1); as.mov(R15, G(s)); break;
+                    case OP_JALR: as.movri(R14, 1); as.mov(R15, G(s)); as.movri(RAX, pc + 8); st_lo(RAX); break;
+                    default: break;
+                }
+                if (o.f & F_LINK) { as.movri(RAX, pc + 8); as.mov64(G(31), RAX); }
+                as.alui64(0, R12, 1);   // steps++
+                if (o.f & F_LIKELY) {   // not taken: the delay slot is annulled
+                    as.alu64(0x85, R14, R14);
+                    likely_fix.push_back(as.jcc(C_E));
+                    likely_pc.push_back(pc + 8);
+                }
+                continue;
+            }
+            default: helper = true; break;
+        }
+        if (helper) {
+            HelperFn fn = helper_for(o.k);
+            as.mov64(at(RDI, 0), R12);
+            as.movrr64(RCX, RSI);
+            as.movrr64(RDX, RBX);
+            as.movri64(R8, (uint64_t)&b);
+            as.movri(R9, k);
+            as.call((const void*)fn);
+            as.mov64(R12, at(RDI, 0));
+            as.alu(0x85, RAX, RAX);
+            if (o.k == OP_INTERP) to_epilogue.push_back(as.jcc(C_NE));   // (execute set pc)
+            else exit_fix.push_back({as.jcc(C_NE), slot ? 1 : 0, pc});
+        } else {
+            as.alui64(0, R12, 1);   // steps++
+        }
+    }
+    // End of the block: pc after the last operation (the branch target after a taken branch's slot).
+    if (b.ends_in_branch) {
+        as.movri(RAX, b.pc + n * 4);
+        as.alu64(0x85, R14, R14);
+        as.cmov(C_NE, RAX, R15);
+        as.mov(at(RBX, PC), RAX);
+    } else {
+        set_pc_imm(b.pc + n * 4);
+    }
+    to_epilogue.push_back(as.jmp());
+    // Stubs.
+    for (const Fix& f : budget_fix) {
+        as.bind(f.at);
+        set_pc_imm(f.pc);
+        if (f.stub) {   // budget ended between a branch and its slot: leave it pending if taken
+            as.alu64(0x85, R14, R14);
+            uint8_t* nt = as.jcc(C_E);
+            as.mov8i(at(RBX, BP), 1);
+            as.mov(at(RBX, BT), R15);
+            as.bind(nt);
+        }
+        to_epilogue.push_back(as.jmp());
+    }
+    for (const Fix& f : exit_fix) {
+        as.bind(f.at);
+        if (f.stub) {
+            as.movri(RAX, f.pc + 4);
+            as.alu64(0x85, R14, R14);
+            as.cmov(C_NE, RAX, R15);
+            as.mov(at(RBX, PC), RAX);
+        } else {
+            set_pc_imm(f.pc + 4);
+        }
+        to_epilogue.push_back(as.jmp());
+    }
+    for (size_t i = 0; i < likely_fix.size(); i++) {
+        as.bind(likely_fix[i]);
+        set_pc_imm(likely_pc[i]);
+        to_epilogue.push_back(as.jmp());
+    }
+    // Epilogue.
+    for (uint8_t* j : to_epilogue) as.bind(j);
+    as.mov64(at(RDI, 0), R12);
+    as.alui64(0, RSP, 32);
+    for (int r : {R15, R14, R13, R12, RDI, RSI, RBX}) as.pop(r);
+    as.ret();
+    if (as.full) return nullptr;
+    g_code.used = (size_t)(as.p - g_code.base + 15) & ~(size_t)15;
+    return start;
+}
 }  // namespace
 
 void ee_step(Emu& e) {
@@ -723,6 +1466,8 @@ void ee_run(Emu& e, uint64_t budget) {
     Cpu& c = e.cpu;
     Memory& m = e.mem;
     const uint64_t target = e.steps + budget;
+    const bool blocks = use_blocks();
+    const bool jit = blocks && use_jit();
     while (!e.halted && e.steps < target) {
         const uint64_t s0 = e.steps;
         const uint64_t ep = e.dev ? e.dev->irq_epoch : 0;
@@ -740,10 +1485,47 @@ void ee_run(Emu& e, uint64_t budget) {
                 if (!base) break;   // (magic return addresses, bad fetches: ee_step)
                 page = pc & ~0xFFFu;
             }
+            if (blocks && !c.branch_pending && !e.trace) {
+                uint32_t k0 = 0;
+                if (Block* b = block_at(e, m, pc, k0)) {
+                    if (jit && (b->fn || ++b->hits >= 8)) {   // (one-off entry points stay interpreted)
+                        if (!b->fn || b->gen != g_code.generation) {
+                            b->fn = compile(*b);
+                            g_blocks.compiled++;
+                            if (!b->fn && g_code.base) {   // code buffer full: drop all compiled code
+                                g_code.used = 0;
+                                g_code.generation++;
+                                g_blocks.resets++;
+                                b->fn = compile(*b);
+                            }
+                            b->gen = g_code.generation;
+                        }
+                    }
+                    g_blocks.runs++;
+                    g_blocks.run_ops += b->ops.size() - k0;
+                    if (jit && b->fn) {
+                        g_ep = ep;
+                        g_entry_k = k0;
+                        ((BlockFn)b->fn)(&c, &e, &e.steps, target);
+                    } else {
+                        run_block(e, c, m, *b, k0, target, ep);
+                    }
+                    if (e.halted || e.dev->irq_epoch != ep) break;
+                    continue;
+                }
+            }
             uint32_t iw;
             std::memcpy(&iw, base + (pc & 0xFFF), 4);
             execute(e, c, m, pc, iw);
             if (e.halted || e.dev->irq_epoch != ep) break;
         }
     }
+}
+
+void ee_block_report() {
+    if (!g_blocks.built) return;
+    std::printf("  EE blocks: %llu built, %llu rebuilt, %llu compiled (%llu code resets, %.1f MB used), %llu runs, %.1f ops per block\n",
+                (unsigned long long)g_blocks.built, (unsigned long long)g_blocks.rebuilt, (unsigned long long)g_blocks.compiled,
+                (unsigned long long)g_blocks.resets, g_code.used / 1048576.0, (unsigned long long)g_blocks.runs,
+                g_blocks.runs ? (double)g_blocks.run_ops / (double)g_blocks.runs : 0.0);
 }
