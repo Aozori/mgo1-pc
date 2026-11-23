@@ -113,6 +113,7 @@ bool load_state(Emu& e, const std::string& path, std::string& error) {
     kernel_io(r, *e.kernel);
     e.kernel->refresh_handler_masks();
     devices_io(r, *e.dev);
+    e.dev->tick_steps = e.steps & ~15ull;   // (device time is caught up to here)
     bool ok = r.ok && gs_state_load(*e.gs, r);
     if (ok) e.iop->state_io(r);
     if (ok) ok = r.ok && net_state_load(r);

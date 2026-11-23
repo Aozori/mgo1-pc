@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <immintrin.h>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -94,7 +95,8 @@ struct GsGpu {
     void use_ring(int i) { cur = i; up = rings[i].up; dset = rings[i].dset; cmd = rings[i].cmd; fence = rings[i].fence; }
     void wait_ring(int i) {
         if (!rings[i].busy) return;
-        vkWaitForFences(dev, 1, &rings[i].fence, VK_TRUE, UINT64_MAX);
+        VkResult wr = vkWaitForFences(dev, 1, &rings[i].fence, VK_TRUE, UINT64_MAX);
+        if (wr != VK_SUCCESS) vk_error("vkWaitForFences", wr);
         rings[i].busy = false;
         if (rings[i].timed) {
             uint64_t t[2] = {};
@@ -104,6 +106,13 @@ struct GsGpu {
         }
     }
     void wait_all() { for (int i = 0; i < RINGS; i++) wait_ring(i); }
+    void vk_error(const char* what, VkResult r) {   // (reported once each: a lost device fails every call after)
+        static int shown = 0;
+        if (shown++ < 4)
+            std::fprintf(stderr, "[gpu] %s failed: VkResult %d%s (frame %llu, submit %llu, %llu presents)\n", what, (int)r,
+                         r == VK_ERROR_DEVICE_LOST ? " (device lost: nothing is drawn after this)" : "",
+                         (unsigned long long)gs.frames_displayed, (unsigned long long)stats.submits, (unsigned long long)stats.presents);
+    }
 
     // ---- presenting straight from GS memory (window) ----
     bool wsi = false;                 // surface + swapchain extensions enabled
@@ -519,6 +528,13 @@ void GsGpu::close_segment() {
             for (uint32_t tx = r.tx0; tx <= r.tx1; tx++) u[s.idx_off + tile_count[ty * 256 + tx]++] = p;
     }
     for (uint32_t t : touched) tile_count[t] = 0;
+    // The upload ring is usually device-local host-visible (BAR) memory, which the CPU
+    // writes write-combined: the stores sit in this core's WC buffers until something
+    // serialising drains them. The segment may be submitted from another thread (the
+    // window's present runs on the emulation thread, after the GPU worker built the
+    // segment), and a plain release store doesn't drain them: without this fence the
+    // GPU could read a half-written segment (garbage indices -> device lost).
+    _mm_sfence();
     stats.tiles += s.ntiles;
     stats.segments++;
     if (s.snap) stats.snap_segments++;
@@ -850,7 +866,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         si.signalSemaphoreCount = 1; si.pSignalSemaphores = &pr->signal;
     }
     vkResetFences(dev, 1, &fence);
-    vkQueueSubmit(queue, 1, &si, fence);
+    if (VkResult sr = vkQueueSubmit(queue, 1, &si, fence); sr != VK_SUCCESS) vk_error("vkQueueSubmit", sr);
     if (pr) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &pr->signal;

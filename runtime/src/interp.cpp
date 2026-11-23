@@ -1412,6 +1412,7 @@ void* compile(Block& b) {
 void ee_step(Emu& e) {
     Cpu& c = e.cpu;
     Memory& m = e.mem;
+    if (e.dev) e.dev->sync();
     // (Only while the thread still runs: after the trap, with no other thread ready,
     // its context stays loaded and must idle below instead of trapping again forever.)
     // (Kernel entry/exit paths may change what is deliverable: they bump the epoch.)
@@ -1462,10 +1463,17 @@ void ee_step(Emu& e) {
 // RAM): magic return addresses aren't fetchable and HLE hooks are tested here,
 // so those instructions run without the checks. Anything else goes back to
 // ee_step for the next instruction.
-void ee_run(Emu& e, uint64_t budget) {
+void ee_run(Emu& e, uint64_t budget, bool to_tick) {
     Cpu& c = e.cpu;
     Memory& m = e.mem;
-    const uint64_t target = e.steps + budget;
+    uint64_t target = e.steps + budget;
+    const uint64_t ep_entry = e.dev ? e.dev->irq_epoch : 0;
+    // to_tick: the budget spans several device ticks, valid only while nothing changes
+    // what the next device event is. After anything that bumped the epoch (a register
+    // access, syscall, HLE call, kernel entry), stop at the end of the current tick.
+    auto shrink = [&] {
+        if (to_tick && e.dev && e.dev->irq_epoch != ep_entry) target = std::min(target, (e.steps + 15) & ~15ull);
+    };
     const bool blocks = use_blocks();
     const bool jit = blocks && use_jit();
     while (!e.halted && e.steps < target) {
@@ -1473,6 +1481,8 @@ void ee_run(Emu& e, uint64_t budget) {
         const uint64_t ep = e.dev ? e.dev->irq_epoch : 0;
         ee_step(e);
         if (e.steps == s0 || e.halted) return;   // interrupt delivered, idle skip, ...: one call each, as before
+        shrink();
+        if (e.steps >= target) return;
         if (!e.dev || !e.iop || e.dev->irq_epoch != ep || !e.iop->to_ee.empty()) continue;
         uint32_t page = 0xFFFFFFFFu;
         const uint8_t* base = nullptr;

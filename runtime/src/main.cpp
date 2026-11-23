@@ -237,8 +237,12 @@ int main(int argc, char** argv) {
 
     if (std::getenv("MGO_PROFILE")) profiler_start(!std::getenv("MGO_PROFILE_GS"));   // debugging: sample where the emulator spends its time
     std::map<uint32_t, uint64_t> hot;   // sampled pcs
-    // EXPERIMENT: device tick length (instructions between Devices::advance calls; 16 normally).
-    const uint64_t tick_len = [] { const char* v = std::getenv("MGO_TICK"); uint64_t t = v ? std::strtoull(v, nullptr, 10) : 16; return (t >= 16 && (t & (t - 1)) == 0) ? t : 16; }();
+    // Instructions the EE may run before the main loop looks again (a multiple of 16).
+    // Device time still advances in exact 16-instruction ticks (Devices::sync); a batch
+    // only spans ticks up to the next device event, so results don't depend on it.
+    // MGO_BATCH=16 runs one tick per batch (as before).
+    const uint64_t batch_len = [] { const char* v = std::getenv("MGO_BATCH"); uint64_t t = v ? std::strtoull(v, nullptr, 10) : 1024; return t >= 16 ? t & ~15ull : 16; }();
+    dev.tick_steps = emu.steps & ~15ull;
     while (!emu.halted && emu.steps < max_steps) {
         if (max_vblanks && dev.vblanks >= max_vblanks) { stop_reason = "VBlank limit reached"; break; }
         if (save_state_at && dev.vblanks == save_state_at) {
@@ -318,10 +322,20 @@ int main(int argc, char** argv) {
             uint64_t before = emu.steps;
             uint32_t step_pc = emu.cpu.pc, step_ra = emu.cpu.r32(31);
             if (per_step) ee_step(emu);
-            else ee_run(emu, std::min<uint64_t>(tick_len - (emu.steps & (tick_len - 1)), max_steps - emu.steps));
-            // 1 EE cycle per executed instruction; advance devices in small batches.
-            const bool tick = emu.steps != before && (emu.steps & (tick_len - 1)) == 0;
-            if (tick) { dev.advance(tick_len); gs.gs_publish(); }
+            else {
+                // Up to the tick boundary where the next interrupt, VBlank edge or kernel
+                // alarm would be raised (the EE sees it after that tick, as before).
+                uint64_t target = (emu.steps & ~15ull) + batch_len;
+                uint64_t ev = std::min(dev.cycles_to_next_event(), kernel.cycles_to_next_alarm());
+                if (ev != UINT64_MAX) target = std::min(target, dev.tick_steps + 16 * std::max<uint64_t>(1, (ev + 15) / 16));
+                target = std::max(target, (emu.steps & ~15ull) + 16);
+                target = std::min(target, max_steps);
+                ee_run(emu, target - emu.steps, batch_len > 16);
+            }
+            // 1 EE cycle per executed instruction; devices advance in 16-cycle ticks.
+            const bool tick = (emu.steps & ~15ull) != (before & ~15ull);
+            dev.sync();
+            if (tick) gs.gs_publish();
             if (watch_mem) {
                 uint32_t v = emu.mem.read32(watch_mem);
                 if (v != watch_val) {

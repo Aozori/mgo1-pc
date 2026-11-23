@@ -1,6 +1,8 @@
 // Top-level emulator state shared by the interpreter and the HLE kernel.
 #pragma once
 #include <cstdint>
+#include <cstdlib>
+#include <ctime>
 #include <string>
 
 #include "cpu.h"
@@ -33,6 +35,14 @@ constexpr uint32_t KERNEL_SYSCALL_TABLE = 0x80002000u;
 constexpr uint32_t KERNEL_TRAMPOLINES = 0x80004000u;
 constexpr int KERNEL_SYSCALL_COUNT = 256;
 
+// Wall-clock time for the PS2 clock (RTC, memory card dates). MGO_CLOCK=<unix seconds>
+// pins it: the game reads the clock at boot (it seeds a shuffle), so cold boots are only
+// reproducible with a fixed clock.
+inline std::time_t host_time() {
+    static const char* v = std::getenv("MGO_CLOCK");
+    return v ? (std::time_t)std::strtoll(v, nullptr, 10) : std::time(nullptr);
+}
+
 struct Emu {
     Cpu cpu;
     Memory mem;
@@ -59,5 +69,5 @@ struct Emu {
 void ee_step(Emu& emu);
 // Up to `budget` instructions, with ee_step's per-instruction checks skipped while
 // they can't change (same results as calling ee_step that many times).
-void ee_run(Emu& emu, uint64_t budget);
+void ee_run(Emu& emu, uint64_t budget, bool to_tick = false);   // to_tick: see interp.cpp
 void ee_block_report();   // block cache / recompiler counters (report)

@@ -57,6 +57,18 @@ struct Devices : HwHandler {
     explicit Devices(Emu& e) : emu(e) {}
 
     void advance(uint64_t ee_cycles);          // run timers and VBlank forward
+    // Device time follows the instruction count in steps of 16: advance(16) has run
+    // for every multiple of 16 up to tick_steps. sync() catches up to the current
+    // count (emu.steps rounded down to 16), exactly as if advance(16) had run at each
+    // of those boundaries. The main loop lets the EE run several ticks at once (up to
+    // the next event below) and syncs afterwards; anything that can observe or change
+    // device state (register accesses, syscalls, kernel entry, HLE calls) syncs first.
+    uint64_t tick_steps = 0;
+    void sync() { const uint64_t t = emu_steps() & ~15ull; while (tick_steps < t) { advance(16); tick_steps += 16; } }
+    uint64_t emu_steps() const;
+    // EE cycles until the next time-driven change that must not be skipped: an enabled
+    // timer interrupt, VBlank start or end (UINT64_MAX if none).
+    uint64_t cycles_to_next_event() const;
     // EE cycles until the next event that raises an *enabled* interrupt
     // (UINT64_MAX if none) - used to skip idle time when every thread waits.
     uint64_t cycles_to_next_irq() const;

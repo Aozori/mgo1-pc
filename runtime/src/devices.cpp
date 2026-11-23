@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "devices.h"
 
 #include <algorithm>
@@ -188,6 +189,15 @@ void Devices::advance(uint64_t n) {
     }
 }
 
+uint64_t Devices::emu_steps() const { return emu.steps; }
+
+uint64_t Devices::cycles_to_next_event() const {
+    uint64_t best = cycles_to_next_irq();
+    best = std::min(best, next_vblank_start > cycles ? next_vblank_start - cycles : 1);   // (the IOP, GS and HLE run at VBlank too)
+    if (next_vblank_end) best = std::min(best, next_vblank_end > cycles ? next_vblank_end - cycles : 1);
+    return best;
+}
+
 uint64_t Devices::cycles_to_next_irq() const {
     uint64_t best = UINT64_MAX;
     for (int i = 0; i < 4; i++) {
@@ -209,6 +219,7 @@ uint64_t Devices::cycles_to_next_irq() const {
 }
 
 bool Devices::hw_read(uint32_t phys, uint64_t& v) {
+    sync();
     irq_epoch++;
     if (emu.gs && emu.gs->hw_read(phys, v)) return true;
     switch (phys) {
@@ -251,6 +262,7 @@ bool Devices::hw_read(uint32_t phys, uint64_t& v) {
 }
 
 bool Devices::hw_write(uint32_t phys, uint64_t value) {
+    sync();
     irq_epoch++;
     if (emu.gs && emu.gs->hw_write(phys, value)) return true;
     uint32_t v = (uint32_t)value;

@@ -1,4 +1,5 @@
 #include "mc.h"
+#include "emu.h"
 
 #include <cstdio>
 #include <cstring>
@@ -33,7 +34,7 @@ void put32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }
 
 // Directory entry time: {0, sec, min, hour, day, month, year16}.
 void put_tod(uint8_t* p) {
-    std::time_t t = std::time(nullptr) + 9 * 3600;   // the PS2 keeps Japan time
+    std::time_t t = host_time() + 9 * 3600;   // the PS2 keeps Japan time
     std::tm tm = *std::gmtime(&t);
     p[0] = 0; p[1] = (uint8_t)tm.tm_sec; p[2] = (uint8_t)tm.tm_min; p[3] = (uint8_t)tm.tm_hour;
     p[4] = (uint8_t)tm.tm_mday; p[5] = (uint8_t)(tm.tm_mon + 1); put16(p + 6, (uint16_t)(tm.tm_year + 1900));

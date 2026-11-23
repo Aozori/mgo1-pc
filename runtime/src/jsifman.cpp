@@ -145,7 +145,7 @@ void Iop::jsifman(uint32_t cid, uint32_t opt, const std::vector<uint8_t>& pkt) {
         case 5: {   // read the console clock: sceCdCLOCK {stat, sec, min, hour, pad, day, month, year}, BCD
             // The PS2 RTC keeps Japan time (UTC+9); the game turns it into seconds
             // (a zero clock gives a negative time and breaks its buffer shuffle).
-            std::time_t now = std::time(nullptr) + 9 * 3600;
+            std::time_t now = host_time() + 9 * 3600;
             std::tm t = *std::gmtime(&now);
             auto bcd = [](int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); };
             uint8_t clk[8] = {0, bcd(t.tm_sec), bcd(t.tm_min), bcd(t.tm_hour), 0, bcd(t.tm_mday), bcd(t.tm_mon + 1),

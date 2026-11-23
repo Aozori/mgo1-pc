@@ -22,6 +22,8 @@ Options: `--iso PATH` (the disc image, used for `cdrom0:` files), `--memcard PAT
 
 The emulation thread flushes denormals to zero (FTZ + DAZ), as the PS2's FPU and VUs do; `MGO_FPU_DENORMALS=1` keeps x86 denormals (much slower where they occur).
 
+Device time advances in exact 16-instruction ticks, caught up lazily: the EE runs up to the next device event (timer interrupt, VBlank, kernel alarm) or `MGO_BATCH` instructions (default 1024; `MGO_BATCH=16` = one tick at a time), with identical results. `MGO_CLOCK=<unix seconds>` pins the PS2 clock (the game reads it at boot), which makes cold boots reproducible for comparisons.
+
 Texture filtering follows the game (TEX1: bilinear where it asks for it, as on the PS2); `MGO_TEX_FILTER=0` samples the nearest texel everywhere, which makes the software renderer ~17% faster in matches at the cost of blockier textures and text.
 
 Debugging options:
