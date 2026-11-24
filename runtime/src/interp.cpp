@@ -699,11 +699,15 @@ enum OpKind : uint8_t {
     OP_ADDU, OP_SUBU, OP_AND, OP_OR, OP_XOR, OP_NOR, OP_SLT, OP_SLTU, OP_DADDU, OP_DSUBU,
     OP_DSLL, OP_DSRL, OP_DSRA, OP_DSLL32, OP_DSRL32, OP_DSRA32,
     OP_ADDIU, OP_SLTI, OP_SLTIU, OP_ANDI, OP_ORI, OP_XORI, OP_LUI, OP_DADDIU,
-    OP_LB, OP_LBU, OP_LH, OP_LHU, OP_LW, OP_LWU, OP_LD, OP_LQ, OP_LWC1,
-    OP_SB, OP_SH, OP_SW, OP_SD, OP_SQ, OP_SWC1,
+    OP_LB, OP_LBU, OP_LH, OP_LHU, OP_LW, OP_LWU, OP_LD, OP_LQ, OP_LWC1, OP_LQC2,
+    OP_SB, OP_SH, OP_SW, OP_SD, OP_SQ, OP_SWC1, OP_SQC2,
     OP_NOP,   // (SYNC, PREF, CACHE)
+    // COP1 (as exec_cop1): OP_FPU is an S-format operation, imm = its function code.
+    OP_FPU, OP_CVTSW, OP_MFC1, OP_MTC1,
+    OP_COP2,   // VU0 macro arithmetic, QMFC2 / CFC2 / QMTC2: exec_cop2 directly (never a branch or epoch change)
     // Branches (the delay slot follows as the block's last operation).
     OP_BEQ, OP_BNE, OP_BLEZ, OP_BGTZ, OP_BLTZ, OP_BGEZ, OP_J, OP_JR, OP_JALR,
+    OP_BC1,   // t & 1: branch when the FPU condition is set
 };
 constexpr uint8_t F_LIKELY = 1, F_LINK = 2;
 
@@ -733,9 +737,10 @@ Op decode(uint32_t w, uint32_t pc) {
     Ins i{w};
     const uint8_t rs = (uint8_t)i.rs(), rt = (uint8_t)i.rt(), rd = (uint8_t)i.rd();
     Op o{OP_INTERP, 0, rs, rt};
-    auto rr = [&](uint8_t k) { if (rd) { o.k = k; o.d = rd; } };                         // rd = f(rs, rt)
-    auto sh = [&](uint8_t k, uint32_t amount) { if (rd) { o.k = k; o.d = rd; o.imm = amount; } };
-    auto ri = [&](uint8_t k, uint32_t v) { if (rt) { o.k = k; o.d = rt; o.imm = v; } };  // rt = f(rs, imm)
+    // (an ALU result for r0 is discarded: those are no-ops, NOP itself is SLL r0, r0, 0)
+    auto rr = [&](uint8_t k) { if (rd) { o.k = k; o.d = rd; } else o.k = OP_NOP; };      // rd = f(rs, rt)
+    auto sh = [&](uint8_t k, uint32_t amount) { if (rd) { o.k = k; o.d = rd; o.imm = amount; } else o.k = OP_NOP; };
+    auto ri = [&](uint8_t k, uint32_t v) { if (rt) { o.k = k; o.d = rt; o.imm = v; } else o.k = OP_NOP; };   // rt = f(rs, imm)
     auto ld = [&](uint8_t k) { if (rt) { o.k = k; o.d = rt; o.imm = (uint32_t)i.simm(); } };
     auto st = [&](uint8_t k) { o.k = k; o.imm = (uint32_t)i.simm(); };
     auto br = [&](uint8_t k, uint8_t f) { o.k = k; o.f = f; o.imm = pc + 4 + ((uint32_t)i.simm() << 2); };
@@ -822,6 +827,31 @@ Op decode(uint32_t w, uint32_t pc) {
         case 0x2F: case 0x33: o.k = OP_NOP; break;
         case 0x31: o.k = OP_LWC1; o.d = rt; o.imm = (uint32_t)i.simm(); break;   // (fpr: no r0 rule)
         case 0x39: st(OP_SWC1); break;
+        case 0x11:   // COP1
+            switch (rs) {
+                case 0x00: if (rt) { o.k = OP_MFC1; o.d = rt; o.s = rd; } else o.k = OP_NOP; break;
+                case 0x04: o.k = OP_MTC1; o.d = rd; break;
+                case 0x08: br(OP_BC1, (rt & 2) ? F_LIKELY : 0); break;
+                case 0x10:
+                    switch (i.fn()) {
+                        case 0x00: case 0x01: case 0x02: case 0x05: case 0x06: case 0x07:
+                        case 0x18: case 0x19: case 0x1A: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
+                        case 0x28: case 0x29: case 0x30: case 0x32: case 0x34: case 0x36:
+                            o.k = OP_FPU; o.d = (uint8_t)i.sa(); o.s = rd; o.imm = i.fn();
+                            break;
+                    }
+                    break;
+                case 0x14: if (i.fn() == 0x20) { o.k = OP_CVTSW; o.d = (uint8_t)i.sa(); o.s = rd; } break;
+            }
+            break;
+        case 0x12:   // COP2: CO = 1 (macro ops) and the plain register transfers
+            if ((w >> 25) & 1) o.k = OP_COP2;
+            else if (rs == 0x01 || rs == 0x02 || rs == 0x05) o.k = OP_COP2;
+            break;
+        case 0x36:   // LQC2 (vf0 is never written, and then nothing is read either)
+            if (rt) { o.k = OP_LQC2; o.d = rt; o.imm = (uint32_t)i.simm(); } else o.k = OP_NOP;
+            break;
+        case 0x3E: st(OP_SQC2); break;
         case 0x37: ld(OP_LD); break;
         case 0x3F: st(OP_SD); break;
     }
@@ -843,7 +873,7 @@ struct BlockCache {
     // so stopping at the budget doesn't start a new block at every resume point.
     struct Cover { uint32_t pc = 1; uint32_t k = 0; Block* b = nullptr; };
     std::vector<Cover> cover = std::vector<Cover>(1u << 16);
-    uint64_t built = 0, rebuilt = 0, compiled = 0, resets = 0, runs = 0, run_ops = 0;
+    uint64_t built = 0, rebuilt = 0, compiled = 0, resets = 0, runs = 0, run_ops = 0, cover_hits = 0, misses = 0;
 };
 BlockCache g_blocks;
 
@@ -887,6 +917,25 @@ void build(Emu& e, Block& b, uint32_t pc, const uint8_t* page) {
     }
 }
 
+// n code words still equal to a block's copy. Inline: blocks are short (a few words) and
+// this runs at every block entry, where a CRT memcmp call cost more than the compare.
+inline bool same_words(const uint32_t* a, const uint8_t* b, size_t n) {
+    uint64_t diff = 0;
+    size_t k = 0;
+    for (; k + 2 <= n; k += 2) {
+        uint64_t x, y;
+        std::memcpy(&x, a + k, 8);
+        std::memcpy(&y, b + k * 4, 8);
+        diff |= x ^ y;
+    }
+    if (k < n) {
+        uint32_t x = a[k], y;
+        std::memcpy(&y, b + k * 4, 4);
+        diff |= x ^ y;
+    }
+    return diff == 0;
+}
+
 // The block at pc, built or rebuilt as needed (nullptr: none for this pc).
 Block* block_at(Emu& e, Memory& m, uint32_t pc, uint32_t& k0) {
     const uint8_t* code = fast_ptr(m, pc);
@@ -897,10 +946,12 @@ Block* block_at(Emu& e, Memory& m, uint32_t pc, uint32_t& k0) {
     if (!b || b->pc != pc) {
         const BlockCache::Cover& cv = g_blocks.cover[(pc >> 2) & 0xFFFF];
         if (cv.pc == pc && cv.b && cv.b->pc + cv.k * 4 == pc && cv.k < cv.b->words.size() &&
-            std::memcmp(cv.b->words.data() + cv.k, code, (cv.b->words.size() - cv.k) * 4) == 0) {
+            same_words(cv.b->words.data() + cv.k, code, cv.b->words.size() - cv.k)) {
             k0 = cv.k;
+            g_blocks.cover_hits++;
             return cv.b;
         }
+        g_blocks.misses++;
         std::unique_ptr<Block>& owned = g_blocks.blocks[pc];
         if (!owned) {
             owned = std::make_unique<Block>();
@@ -911,11 +962,39 @@ Block* block_at(Emu& e, Memory& m, uint32_t pc, uint32_t& k0) {
         }
         b = slot = owned.get();
     }
-    if (std::memcmp(b->words.data(), code, b->words.size() * 4) != 0) {
+    if (!same_words(b->words.data(), code, b->words.size())) {
         build(e, *b, pc, code - (pc & 0xFFF));
         g_blocks.rebuilt++;
     }
     return b;
+}
+
+// An OP_FPU operation (exec_cop1's S format).
+inline void fpu_op(Cpu& c, const Op& o) {
+    const float a = c.fpr[o.s], b = c.fpr[o.t];
+    float& fd = c.fpr[o.d];
+    auto setc = [&](bool v) { c.fcr31 = v ? (c.fcr31 | 0x00800000u) : (c.fcr31 & ~0x00800000u); };
+    switch (o.imm) {
+        case 0x00: fd = a + b; break;
+        case 0x01: fd = a - b; break;
+        case 0x02: fd = a * b; break;
+        case 0x05: fd = std::fabs(a); break;
+        case 0x06: fd = a; break;
+        case 0x07: fd = -a; break;
+        case 0x18: c.acc = a + b; break;
+        case 0x19: c.acc = a - b; break;
+        case 0x1A: c.acc = a * b; break;
+        case 0x1C: fd = c.acc + a * b; break;
+        case 0x1D: fd = c.acc - a * b; break;
+        case 0x1E: c.acc += a * b; break;
+        case 0x1F: c.acc -= a * b; break;
+        case 0x28: fd = a > b ? a : b; break;
+        case 0x29: fd = a < b ? a : b; break;
+        case 0x30: setc(false); break;
+        case 0x32: setc(a == b); break;
+        case 0x34: setc(a < b); break;
+        case 0x36: setc(a <= b); break;
+    }
 }
 
 // Runs block b from its start while e.steps < target (see the comment above).
@@ -992,6 +1071,15 @@ void run_block(Emu& e, Cpu& c, Memory& m, const Block& b, uint32_t k0, uint64_t 
             case OP_XORI: g[d].lo = a64 ^ o.imm; break;
             case OP_LUI: g[d].lo = sx32(o.imm); break;
             case OP_DADDIU: g[d].lo = a64 + (uint64_t)(int64_t)(int32_t)o.imm; break;
+            case OP_FPU: fpu_op(c, o); break;
+            case OP_COP2:   // (as execute: r0 stays zero; check for a halt like a hardware access)
+                exec_cop2(e, b.words[k], pc);
+                g[0].lo = 0; g[0].hi = 0;
+                hw = true;
+                break;
+            case OP_CVTSW: { int32_t v; std::memcpy(&v, &c.fpr[o.s], 4); c.fpr[d] = (float)v; break; }
+            case OP_MFC1: { uint32_t v; std::memcpy(&v, &c.fpr[o.s], 4); g[d].lo = sx32(v); break; }
+            case OP_MTC1: { uint32_t v = (uint32_t)b64; std::memcpy(&c.fpr[d], &v, 4); break; }
 #define MGO_LOAD(KIND, T, READ, EXPR)                                                        \
             case KIND: {                                                                     \
                 uint32_t a = addr();                                                         \
@@ -1048,6 +1136,20 @@ void run_block(Emu& e, Cpu& c, Memory& m, const Block& b, uint32_t k0, uint64_t 
                 else { e.steps = steps; c.pc = pc + 4; m.write64(a, g[o.t].lo); m.write64(a + 8, g[o.t].hi); hw = true; }
                 break;
             }
+            case OP_LQC2: {   // (as exec_lqc2)
+                uint32_t a = addr() & ~15u;
+                float* vf = e.vu0.vf[d];
+                if (uint8_t* p = fast_ptr(m, a)) std::memcpy(vf, p, 16);
+                else { e.steps = steps; c.pc = pc + 4; for (int q = 0; q < 4; q++) { uint32_t v = m.read32(a + q * 4); std::memcpy(&vf[q], &v, 4); } hw = true; }
+                break;
+            }
+            case OP_SQC2: {   // (as exec_sqc2)
+                uint32_t a = addr() & ~15u;
+                const float* vf = e.vu0.vf[o.t];
+                if (uint8_t* p = fast_ptr(m, a)) { std::memcpy(p, vf, 16); store_check(a, 16); }
+                else { e.steps = steps; c.pc = pc + 4; for (int q = 0; q < 4; q++) { uint32_t v; std::memcpy(&v, &vf[q], 4); m.write32(a + q * 4, v); } hw = true; }
+                break;
+            }
             case OP_NOP: break;
             default: {   // branches (never in a delay slot: the builder puts an inline non-branch there)
                 bool cond = true;
@@ -1061,6 +1163,7 @@ void run_block(Emu& e, Cpu& c, Memory& m, const Block& b, uint32_t k0, uint64_t 
                     case OP_BGEZ: cond = (int64_t)a64 >= 0; break;
                     case OP_JR: t = (uint32_t)a64; break;
                     case OP_JALR: t = (uint32_t)a64; g[d].lo = pc + 8; break;
+                    case OP_BC1: cond = ((c.fcr31 >> 23) & 1) == (o.t & 1u); break;
                     default: break;   // OP_J (JAL with F_LINK)
                 }
                 if (o.f & F_LINK) g[31].lo = pc + 8;
@@ -1098,6 +1201,8 @@ bool use_blocks() {
 uint64_t g_ep = 0;   // interrupt epoch at ee_run's entry (what the helpers compare against)
 uint32_t g_entry_k = 0;   // operation a compiled block is entered at
 uint8_t* g_ram = nullptr;   // EE RAM (inline loads / stores of plain RAM addresses)
+uint8_t* g_spr = nullptr;   // scratchpad (inline loads / stores at 0x70000000-0x70003FEF)
+float* g_vf = nullptr;      // VU0 vf registers (LQC2 / SQC2)
 
 template <int K>
 int mem_helper(Emu* ep, Cpu* cp, const Block* bp, uint32_t k) {
@@ -1108,6 +1213,12 @@ int mem_helper(Emu* ep, Cpu* cp, const Block* bp, uint32_t k) {
     const Op& o = b.ops[k];
     const uint32_t pc = b.pc + k * 4;
     u128* g = c.gpr;
+    if (K == OP_COP2) {
+        exec_cop2(e, b.words[k], pc);
+        g[0].lo = 0; g[0].hi = 0;
+        e.steps++;
+        return e.halted;
+    }
     if (K == OP_INTERP) {
         execute(e, c, m, pc, b.words[k]);
         return e.halted || e.dev->irq_epoch != g_ep || c.pc != pc + 4 || c.branch_pending;
@@ -1175,6 +1286,20 @@ int mem_helper(Emu* ep, Cpu* cp, const Block* bp, uint32_t k) {
             else { slow(); m.write64(q, g[o.t].lo); m.write64(q + 8, g[o.t].hi); }
             break;
         }
+        case OP_LQC2: {
+            uint32_t q = a & ~15u;
+            float* vf = e.vu0.vf[d];
+            if (uint8_t* p = fast_ptr(m, q)) std::memcpy(vf, p, 16);
+            else { slow(); for (int w = 0; w < 4; w++) { uint32_t v = m.read32(q + w * 4); std::memcpy(&vf[w], &v, 4); } }
+            break;
+        }
+        case OP_SQC2: {
+            uint32_t q = a & ~15u;
+            const float* vf = e.vu0.vf[o.t];
+            if (uint8_t* p = fast_ptr(m, q)) { std::memcpy(p, vf, 16); store_check(q, 16); }
+            else { slow(); for (int w = 0; w < 4; w++) { uint32_t v; std::memcpy(&v, &vf[w], 4); m.write32(q + w * 4, v); } }
+            break;
+        }
         default: break;
     }
     e.steps++;
@@ -1185,8 +1310,8 @@ using HelperFn = int (*)(Emu*, Cpu*, const Block*, uint32_t);
 HelperFn helper_for(uint8_t k) {
     switch (k) {
 #define H(K) case K: return &mem_helper<K>;
-        H(OP_INTERP) H(OP_LB) H(OP_LBU) H(OP_LH) H(OP_LHU) H(OP_LW) H(OP_LWU) H(OP_LD) H(OP_LQ) H(OP_LWC1)
-        H(OP_SB) H(OP_SH) H(OP_SW) H(OP_SD) H(OP_SQ) H(OP_SWC1)
+        H(OP_INTERP) H(OP_COP2) H(OP_LB) H(OP_LBU) H(OP_LH) H(OP_LHU) H(OP_LW) H(OP_LWU) H(OP_LD) H(OP_LQ) H(OP_LWC1) H(OP_LQC2)
+        H(OP_SB) H(OP_SH) H(OP_SW) H(OP_SD) H(OP_SQ) H(OP_SWC1) H(OP_SQC2)
 #undef H
         default: return nullptr;
     }
@@ -1226,6 +1351,10 @@ void* compile(Block& b) {
     const int32_t GPR = (int32_t)offsetof(Cpu, gpr), HI = (int32_t)offsetof(Cpu, hi), LO = (int32_t)offsetof(Cpu, lo);
     const int32_t PC = (int32_t)offsetof(Cpu, pc), BP = (int32_t)offsetof(Cpu, branch_pending), BT = (int32_t)offsetof(Cpu, branch_target);
     auto G = [&](int r) { return at(RBX, GPR + r * 16); };
+    const int32_t FPRS = (int32_t)offsetof(Cpu, fpr), ACC = (int32_t)offsetof(Cpu, acc), FCR = (int32_t)offsetof(Cpu, fcr31);
+    auto F = [&](int r) { return at(RBX, FPRS + r * 4); };
+    auto ss = [&](uint8_t op, int x, Mem a) { as.m(0xF3, false, {0x0F, op}, x, a); };   // movss / addss / ... xmm, m32
+    auto ss_ucomi = [&](Mem a, Mem b2) { ss(0x10, 0, a); as.m(0, false, {0x0F, 0x2E}, 0, b2); };   // ucomiss xmm0(a), b
     auto set_pc_imm = [&](uint32_t v) { as.movi(at(RBX, PC), v); };
 
     // Prologue: 8 pushes + return address = 72 bytes; 40 (32 of shadow space) keep rsp aligned.
@@ -1279,16 +1408,18 @@ void* compile(Block& b) {
         };
         // Loads / stores: plain RAM (address < 32 MB - 16, as the game addresses it) inline
         // through rbp; anything else (mirrors, scratchpad, hardware) through the helper.
-        if (o.k >= OP_LB && o.k <= OP_SWC1) {
-            const bool quad = o.k == OP_LQ || o.k == OP_SQ;
+        if (o.k >= OP_LB && o.k <= OP_SQC2) {
+            const bool quad = o.k == OP_LQ || o.k == OP_SQ || o.k == OP_LQC2 || o.k == OP_SQC2;
             as.mov(RAX, G(s));
             if (o.imm) as.alui(0, RAX, o.imm);
             if (quad) as.alui(4, RAX, 0xFFFFFFF0u);
             as.alui(7, RAX, 0x01FFFFF0u);   // cmp eax, RAM - 16
-            uint8_t* slow = as.jcc(7);       // ja
-            const Mem M = at(RBP, RAX, 0), M8 = at(RBP, RAX, 8);
+            uint8_t* not_ram = as.jcc(7);    // ja
             const int32_t FPR = (int32_t)offsetof(Cpu, fpr);
             uint32_t size = 0;
+            // The access itself (data through rcx / rdx / r8), at M / M8.
+            auto access = [&](Mem M, Mem M8) {
+            size = 0;
             switch (o.k) {
                 case OP_LB: as.m(0, true, {0x0F, 0xBE}, RCX, M); st_lo(RCX); break;    // movsx rcx, byte
                 case OP_LBU: as.m(0, false, {0x0F, 0xB6}, RCX, M); st_lo(RCX); break;  // movzx ecx, byte
@@ -1305,8 +1436,21 @@ void* compile(Block& b) {
                 case OP_SD: as.mov64(RCX, G(t)); as.mov64(M, RCX); size = 8; break;
                 case OP_SQ: as.mov64(RCX, G(t)); as.mov64(M, RCX); as.mov64(RCX, at(RBX, GPR + t * 16 + 8)); as.mov64(M8, RCX); size = 16; break;
                 case OP_SWC1: as.mov(RCX, at(RBX, FPR + t * 4)); as.mov(M, RCX); size = 4; break;
+                case OP_LQC2:
+                    as.movri64(R8, (uint64_t)(g_vf + d * 4));
+                    as.mov64(RCX, M); as.mov64(RDX, M8);
+                    as.mov64(at(R8, 0), RCX); as.mov64(at(R8, 8), RDX);
+                    break;
+                case OP_SQC2:
+                    as.movri64(R8, (uint64_t)(g_vf + t * 4));
+                    as.mov64(RCX, at(R8, 0)); as.mov64(M, RCX);
+                    as.mov64(RCX, at(R8, 8)); as.mov64(M8, RCX);
+                    size = 16;
+                    break;
                 default: break;
             }
+            };
+            access(at(RBP, RAX, 0), at(RBP, RAX, 8));
             as.alui64(0, R12, 1);   // steps++
             if (size && b.phys < 0x02000000u) {   // a store into this block's own code: stop after it
                 as.movrr(RCX, RAX);
@@ -1315,9 +1459,26 @@ void* compile(Block& b) {
                 exit_fix.push_back({as.jcc(C_B), slot ? 1 : 0, pc});
             }
             uint8_t* done = as.jmp();
-            as.bind(slow);
+            // Scratchpad (0x70000000 + offset < 0x3FF0) through r9 / r10; a block running from
+            // the scratchpad leaves its stores to the helper (its own-code check).
+            as.bind(not_ram);
+            uint8_t* done2 = nullptr;
+            uint8_t* slow = nullptr;
+            const bool is_store = o.k >= OP_SB;
+            if (!(is_store && b.phys >= 0x70000000u)) {
+                as.movrr(R10, RAX);
+                as.alui(5, R10, 0x70000000u);
+                as.alui(7, R10, 0x3FF0u);
+                slow = as.jcc(7);   // ja
+                as.movri64(R9, (uint64_t)g_spr);
+                access(at(R9, R10, 0), at(R9, R10, 8));
+                as.alui64(0, R12, 1);   // steps++
+                done2 = as.jmp();
+            }
+            if (slow) as.bind(slow);
             call_helper();
             as.bind(done);
+            if (done2) as.bind(done2);
             continue;
         }
         switch (o.k) {
@@ -1369,7 +1530,52 @@ void* compile(Block& b) {
             case OP_LUI: as.movri64s(RAX, o.imm); st_lo(RAX); break;
             case OP_DADDIU: as.mov64(RAX, G(s)); as.alui64(0, RAX, o.imm); st_lo(RAX); break;
             case OP_NOP: break;
-            case OP_BEQ: case OP_BNE: case OP_BLEZ: case OP_BGTZ: case OP_BLTZ: case OP_BGEZ: case OP_J: case OP_JR: case OP_JALR: {
+            case OP_MFC1: as.m(0, true, {0x63}, RAX, F(s)); st_lo(RAX); break;   // movsxd rax, dword fpr
+            case OP_MTC1: as.mov(RAX, G(t)); as.mov(F(d), RAX); break;
+            case OP_CVTSW: ss(0x2A, 0, F(s)); ss(0x11, 0, F(d)); break;          // cvtsi2ss xmm0, dword
+            case OP_FPU: {
+                // Scalar SSE in the order exec_cop1 computes (same MXCSR: identical results).
+                switch (o.imm) {
+                    case 0x00: case 0x01: case 0x02: case 0x28: case 0x29: {
+                        const uint8_t op = o.imm == 0 ? 0x58 : o.imm == 1 ? 0x5C : o.imm == 2 ? 0x59 : o.imm == 0x28 ? 0x5F : 0x5D;
+                        ss(0x10, 0, F(s)); ss(op, 0, F(t)); ss(0x11, 0, F(d));
+                        break;
+                    }
+                    case 0x05: as.mov(RAX, F(s)); as.alui(4, RAX, 0x7FFFFFFFu); as.mov(F(d), RAX); break;
+                    case 0x06: as.mov(RAX, F(s)); as.mov(F(d), RAX); break;
+                    case 0x07: as.mov(RAX, F(s)); as.alui(6, RAX, 0x80000000u); as.mov(F(d), RAX); break;
+                    case 0x18: case 0x19: case 0x1A: {
+                        const uint8_t op = o.imm == 0x18 ? 0x58 : o.imm == 0x19 ? 0x5C : 0x59;
+                        ss(0x10, 0, F(s)); ss(op, 0, F(t)); ss(0x11, 0, at(RBX, ACC));
+                        break;
+                    }
+                    case 0x1C: case 0x1D: case 0x1E: case 0x1F: {   // acc +/- a * b
+                        ss(0x10, 1, F(s)); ss(0x59, 1, F(t));
+                        ss(0x10, 0, at(RBX, ACC));
+                        as.r(0xF3, false, {0x0F, (uint8_t)((o.imm & 1) ? 0x5C : 0x58)}, 0, 1);
+                        ss(0x11, 0, o.imm >= 0x1E ? at(RBX, ACC) : F(d));
+                        break;
+                    }
+                    case 0x30: as.mov(RAX, at(RBX, FCR)); as.alui(4, RAX, ~0x00800000u); as.mov(at(RBX, FCR), RAX); break;
+                    case 0x32: case 0x34: case 0x36: {
+                        // C.EQ: a == b (ZF and not PF); C.LT: b above a; C.LE: b above or equal a (unordered: false).
+                        if (o.imm == 0x32) {
+                            ss_ucomi(F(s), F(t));
+                            as.setcc(C_E, RAX); as.setcc(0xB, RCX); as.alu(0x21, RAX, RCX);   // and al, cl (np)
+                        } else {
+                            ss_ucomi(F(t), F(s));
+                            as.setcc(o.imm == 0x34 ? 0x7 : 0x3, RAX);   // seta / setae
+                        }
+                        as.movzx8r(RAX, RAX);
+                        as.shift(4, RAX, 23, false);
+                        as.mov(RDX, at(RBX, FCR)); as.alui(4, RDX, ~0x00800000u); as.alu(0x09, RDX, RAX);
+                        as.mov(at(RBX, FCR), RDX);
+                        break;
+                    }
+                }
+                break;
+            }
+            case OP_BEQ: case OP_BNE: case OP_BLEZ: case OP_BGTZ: case OP_BLTZ: case OP_BGEZ: case OP_J: case OP_JR: case OP_JALR: case OP_BC1: {
                 // r14 = taken, r15 = target; links written after the sources are read.
                 switch (o.k) {
                     case OP_BEQ: case OP_BNE:
@@ -1387,6 +1593,12 @@ void* compile(Block& b) {
                     case OP_J: as.movri(R14, 1); as.movri(R15, o.imm); break;
                     case OP_JR: as.movri(R14, 1); as.mov(R15, G(s)); break;
                     case OP_JALR: as.movri(R14, 1); as.mov(R15, G(s)); as.movri(RAX, pc + 8); st_lo(RAX); break;
+                    case OP_BC1:
+                        as.mov(RAX, at(RBX, FCR)); as.shift(5, RAX, 23, false); as.alui(4, RAX, 1);
+                        if (!(o.t & 1)) as.alui(6, RAX, 1);
+                        as.movrr(R14, RAX);
+                        as.movri(R15, o.imm);
+                        break;
                     default: break;
                 }
                 if (o.f & F_LINK) { as.movri(RAX, pc + 8); as.mov64(G(31), RAX); }
@@ -1526,6 +1738,8 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
     const bool blocks = use_blocks();
     const bool jit = blocks && use_jit();
     g_ram = m.ram.data();
+    g_spr = m.spr;
+    g_vf = &e.vu0.vf[0][0];
     while (!e.halted && e.steps < target) {
         const uint64_t s0 = e.steps;
         const uint64_t ep = e.dev ? e.dev->irq_epoch : 0;
@@ -1582,10 +1796,23 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
     }
 }
 
+void ee_jit_dump(const std::string& prefix) {
+    if (!g_code.base) return;
+    if (FILE* f = std::fopen((prefix + ".eemap").c_str(), "w")) {
+        // (current generation only; a block's code runs up to the next block's)
+        std::fprintf(f, "# arena 0x%llx used %zu\n", (unsigned long long)(uintptr_t)g_code.base, g_code.used);
+        for (const auto& [pc, b] : g_blocks.blocks)
+            if (b->fn && b->gen == g_code.generation)
+                std::fprintf(f, "0x%llx 0x%08X %u\n", (unsigned long long)(uintptr_t)b->fn, pc, (unsigned)b->ops.size());
+        std::fclose(f);
+    }
+}
+
 void ee_block_report() {
     if (!g_blocks.built) return;
     std::printf("  EE blocks: %llu built, %llu rebuilt, %llu compiled (%llu code resets, %.1f MB used), %llu runs, %.1f ops per block\n",
                 (unsigned long long)g_blocks.built, (unsigned long long)g_blocks.rebuilt, (unsigned long long)g_blocks.compiled,
                 (unsigned long long)g_blocks.resets, g_code.used / 1048576.0, (unsigned long long)g_blocks.runs,
                 g_blocks.runs ? (double)g_blocks.run_ops / (double)g_blocks.runs : 0.0);
+    std::printf("  EE block lookups: %llu mid-block entries, %llu table misses\n", (unsigned long long)g_blocks.cover_hits, (unsigned long long)g_blocks.misses);
 }

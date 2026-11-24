@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <emmintrin.h>
 
 #include "emu.h"
 #include "gs.h"
@@ -59,21 +60,30 @@ void write_acc(Vu0& v, const Op& o, const float r[4]) {
 // overflow clamps to +-max. Game code reads these through CFC2 vi16/vi17
 // (collision tests, for instance), so they have to be right.
 void fmac_flags(Vu0& v, const Op& o, float r[4]) {
-    uint32_t mac = 0;
-    for (int k = 0; k < 4; k++) {
-        if (!o.comp(k)) continue;
-        uint32_t bit = 3 - (uint32_t)k;
-        float& x = r[k];
-        if (!std::isfinite(x) || std::fabs(x) > FLT_MAXV) {
-            x = std::signbit(x) ? -FLT_MAXV : FLT_MAXV;
-            mac |= 1u << (bit + 12);
-        } else if (x != 0.0f && std::fabs(x) < 1.17549435e-38f) {   // denormal: flushed to zero
-            mac |= 1u << (bit + 8);
-            x = std::signbit(x) ? -0.0f : 0.0f;
-        }
-        if (x == 0.0f) mac |= 1u << bit;
-        if (std::signbit(x) && x != 0.0f) mac |= 1u << (bit + 4);
-    }
+    // Four lanes at once, the same tests as one lane at a time: overflow (non-finite)
+    // clamps to +-max; a denormal (x != 0 and |x| < FLT_MIN, compared under the same
+    // MXCSR, so DAZ treats it as zero as the scalar compares did) flushes to signed
+    // zero; then zero / sign. Only the written (dest) lanes are touched or flagged.
+    static const uint8_t REV4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    const uint32_t dest = o.dest();
+    const __m128i m = _mm_set_epi32((dest & 1) ? -1 : 0, (dest & 2) ? -1 : 0, (dest & 4) ? -1 : 0, (dest & 8) ? -1 : 0);
+    const __m128 x = _mm_loadu_ps(r);
+    const __m128i xi = _mm_castps_si128(x);
+    const __m128i sign = _mm_and_si128(xi, _mm_set1_epi32((int)0x80000000u));
+    const __m128i exp = _mm_set1_epi32(0x7F800000);
+    const __m128i over = _mm_and_si128(_mm_cmpeq_epi32(_mm_and_si128(xi, exp), exp), m);
+    const __m128 ax = _mm_and_ps(x, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF)));
+    const __m128i under = _mm_and_si128(_mm_castps_si128(_mm_and_ps(_mm_cmpneq_ps(x, _mm_setzero_ps()),
+                                                                     _mm_cmplt_ps(ax, _mm_set1_ps(1.17549435e-38f)))), m);
+    __m128i y = _mm_or_si128(_mm_and_si128(over, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF))), _mm_andnot_si128(over, xi));
+    y = _mm_or_si128(_mm_and_si128(under, sign), _mm_andnot_si128(under, y));
+    const __m128 yf = _mm_castsi128_ps(y);
+    const __m128 zero = _mm_cmpeq_ps(yf, _mm_setzero_ps());
+    const int zm = _mm_movemask_ps(_mm_and_ps(zero, _mm_castsi128_ps(m)));
+    const int sm = _mm_movemask_ps(_mm_andnot_ps(zero, _mm_and_ps(yf, _mm_castsi128_ps(m))));   // sign bit, non-zero
+    const int um = _mm_movemask_ps(_mm_castsi128_ps(under)), om = _mm_movemask_ps(_mm_castsi128_ps(over));
+    _mm_storeu_ps(r, yf);
+    uint32_t mac = REV4[zm] | (uint32_t)REV4[sm] << 4 | (uint32_t)REV4[um] << 8 | (uint32_t)REV4[om] << 12;
     v.mac = mac;
     uint32_t zsuo = (mac & 0x000F ? 1u : 0) | (mac & 0x00F0 ? 2u : 0) | (mac & 0x0F00 ? 4u : 0) | (mac & 0xF000 ? 8u : 0);
     v.status = (v.status & ~0xFu) | zsuo | (zsuo << 6);

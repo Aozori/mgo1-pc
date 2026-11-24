@@ -40,12 +40,26 @@ void Devices::dma_move(int ch, uint32_t addr, uint32_t qwc) {
     DmaChannel& c = dma[ch];
     c.qwords += qwc;
     if (emu.gs && (c.chcr & 1) && (ch == CH_VIF0 || ch == CH_VIF1 || ch == CH_GIF)) {   // to the peripheral (DIR = from memory)
-        for (uint32_t i = 0; i < qwc; i++) {
-            uint8_t* q;
-            qword_ptr(addr + i * 16, q);
-            if (ch == CH_VIF1) emu.gs->vif1_words(q, 16);
-            else if (ch == CH_VIF0) emu.gs->vif0_words(q, 16);
-            else emu.gs->gif_qword(2, q);
+        if (ch == CH_GIF) {
+            for (uint32_t i = 0; i < qwc; i++) {
+                uint8_t* q;
+                qword_ptr(addr + i * 16, q);
+                emu.gs->gif_qword(2, q);
+            }
+        } else {
+            // VIF: whole contiguous runs (up to the end of RAM / scratchpad, where the
+            // address wraps), so UNPACK payloads can be expanded in place.
+            for (uint32_t i = 0; i < qwc;) {
+                const uint32_t a = addr + i * 16;
+                uint8_t* q;
+                qword_ptr(a, q);
+                const uint32_t room = (a & 0x80000000u) ? (SPR_SIZE - (a & (SPR_SIZE - 16))) / 16
+                                                        : (RAM_SIZE - ((a & 0x1FFFFFF0u) & (RAM_SIZE - 1))) / 16;
+                const uint32_t n = std::min(qwc - i, room);
+                if (ch == CH_VIF1) emu.gs->vif1_words(q, (size_t)n * 16);
+                else emu.gs->vif0_words(q, (size_t)n * 16);
+                i += n;
+            }
         }
     }
     if (ch == CH_SPR_TO || ch == CH_SPR_FROM) {

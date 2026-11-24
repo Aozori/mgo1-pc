@@ -71,3 +71,4 @@ void ee_step(Emu& emu);
 // they can't change (same results as calling ee_step that many times).
 void ee_run(Emu& emu, uint64_t budget, bool to_tick = false);   // to_tick: see interp.cpp
 void ee_block_report();   // block cache / recompiler counters (report)
+void ee_jit_dump(const std::string& prefix);   // PREFIX.eemap: compiled EE code by block (profiling)

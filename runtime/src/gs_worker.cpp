@@ -391,7 +391,9 @@ void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c
         // Most primitives use the same buffers as the one before: nothing new to check.
         uint32_t key[13] = {d.fbp, d.fbw, d.psm, (uint32_t)d.scax1, (uint32_t)d.scay1, zuse ? d.zbp : ~0u, d.zpsm,
                             d.tme ? d.tbp : ~0u, d.tbw, d.tpsm, d.tw, d.th, clut ? d.cbp : ~0u};
-        if (last_key_epoch == pg_epoch && std::memcmp(key, last_key, sizeof key) == 0) {
+        uint32_t key_diff = 0;   // (inline compare: this runs for every primitive)
+        for (int i = 0; i < 13; i++) key_diff |= key[i] ^ last_key[i];
+        if (last_key_epoch == pg_epoch && key_diff == 0) {
             cmd_excl = last_key_excl;
         } else {
             PageSpan fs = page_span(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1);

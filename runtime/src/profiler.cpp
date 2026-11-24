@@ -68,7 +68,19 @@ void profiler_stop(const std::string& path) {
         std::fprintf(f, "# samples %llu\n", (unsigned long long)g_samples);
         for (auto& [rip, n] : v) {
             if (rip >= base && rip < base + 0x10000000ull) std::fprintf(f, "%llu 0x%llx\n", (unsigned long long)n, (unsigned long long)(rip - base));
-            else std::fprintf(f, "%llu outside 0x%llx\n", (unsigned long long)n, (unsigned long long)rip);
+            else {   // (with the module it falls in, if any: system DLLs, the CRT, the GPU driver)
+                HMODULE mod = nullptr;
+                char name[MAX_PATH] = "-";
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       (LPCSTR)rip, &mod) && mod) {
+                    char full[MAX_PATH];
+                    DWORD len = GetModuleFileNameA(mod, full, MAX_PATH);
+                    const char* slash = full + len;
+                    while (slash > full && slash[-1] != '\\' && slash[-1] != '/') slash--;
+                    std::snprintf(name, sizeof name, "%s+0x%llx", len ? slash : "?", (unsigned long long)(rip - (uint64_t)mod));
+                }
+                std::fprintf(f, "%llu outside 0x%llx %s\n", (unsigned long long)n, (unsigned long long)rip, name);
+            }
         }
         std::fclose(f);
     }

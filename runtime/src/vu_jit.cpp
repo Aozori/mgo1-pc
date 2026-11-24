@@ -26,12 +26,15 @@ using namespace x64;
 constexpr uint8_t REV4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
 
 struct alignas(16) Consts {
-    uint32_t exp[4], sign[4], fmaxb[4], abs[4];
+    uint32_t exp[4], sign[4], fmaxb[4], abs[4], zero[4];
     float two31[4];
     float itof[4][4];
     float ftoi[4][4];
     uint32_t mask[16][4];     // dest field -> lane mask (x = lane 0 = dest bit 3)
     uint8_t rev8[256];        // lane-order zero bits | sign bits << 4 -> MAC
+    uint8_t clipbits[64];     // (x,y,z > +w lanes) | (x,y,z < -w lanes) << 3 -> CLIP flags
+    uint8_t sticky[256];      // zero lanes | sign lanes << 4 -> status sticky Z (0x40) / S (0x80, negative non-zero)
+    uint8_t landst[256];      // MAC -> status Z/S bits and their sticky copies (st | st << 6)
 };
 
 Consts make_consts() {
@@ -46,13 +49,21 @@ Consts make_consts() {
     for (int dmask = 0; dmask < 16; dmask++)
         for (int k = 0; k < 4; k++) c.mask[dmask][k] = (dmask & (8 >> k)) ? 0xFFFFFFFFu : 0;
     for (int i = 0; i < 256; i++) c.rev8[i] = (uint8_t)(REV4[i & 15] | REV4[i >> 4] << 4);
+    auto spread = [](int v) { return (v & 1) | ((v & 2) << 1) | ((v & 4) << 2); };   // lane bits 0-2 -> 0, 2, 4
+    for (int i = 0; i < 64; i++) c.clipbits[i] = (uint8_t)(spread(i & 7) | spread(i >> 3) << 1);
+    for (int i = 0; i < 256; i++) {
+        int z = i & 15, sg = i >> 4;
+        c.sticky[i] = (uint8_t)((z ? 0x40 : 0) | ((sg & ~z & 15) ? 0x80 : 0));
+        int st = ((i & 0x0F) ? 1 : 0) | ((i & 0xF0) ? 2 : 0);
+        c.landst[i] = (uint8_t)(st | st << 6);
+    }
     return c;
 }
 const Consts K = make_consts();
 #define KOFF(f) ((int32_t)offsetof(Consts, f))
 
 // Upper ops the compiler knows (same decoding as exec_upper in vu1.cpp).
-enum UpKind { U_NOP, U_ARITH, U_ITOF, U_FTOI, U_ABS, U_CLIP, U_HELPER };
+enum UpKind { U_NOP, U_ARITH, U_ITOF, U_FTOI, U_ABS, U_CLIP, U_OPM, U_HELPER };   // U_OPM: op 0 OPMULA, 1 OPMSUB
 struct UpDec { UpKind k; int kind = 0, op = 0; bool acc = false; int sc = 0; };
 
 UpDec decode_upper(uint32_t upper) {
@@ -81,7 +92,8 @@ UpDec decode_upper(uint32_t upper) {
             case 0x2C: return A(0, 1, false);
             case 0x2D: return A(0, 3, false);
             case 0x2F: return A(0, 6, false);
-            default: return UpDec{U_HELPER};   // OPMSUB, unknown
+            case 0x2E: { UpDec d{U_OPM}; d.op = 1; return d; }   // OPMSUB
+            default: return UpDec{U_HELPER};   // unknown
         }
     }
     uint32_t op2 = (((upper >> 6) & 0x1F) << 2) | (upper & 3);
@@ -108,7 +120,8 @@ UpDec decode_upper(uint32_t upper) {
         case 0x2C: return A(0, 1, true);
         case 0x2D: return A(0, 3, true);
         case 0x2B: case 0x2F: return UpDec{U_NOP};
-        default: return UpDec{U_HELPER};   // OPMULA, unknown
+        case 0x2E: { UpDec d{U_OPM}; d.op = 0; return d; }   // OPMULA
+        default: return UpDec{U_HELPER};   // unknown
     }
 }
 
@@ -134,7 +147,9 @@ struct Block {
 };
 
 struct Off {
-    int32_t vf, vi, acc, q, i, status, mac, ring, tick, q_next, q_ready, q_pending, data_mem, pc;
+    int32_t vf, vi, acc, q, i, status, mac, clip, clip_shadow, ring, tick, q_next, q_ready, q_pending, data_mem, pc;
+    int32_t instructions, jit_pairs, code_gen;   // (counters a block adds its pairs to; code generation)
+    int32_t runs, mapp;                          // VuJit::stats.runs, VuJit::mapp (from rdi)
 };
 
 }  // namespace
@@ -147,17 +162,29 @@ struct VuJit {
     std::vector<std::unique_ptr<Block>> blocks;
     Off o{};
     VuJitStats stats;
+    // Blocks run inside one trampoline (vu_jit_new) that saves registers once and goes
+    // from block to block: a block ends by jumping back to `back`, the trampoline looks
+    // up the next pc in mapp and returns to C++ only for a missing / stale / interpreted
+    // block, the end of the program (E-bit) or the step limit.
+    Block** mapp = nullptr;                        // map.data()
+    uint8_t* tramp = nullptr;                      // trampoline code (own buffer: not flushed)
+    uint8_t* back = nullptr;                       // where a block jumps when done (eax = ended)
+    int (*enter)(Vu1*, uint32_t*, VuJit*) = nullptr;
 
     explicit VuJit(Vu1& v) : u(v) {
         auto off = [&](const void* f) { return (int32_t)((const uint8_t*)f - (const uint8_t*)&u); };
         o.vf = off(&u.vf); o.vi = off(&u.vi); o.acc = off(&u.acc); o.q = off(&u.q); o.i = off(&u.i);
-        o.status = off(&u.status); o.mac = off(&u.mac); o.ring = off(&u.ring); o.tick = off(&u.tick);
+        o.status = off(&u.status); o.mac = off(&u.mac); o.clip = off(&u.clip); o.clip_shadow = off(&u.clip_shadow); o.ring = off(&u.ring); o.tick = off(&u.tick);
         o.q_next = off(&u.q_next); o.q_ready = off(&u.q_ready); o.q_pending = off(&u.q_pending);
         o.data_mem = off(&u.data_mem); o.pc = off(&u.pc);
+        o.instructions = off(&u.instructions); o.jit_pairs = off(&u.jit_pairs); o.code_gen = off(&u.code_gen);
+        o.runs = (int32_t)((const uint8_t*)&stats.runs - (const uint8_t*)this);
+        o.mapp = (int32_t)((const uint8_t*)&mapp - (const uint8_t*)this);
     }
 
     void flush() {
         map.assign((u.code_mask + 1) / 8, nullptr);
+        mapp = map.data();
         blocks.clear();
         used = 0;
         stats.flushes++;
@@ -311,24 +338,20 @@ struct Compiler {
         if (!what) return;
         slot_offset(k + 1);
         if (what & 0xC) observe();   // FSSET or a helper's result lands here
-        if (what != 1) { call_land(); return; }
-        // MAC only: mac = slot.mac; status = sticky | st | st << 6; slot.has = 0.
+        if (what & ~3) { call_land(); return; }
+        if (what & 2) {   // clip = slot.clip
+            a.mov(RAX, at(RBX, R9, o.ring + 8));
+            a.mov(at(RBX, o.clip), RAX);
+            if (!(what & 1)) { a.movi(at(RBX, R9, o.ring), 0); return; }
+        }
+        // MAC: mac = slot.mac; status = sticky | st | st << 6; slot.has = 0 (MAC values are 8 bits).
         a.mov(RAX, at(RBX, R9, o.ring + 4));
         a.mov(at(RBX, o.mac), RAX);
-        a.alu(0x31, RDX, RDX);
-        a.testi(RAX, 0x0F);
-        a.setcc(C_NE, RDX);
-        a.alu(0x31, R8, R8);
-        a.testi(RAX, 0xF0);
-        a.setcc(C_NE, R8);
-        a.shl(R8, 1);
-        a.alu(0x09, RDX, R8);
-        a.movrr(R8, RDX);
-        a.shl(R8, 6);
-        a.alu(0x09, RDX, R8);
+        a.movzx8r(RAX, RAX);
+        a.movzx8(RAX, at(R15, RAX, KOFF(landst)));
         a.mov(R8, at(RBX, o.status));
         a.alui(4, R8, 0xFC0);
-        a.alu(0x09, R8, RDX);
+        a.alu(0x09, R8, RAX);
         a.mov(at(RBX, o.status), R8);
         a.movi(at(RBX, R9, o.ring), 0);
     }
@@ -355,17 +378,14 @@ struct Compiler {
         a.bind(j1);
     }
 
-    void clamp_xmm0() {   // non-finite -> +-FLT_MAX by sign
+    void clamp_xmm0() {   // non-finite -> +-FLT_MAX by sign: x -= (|x| > FLT_MAX bits) ? |x| - FLT_MAX bits : 0
         a.movaps(2, 0);
-        a.ps(0x54, 2, KM(KOFF(exp)));
-        a.pi(0x76, 2, KM(KOFF(exp)));
-        a.movaps(3, 0);
-        a.ps(0x54, 3, KM(KOFF(sign)));
-        a.ps(0x56, 3, KM(KOFF(fmaxb)));
-        a.ps(0x54, 3, 2);
-        a.ps(0x55, 2, 0);
-        a.ps(0x56, 2, 3);
-        a.movaps(0, 2);
+        a.ps(0x54, 2, KM(KOFF(abs)));      // |x| bits
+        a.movaps(3, 2);
+        a.pi(0x66, 3, KM(KOFF(fmaxb)));    // pcmpgtd: non-finite lanes
+        a.pi(0xFA, 2, KM(KOFF(fmaxb)));    // psubd
+        a.pi(0xDB, 2, 3);                  // pand
+        a.pi(0xFA, 0, 2);                  // psubd
     }
 
     struct UpRes { int type = 0; int target = -1; uint32_t dest = 0; bool flags = false; };   // type 1: xmm0, 2: Write on the stack
@@ -407,6 +427,29 @@ struct Compiler {
                 r.type = 1; r.target = d.acc ? 32 : (int)fd; r.dest = dest; r.flags = d.op <= 4;
                 return r;
             }
+            case U_OPM: {
+                // Outer product (as up_opmula / up_opmsub): products fs.yzx * ft.zxy in x, y, z;
+                // OPMULA: ACC = (products, ACC.w); OPMSUB: fd = (ACC.xyz - products, 0). Clamped.
+                a.movaps(0, get(fs));
+                a.shufps(0, 0, 0xC9);                  // y z x w
+                a.movaps(1, get(ft));
+                a.shufps(1, 1, 0xD2);                  // z x y w
+                a.ps(0x59, 0, 1);
+                a.movaps(2, get(32));
+                if (d.op == 0) {
+                    a.ps(0x28, 3, KM(KOFF(mask) + 14 * 16));   // xyz lanes
+                    a.ps(0x54, 0, 3);
+                    a.ps(0x55, 3, 2);                  // ACC.w alone
+                    a.ps(0x56, 0, 3);
+                } else {
+                    a.ps(0x5C, 2, 0);
+                    a.ps(0x54, 2, KM(KOFF(mask) + 14 * 16));   // w = 0
+                    a.movaps(0, 2);
+                }
+                clamp_xmm0();
+                r.type = 1; r.target = d.op == 0 ? 32 : (int)fd; r.dest = dest; r.flags = true;
+                return r;
+            }
             case U_ITOF:
                 a.movaps(0, get(fs));
                 a.ps(0x5B, 0, 0);
@@ -427,10 +470,37 @@ struct Compiler {
                 a.ps(0x54, 0, KM(KOFF(abs)));
                 r.type = 1; r.target = (int)ft; r.dest = dest;
                 return r;
-            case U_CLIP:
-                call_upper(k, up, p.pc);
+            case U_CLIP: {
+                // f: x > w 0x01, x < -w 0x02, y 0x04 / 0x08, z 0x10 / 0x20 with w = |ft.w|
+                // (packed compares under the same MXCSR as up_clip's scalar ones).
+                a.movaps(1, get(fs));
+                a.movaps(2, get(ft));
+                a.shufps(2, 2, 0xFF);
+                a.ps(0x54, 2, KM(KOFF(abs)));          // w
+                a.movaps(3, 2);
+                a.cmpps(3, 1, 1);                      // w < s
+                a.movaps(4, 2);
+                a.ps(0x57, 4, KM(KOFF(sign)));         // -w
+                a.movaps(5, 1);
+                a.cmpps(5, 4, 1);                      // s < -w
+                a.movmskps(RAX, 3);
+                a.movmskps(RCX, 5);
+                a.alui(4, RAX, 7);
+                a.alui(4, RCX, 7);
+                a.shl(RCX, 3);
+                a.alu(0x09, RAX, RCX);
+                a.movzx8(RAX, at(R15, RAX, KOFF(clipbits)));
+                a.mov(RCX, at(RBX, o.clip_shadow));    // shadow = (shadow << 6 | f) & 0xFFFFFF
+                a.shl(RCX, 6);
+                a.alu(0x09, RCX, RAX);
+                a.alui(4, RCX, 0xFFFFFF);
+                a.mov(at(RBX, o.clip_shadow), RCX);
+                slot_offset(k + 5);                    // push_clip: lands at tick + 4
+                a.alumi8(1, at(RBX, R9, o.ring), 2);
+                a.mov(at(RBX, R9, o.ring + 8), RCX);
                 pushes[k] |= 2;
                 return r;
+            }
             case U_HELPER:
                 call_upper(k, up, p.pc);
                 pushes[k] |= 8;
@@ -528,6 +598,56 @@ struct Compiler {
                 pushes[k] |= 4;
                 call_lower(k, p, spill);
                 return;
+            case 0x10: case 0x11: case 0x12: case 0x13: {   // FCEQ / FCSET / FCAND / FCOR (imm24)
+                const uint32_t imm24 = w & 0xFFFFFF;
+                if (op == 0x11) { a.movi(at(RBX, o.clip), imm24); a.movi(at(RBX, o.clip_shadow), imm24); return; }
+                a.mov(RAX, at(RBX, o.clip));
+                if (op == 0x10) { a.alui(4, RAX, 0xFFFFFF); a.alui(7, RAX, imm24); a.setcc(C_E, RAX); }
+                else if (op == 0x12) { a.testi(RAX, imm24); a.setcc(C_NE, RAX); }
+                else { a.alui(1, RAX, imm24); a.alui(4, RAX, 0xFFFFFF); a.alui(7, RAX, 0xFFFFFF); a.setcc(C_E, RAX); }
+                a.movzx8r(RAX, RAX);
+                a.mov16(VI(1), RAX);
+                return;
+            }
+            case 0x1C:   // FCGET
+                if (!it) return;
+                a.mov(RAX, at(RBX, o.clip));
+                a.alui(4, RAX, 0xFFF);
+                a.mov16(VI(it), RAX);
+                return;
+            case 0x14: case 0x16: case 0x17: {   // FSEQ / FSAND / FSOR (imm12)
+                observe();
+                if (!it) return;
+                const uint32_t imm12 = ((w >> 10) & 0x800) | (w & 0x7FF);
+                a.mov(RAX, at(RBX, o.status));
+                if (op == 0x16) a.alui(4, RAX, imm12);
+                else {
+                    if (op == 0x17) a.alui(1, RAX, imm12);
+                    a.alui(4, RAX, 0xFFF);
+                    a.alui(7, RAX, op == 0x14 ? imm12 : 0xFFF);
+                    a.setcc(C_E, RAX);
+                    a.movzx8r(RAX, RAX);
+                }
+                a.mov16(VI(it), RAX);
+                return;
+            }
+            case 0x18: case 0x1A: case 0x1B: {   // FMEQ / FMAND / FMOR
+                observe();
+                if (!it) return;
+                a.mov(RAX, at(RBX, o.mac));
+                a.movzx16(RCX, VI(is));
+                if (op == 0x1A) a.alu(0x21, RAX, RCX);
+                else {
+                    if (op == 0x1B) a.alu(0x09, RAX, RCX);
+                    a.alui(4, RAX, 0xFFFF);
+                    if (op == 0x18) a.alu(0x39, RAX, RCX);
+                    else a.alui(7, RAX, 0xFFFF);
+                    a.setcc(C_E, RAX);
+                    a.movzx8r(RAX, RAX);
+                }
+                a.mov16(VI(it), RAX);
+                return;
+            }
             case 0x20: a.movri(R13, tgt); return;                                            // B
             case 0x21: if (it) a.mov16i(VI(it), (p.pc + 16) / 8); a.movri(R13, tgt); return;   // BAL
             case 0x24: case 0x25:                                                            // JR / JALR
@@ -591,6 +711,47 @@ struct Compiler {
                 store_masked(at(R14, RAX, 0), 1, dest);
                 if (op2 == 0x35 && it) vi_add(it, 1);
                 return;
+            case 0x38: {   // DIV: Q = safe_div(fs.fsf, ft.ftf), visible 7 ticks later
+                const uint32_t ftf = (w >> 23) & 3;
+                sync(fsr); sync(ftr);   // (lanes read from memory)
+                a.mov(RDX, VF(fsr, fsf));                      // a bits
+                a.mov(RCX, VF(ftr, ftf));                      // b bits
+                // (xmm1-xmm2 only: xmm0 may hold the pending upper result)
+                a.movd(1, RCX);
+                a.pi(0xEF, 2, 2);                              // xmm2 = 0
+                a.r(0, false, {0x0F, 0x2E}, 1, 2);             // ucomiss b, 0 (under the same MXCSR as safe_div)
+                uint8_t* nz1 = a.jcc(C_NE);
+                uint8_t* nz2 = a.jcc(0xA);                     // jp: unordered (NaN) is != 0 too
+                a.movrr(RAX, RDX);                             // b == 0: +-FLT_MAX by the sign difference
+                a.alu(0x31, RAX, RCX);
+                a.alui(4, RAX, 0x80000000u);
+                a.alui(1, RAX, 0x7F7FFFFFu);
+                uint8_t* done1 = a.jmp();
+                a.bind(nz1);
+                a.bind(nz2);
+                a.movd(2, RDX);
+                a.r(0xF3, false, {0x0F, 0x5E}, 2, 1);          // divss xmm2 (a), xmm1 (b)
+                a.r(0x66, false, {0x0F, 0x7E}, 2, RAX);        // movd eax, xmm2
+                a.movrr(RCX, RAX);                             // non-finite -> +-FLT_MAX by sign
+                a.alui(4, RCX, 0x7F800000u);
+                a.alui(7, RCX, 0x7F800000u);
+                uint8_t* done2 = a.jcc(C_NE);
+                a.alui(4, RAX, 0x80000000u);
+                a.alui(1, RAX, 0x7F7FFFFFu);
+                a.bind(done1);
+                a.bind(done2);
+                // set_q(v, 7): a pending Q becomes visible now; the new one at tick + 7.
+                a.cmp8i(at(RBX, o.q_pending), 0);
+                uint8_t* none = a.jcc(C_E);
+                a.mov(RCX, at(RBX, o.q_next));
+                a.mov(at(RBX, o.q), RCX);
+                a.bind(none);
+                a.mov(at(RBX, o.q_next), RAX);
+                a.lea64(RCX, at(R12, (int32_t)k + 1 + 7));
+                a.mov64(at(RBX, o.q_ready), RCX);
+                a.mov8i(at(RBX, o.q_pending), 1);
+                return;
+            }
             case 0x3B: return;   // WAITQ (done before the upper op)
             case 0x3C:           // MTIR
                 if (!it) return;
@@ -640,25 +801,14 @@ struct Compiler {
             // status |= (any zero lane) << 6 | (any negative non-zero lane) << 7, dest lanes only
             a.movaps(4, 0);
             a.ps(0x54, 4, KM(KOFF(abs)));
-            a.pi(0xEF, 5, 5);
-            a.pi(0x76, 4, 5);
+            a.pi(0x76, 4, KM(KOFF(zero)));
             a.movmskps(RAX, 4);                    // zero lanes
             a.movmskps(RCX, 0);                    // sign lanes
-            a.movrr(RDX, RAX);
-            a.alui(6, RDX, 0xF);
-            a.alu(0x21, RCX, RDX);                 // negative and non-zero
-            a.alui(4, RAX, lanes);
-            a.alui(4, RCX, lanes);
-            a.alu(0x31, RDX, RDX);
-            a.alu(0x85, RAX, RAX);
-            a.setcc(C_NE, RDX);
-            a.alu(0x31, R8, R8);
-            a.alu(0x85, RCX, RCX);
-            a.setcc(C_NE, R8);
-            a.shl(R8, 1);
-            a.alu(0x09, RDX, R8);
-            a.shl(RDX, 6);
-            a.m(0, false, {0x09}, RDX, at(RBX, o.status));   // or [status], edx
+            a.shl(RCX, 4);
+            a.alu(0x09, RAX, RCX);
+            a.alui(4, RAX, lanes | lanes << 4);
+            a.movzx8(RAX, at(R15, RAX, KOFF(sticky)));
+            a.m(0, false, {0x09}, RAX, at(RBX, o.status));   // or [status], eax
             return;
         }
         // MAC: zero (either sign) bits 0-3, negative non-zero bits 4-7 (x = bit 3), dest lanes only.
@@ -775,13 +925,9 @@ Block* VuJit::compile(uint32_t pc0) {
     c.dead = dead;
     c.cache_reset();
 
-    a.push(RBX); a.push(R12); a.push(R13); a.push(R14); a.push(R15);
-    a.r(0, true, {0x81}, 5, RSP); a.d(FRAME);   // sub rsp, FRAME
-    for (int x = 6; x < 16; x++) if (xsave & (1u << x)) a.movups(at(RSP, XSAVE + (x - 6) * 16), x);
-    a.movrr64(RBX, RCX);
+    // (entered from the trampoline: rbx = Vu1, rsi = steps, rdi = VuJit, r14 = data, r15 = constants)
+    (void)xsave;
     a.mov64(R12, at(RBX, o.tick));
-    a.mov64(R14, at(RBX, o.data_mem));
-    a.movri64(R15, (uint64_t)&K);
 
     pairs(c, a);
     c.writeback();   // (the cached registers reach memory before the block returns)
@@ -797,13 +943,15 @@ Block* VuJit::compile(uint32_t pc0) {
     }
     a.lea64(RAX, at(R12, (int32_t)b.n));
     a.mov64(at(RBX, o.tick), RAX);
+    // What vu_jit_step did per block: steps, instructions, jit_pairs += n; stats.runs++.
+    a.m(0, false, {0x81}, 0, at(RSI, 0)); a.d(b.n);
+    a.m(0, true, {0x81}, 0, at(RBX, o.instructions)); a.d(b.n);
+    a.m(0, true, {0x81}, 0, at(RBX, o.jit_pairs)); a.d(b.n);
+    a.m(0, true, {0x81}, 0, at(RDI, o.runs)); a.d(1);
     a.movri(RAX, ended ? 1 : 0);
-    for (int x = 6; x < 16; x++) if (xsave & (1u << x)) a.movups(x, at(RSP, XSAVE + (x - 6) * 16));
-    a.r(0, true, {0x81}, 0, RSP); a.d(FRAME);   // add rsp, FRAME
-    a.pop(R15); a.pop(R14); a.pop(R13); a.pop(R12); a.pop(RBX);
-    a.b(0xC3);
+    a.movri64(RCX, (uint64_t)back);
+    a.r(0, false, {0xFF}, 4, RCX);   // jmp rcx
 
-    if ((c.xused & ~xsave) != 0) a.full = true;   // (the dry run saw every register used; else interpret)
     if (a.full) {   // (can't happen with 256 KB free; stay correct anyway)
         b.interp = true;
         b.n = 0;
@@ -830,27 +978,84 @@ VuJit* vu_jit_new(Vu1& u) {
     j->size = size;
     j->flush();
     j->stats.flushes = 0;
+    j->tramp = (uint8_t*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!j->tramp) {
+        std::printf("[vu] no executable memory for the recompiler; interpreting\n");
+        VirtualFree(mem, 0, MEM_RELEASE);
+        delete j;
+        return nullptr;
+    }
+    {
+        // int enter(Vu1* u, uint32_t* steps, VuJit* j): 8 pushes + return address = 72 bytes,
+        // so FRAME + 8 keeps rsp aligned; the blocks use the same frame layout as before.
+        const Off& o = j->o;
+        Asm a{j->tramp, j->tramp + 4096};
+        for (int r : {RBX, RBP, RSI, RDI, R12, R13, R14, R15}) a.push(r);
+        a.r(0, true, {0x81}, 5, RSP); a.d(FRAME + 8);
+        for (int x = 6; x < 16; x++) a.movups(at(RSP, XSAVE + (x - 6) * 16), x);
+        a.movrr64(RBX, RCX);
+        a.movrr64(RSI, RDX);
+        a.movrr64(RDI, R8);
+        a.mov64(R14, at(RBX, o.data_mem));
+        a.movri64(R15, (uint64_t)&K);
+        uint8_t* loop = a.p;
+        a.m(0, false, {0x81}, 7, at(RSI, 0)); a.d(1'000'000);   // cmp dword [steps], limit (Vu1::run's guard)
+        uint8_t* limit = a.jcc(3);                               // jae
+        a.mov(RAX, at(RBX, o.pc));
+        a.alui(4, RAX, u.code_mask & ~7u);                       // (pc / 8) * 8: the map entry's offset
+        a.mov64(RDX, at(RDI, o.mapp));
+        a.mov64(RDX, at(RDX, RAX, 0));
+        a.alu64(0x85, RDX, RDX);
+        uint8_t* need1 = a.jcc(C_E);                             // no block yet
+        a.mov(RCX, at(RDX, (int32_t)offsetof(Block, gen)));
+        a.m(0, false, {0x3B}, RCX, at(RBX, o.code_gen));
+        uint8_t* need2 = a.jcc(C_NE);                            // code memory changed since
+        a.cmp8i(at(RDX, (int32_t)offsetof(Block, interp)), 0);
+        uint8_t* need3 = a.jcc(C_NE);                            // interpreted
+        a.mov64(RAX, at(RDX, (int32_t)offsetof(Block, fn)));
+        a.r(0, false, {0xFF}, 4, RAX);                           // jmp rax
+        j->back = a.p;
+        a.alu(0x85, RAX, RAX);
+        uint8_t* ended = a.jcc(C_NE);
+        a.b(0xE9); a.d((uint32_t)(loop - (a.p + 4)));            // jmp loop
+        a.bind(limit);
+        a.alu(0x31, RAX, RAX);                                   // 0: step limit
+        uint8_t* out1 = a.jmp();
+        a.bind(ended);
+        a.movri(RAX, 1);                                         // 1: E-bit end
+        uint8_t* out2 = a.jmp();
+        a.bind(need1); a.bind(need2); a.bind(need3);
+        a.movri(RAX, 2);                                         // 2: C++ looks at this pc
+        a.bind(out1); a.bind(out2);
+        for (int x = 6; x < 16; x++) a.movups(x, at(RSP, XSAVE + (x - 6) * 16));
+        a.r(0, true, {0x81}, 0, RSP); a.d(FRAME + 8);
+        for (int r : {R15, R14, R13, R12, RDI, RSI, RBP, RBX}) a.pop(r);
+        a.b(0xC3);
+        j->enter = (int (*)(Vu1*, uint32_t*, VuJit*))j->tramp;
+        FlushInstructionCache(GetCurrentProcess(), j->tramp, 4096);
+    }
     return j;
 }
 
 void vu_jit_free(VuJit* j) {
     if (!j) return;
     VirtualFree(j->arena, 0, MEM_RELEASE);
+    if (j->tramp) VirtualFree(j->tramp, 0, MEM_RELEASE);
     delete j;
 }
 
 int vu_jit_step(VuJit& j, uint32_t& steps) {
+    // Same as running one block per call: the trampoline checks the step limit before
+    // each block, and each block counts itself (steps, instructions, jit_pairs, runs).
     Vu1& u = j.u;
-    uint32_t pc = u.pc & u.code_mask;
-    Block* b = (pc >> 3) < j.map.size() ? j.map[pc >> 3] : nullptr;
-    if (!b || (b->gen != u.code_gen && !j.still_valid(*b, pc))) b = j.compile(pc);
-    if (b->interp) return -1;
-    j.stats.runs++;
-    int r = ((int (*)(Vu1*))b->fn)(&u);
-    steps += b->n;
-    u.instructions += b->n;
-    u.jit_pairs += b->n;
-    return r;
+    for (;;) {
+        int r = j.enter(&u, &steps, &j);
+        if (r != 2) return r;   // 1: E-bit end; 0: step limit (Vu1::run's loop ends)
+        uint32_t pc = u.pc & u.code_mask;
+        Block* b = j.map[pc >> 3];
+        if (!b || (b->gen != u.code_gen && !j.still_valid(*b, pc))) b = j.compile(pc);
+        if (b->interp) return -1;
+    }
 }
 
 VuJitStats vu_jit_stats(const VuJit* j) { return j ? j->stats : VuJitStats{}; }

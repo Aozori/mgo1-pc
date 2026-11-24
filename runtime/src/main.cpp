@@ -353,6 +353,7 @@ int main(int argc, char** argv) {
         const char* out = std::getenv("MGO_PROFILE_OUT") ? std::getenv("MGO_PROFILE_OUT") : "profile.txt";
         profiler_stop(out);
         vu_jit_dump(gs.vu1.jit, out);   // (VU1 code map, to attribute samples in generated code)
+        ee_jit_dump(out);               // (EE code map)
     }
     std::printf("\n=== stopped after %llu instructions ===\n", (unsigned long long)emu.steps);
     std::printf("reason: %s\n", emu.halted ? emu.halt_reason.c_str() : stop_reason);
