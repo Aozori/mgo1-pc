@@ -252,7 +252,14 @@ struct Chan {
     // Where notes start in their wave, in 16-byte blocks (Konami functions 0x680 / 0x681; a
     // program change sets 8, which skips the 8 silent blocks every wave begins with).
     uint16_t start = 8;
-    void program(uint8_t p) { prog = p; start = 8; adsr_keep = 0xFFFFFFFFu; adsr_set = 0; }
+    // The instrument key, fixed at the program change as the driver does: program + the
+    // sequence header's offset + bank select (CC32) x 128. A CC32 after it has no effect
+    // until the next program change (the roll effect sets CC32 7 after selecting bank 1).
+    uint16_t inst = 0;
+    void program(uint8_t p, int hdr_prog) {
+        prog = p; start = 8; adsr_keep = 0xFFFFFFFFu; adsr_set = 0;
+        inst = (uint16_t)((p + hdr_prog + bank * 128) & 0x3FFF);
+    }
     void reset_controllers() {
         expr = 127; bend = 8192; bend_range = 2; porta = false; porta_time = 0; last_key = -1;
         vib_depth = 0; vib_rate = 0x10;
@@ -279,6 +286,7 @@ struct Seq {
     int angle = 0;          // direction, 64 units per turn, 0 ahead, 16 right (`a` bits 0-6; +32 when behind)
     int trim = 0;           // volume trim, signed 7-bit (`a` bits 14-20)
     int hdr_trim = 0;       // the sequence header's byte 7 (signed 7-bit)
+    int hdr_prog = 0;       // its bytes 4-5 (int16): added to every program change
     double shift = 0;       // semitones (0x46)
     // Instance rules (sequence header): byte 0 class, byte 1 priority, byte 6 instance limit.
     int cls = 0, prio = 0;
@@ -509,6 +517,7 @@ void SoundDriver::start_se(const Cmd& c) {
     s.angle = angle_of(c.a);
     s.trim = trim_of(c.a);
     s.hdr_trim = (int8_t)(h[7] << 1) >> 1;
+    s.hdr_prog = (int16_t)(h[4] | h[5] << 8);
     const auto& d = bank->d;
     uint32_t m = (uint32_t)(h - d.data()) + 16;
     uint16_t ntrk = be16(&d[m + 10]);
@@ -630,7 +639,7 @@ void SoundDriver::seq_event(int si, Seq& s, Track& t) {
                         break;   // (CC 1, 64, 91 ...: not yet)
                 }
                 break;
-            case 0xC0: c.program((uint8_t)a); break;   // (as the driver: also resets the envelope overrides)
+            case 0xC0: c.program((uint8_t)a, s.hdr_prog); break;   // (as the driver: also resets the envelope overrides)
             case 0xE0: c.bend = a | b << 7; update_pitch(si, ch); break;
             default: break;
         }
@@ -641,10 +650,11 @@ void SoundDriver::seq_event(int si, Seq& s, Track& t) {
 
 void SoundDriver::note_on(int si, Seq& s, int ch, int key, int vel) {
     Chan& c = s.ch[ch];
-    // The instrument: (bank select, program) in the registry. A program no bank provides
-    // gets the driver's fallback: programs 0-2 the matching built-in waveform, 3-123
-    // built-in waveform 0, 127 the noise generator (124-126: nothing).
-    auto it = insts.find((uint32_t)(c.bank * 2 & 0xFF) << 8 | (c.prog * 2 & 0xFF));
+    // The instrument: the channel's key (bank select, program) in the registry. A key no
+    // bank provides gets the driver's fallback by its program: 0-5 the matching built-in
+    // waveform, 6-126 built-in waveform 0, 127 the noise generator.
+    auto it = c.inst < 0x1000 ? insts.find((uint32_t)((c.inst >> 7) * 2 & 0xFF) << 8 | (uint32_t)((c.inst & 0x7F) * 2))
+                              : insts.end();
     const Patch* p = nullptr;
     const Wave* w = nullptr;
     std::shared_ptr<Bank> bank;
@@ -658,11 +668,10 @@ void SoundDriver::note_on(int si, Seq& s, int ch, int key, int vel) {
         start = bank->wave_data(*w) + (uint32_t)c.start * 16;
         if (start + 16 > bank->d.size()) return;
     } else {
-        int prog = c.prog;
-        if (prog == 127) fallback = 6;
-        else if (prog <= 2) fallback = prog;
-        else if (prog <= 0x7B) fallback = 0;
-        if (fallback < 0 || !builtin) { inst_missing++; return; }
+        int prog = c.inst & 0x7F;
+        fallback = prog == 127 ? 6 : prog < 6 ? prog : 0;
+        inst_missing++;
+        if (!builtin) return;
         bank = builtin;
         start = fallback < 6 ? (uint32_t)fallback * 16 : 0;
     }
