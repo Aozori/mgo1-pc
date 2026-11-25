@@ -195,6 +195,22 @@ void Iop::vblank() {
             // a = absolute disc sector of the stage's sound section, c = destination slot.
             if (snd && !snd_load_bank(snd, iso, emu.mem.read32(e + 4), emu.mem.read32(e + 12)) && trace)
                 std::printf("[sound] no bank at sector 0x%X\n", emu.mem.read32(e + 4));
+        } else if (snd && op >= 0x80 && op <= 0xA7) {
+            // Music: the start reads the song's header, a feed its blocks, from EE memory.
+            uint32_t a = emu.mem.read32(e + 4), b = emu.mem.read32(e + 8);
+            std::vector<uint8_t> data;
+            uint32_t n = op == 0x92 && a ? 0x800 : op == 0x97 ? std::min<uint32_t>(b, 64) * snd_music_block(snd) : 0;
+            data.resize(n);
+            for (uint32_t i = 0; i < n; i++) data[i] = emu.mem.read8((a & 0x1FFFFFFFu) + i);
+            snd_music_command(snd, cmd, a, b, data);
+        } else if (snd && op >= 0xC0 && op <= 0xDC) {
+            // VAG streams: the start reads the header, a feed its chunks, from EE memory.
+            uint32_t a = emu.mem.read32(e + 4), b = emu.mem.read32(e + 8);
+            std::vector<uint8_t> data;
+            uint32_t n = op == 0xCD ? 0x40 : op == 0xD2 ? std::min<uint32_t>(b, 16) * (snd_stream_stereo(snd, cmd & 1) ? 0x1000 : 0x800) : 0;
+            data.resize(n);
+            for (uint32_t i = 0; i < n; i++) data[i] = emu.mem.read8((a & 0x1FFFFFFFu) + i);
+            snd_stream_command(snd, cmd, a, b, data);
         } else if (snd) {
             snd_command(snd, cmd, emu.mem.read32(e + 4), emu.mem.read32(e + 8), emu.mem.read32(e + 12));
         }
@@ -222,6 +238,18 @@ void Iop::vblank() {
         }();
         for (auto& x : inject)
             if (x[0] == vblanks_seen) snd_command(snd, x[1], x[2], 0, x[3]);
+        // The stream channels' status, where the driver writes it (the EE answers its stream
+        // queries 0xC8-0xD5 from these words and feeds a channel only as they allow).
+        {
+            uint32_t w[11];
+            snd_music_status(snd, w);
+            for (int k = 0; k < 11; k++) emu.mem.write32(snd_status + (uint32_t)k * 4, w[k]);
+        }
+        for (int ch = 0; ch < 2; ch++) {
+            uint32_t w[6];
+            snd_stream_status(snd, ch, w);
+            for (int k = 0; k < 6; k++) emu.mem.write32(snd_status + 0x50 + (uint32_t)ch * 0x18 + (uint32_t)k * 4, w[k]);
+        }
     }
     snd_vblank(snd);
 }

@@ -15,9 +15,10 @@
 // RPN through CC38; commands 0x44 (stop) and 0x46 (pitch), and the others as parameter
 // updates of running effects, matched by serial or by ID + key; distance attenuation
 // from `a` bits 7-13.
+// Streams: the music player (MTAF) and two VAG stream channels, fed by the EE (see Music / Stream).
 // Not yet: the other Konami functions (sequence volume / pan offsets 0x380-0x382,
 // 0x802, 0x880), the stream latency of waves kept in IOP memory (BVAG), SysEx, reverb,
-// music streams and ambience.
+// stream state in savestates.
 #include "snd.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -338,6 +340,100 @@ void pan_levels(int units, float& l, float& r) {
 
 }  // namespace
 
+// One of the driver's two VAG stream channels (commands 0xC0-0xDC; ambience and other
+// streamed sounds): the EE reads the stream from the disc into its own memory, starts a
+// channel with the address of its VAG header (0xCD), then feeds it chunks of 0x800 bytes
+// per side (0xD2) as the driver's status allows. The driver keeps them in a ring of 16
+// and copies each to a looping two-half SPU buffer when the voice has played the other
+// half; the buffer starts silent, so a stream begins with 0x1000 bytes of silence (which
+// the driver adds to the stream's length). Modelled on the played position, in bytes per
+// side, as the driver reports it (`pos`); the audio comes from the chunks in order.
+struct Stream {
+    int state = 1;                   // the driver's: 1 idle, 2 starting, 3 ready, 4 playing, 5 paused
+    bool stereo = false;             // VAG2: chunks of 0x800 left + 0x800 right
+    bool play_req = false;           // 0xC3 (start once ready)
+    uint32_t rate = 48000;           // header: sample rate
+    uint32_t size = 0;               // header: data bytes (+0x1000 once started)
+    uint32_t allowed = 0;            // chunks the EE may have fed by now (15 ahead of the player)
+    uint32_t fed = 0, received = 0;  // chunks / bytes fed
+    uint32_t refilled = 0;           // bytes copied to the SPU buffer (the driver's next-copy mark)
+    double pos = 0;                  // bytes played per side, from the start (lead-in included)
+    std::deque<std::vector<uint8_t>> ring;
+    std::deque<int16_t> pcm[2];
+    int h1[2] = {}, h2[2] = {};
+    double frac = 0;
+    float prev[2] = {}, cur[2] = {};
+    // 0xD9: volume (7-bit, through the sdlib curve with the trim), pan angle, fade time.
+    int vol = 0, trim = 0, pan = 0;
+    float gain = 0, target = 0, fade_step = 0;
+    void decode(const uint8_t* blk, int side);
+};
+
+void Stream::decode(const uint8_t* b, int side) {
+    for (int k = 0; k < 0x800; k += 16) {
+        int sh = b[k] & 15, f = std::min(4, b[k] >> 4);
+        for (int i = 0; i < 28; i++) {
+            int nib = (b[k + 2 + i / 2] >> ((i & 1) * 4)) & 15;
+            if (nib >= 8) nib -= 16;
+            int v = ((nib << 12) >> sh) + ((h1[side] * ADPCM_K[f][0] + h2[side] * ADPCM_K[f][1]) >> 6);
+            v = std::clamp(v, -32768, 32767);
+            h2[side] = h1[side];
+            h1[side] = v;
+            pcm[side].push_back((int16_t)v);
+        }
+    }
+}
+
+// The driver's music player (commands 0x80-0xA7): MTAF songs from BGM_2.DAT, which the
+// driver decodes on the IOP and mixes into 48 kHz stereo frames of 256 samples for the
+// SPU2's PCM input. The EE starts a song with the address of its 0x800-byte header
+// (0x92), feeds it blocks (0x97; `hdr[0x60]` bytes each, one per frame: 0x110 per stereo
+// track) into a 0x7000-byte ring as the driver's status allows, starts it (0x83) and
+// stops it with a fade (0x84). Tracks are layers: per-track volume presets in the header
+// (0x89 / 0xA6 pick one), per-track and master fades, and a gain per track category and
+// mode (0xA1). Each track block is a 16-byte header (per side a start step row and a
+// start sample) and 256 4-bit codes per side, decoded through a 32-row table of
+// {delta, next row} (read from the disc's driver: see load_builtins).
+struct Music {
+    int state = 0;                      // the driver's: 0 idle, 3 ready, 4 playing, 5 paused, 6 stopping, -1 bad header
+    bool running = false;               // producing frames (0x83)
+    std::vector<uint8_t> hdr;           // 0x800 bytes
+    uint32_t blk = 0, cap = 0;          // block bytes; ring capacity in blocks
+    int loop_start = 0, loop_end = 0;   // blocks (hdr 0x58 / 0x5C >> 8)
+    int total = 0, restart = 0;         // song position wrap (hdr 0x68 -> 0x64)
+    std::deque<std::vector<uint8_t>> ring;
+    uint32_t fed = 0, last_id = 0xFFFFFFFFu;
+    int consumed_pos = 0, fed_pos = 0;  // positions with the loop applied (status)
+    uint32_t frames = 0, decoded = 0;   // frames played / decoded (5.33 ms each: the fade clock)
+    int song_pos = 0;
+    int preset_next = -1;               // 0xA6: preset applied at the next start
+    int mode = 0;                       // 0xA1
+    struct Fade {
+        int cur = 0, from = 0, to = 0;  // 0-0x3FFF
+        double t0 = 0, dur = 1;         // ms on the frame clock
+        void set(int target, double now, double ms) { from = cur; to = target; t0 = now; dur = std::max(1.0, ms); }
+        void step(double now) { double f = std::clamp((now - t0) / dur, 0.0, 1.0); cur = (int)(from + (to - from) * f); }
+    } master, track[8];
+    bool active[8] = {};
+    std::deque<int16_t> pcm[2];
+    double frac = 0;
+    float prev[2] = {}, cur2[2] = {};
+    double now_ms() const { return decoded * 16.0 / 3.0; }
+    static int level(int v) { return v ? (v << 7 | 0x7F) : 0; }
+    // A 7-bit fade time (x100 ms; above 100 stretched x5, capped), as the driver's presets.
+    static double preset_ms(int f) { if (f > 100) f = std::min(0xEB, (f - 100) * 5 + 100); return f * 100.0 + 1; }
+    void preset(int n) {
+        if (hdr.size() < 0x800 || n < 0 || n > 23) return;
+        for (int i = 0; i < 8; i++) {
+            const uint8_t* e = &hdr[0x128 + i * 0xE0 + n * 2];
+            int v = (int8_t)e[0], f = (int8_t)e[1];
+            if (!running) { track[i].cur = track[i].to = level(std::max(0, v)); continue; }
+            if (f >= 0) track[i].set(level(std::max(0, v)), now_ms(), preset_ms(f));
+            else { track[i].to = level(std::max(0, v)); }
+        }
+    }
+};
+
 struct SoundDriver {
     // Shared with the emulation thread.
     std::mutex mtx;
@@ -371,6 +467,8 @@ struct SoundDriver {
     // programs no bank provides; read from the disc's MODNCD.IPK (see load_builtins).
     std::shared_ptr<Bank> builtin;
     bool builtin_tried = false;
+    std::vector<int16_t> mtaf_table;    // the driver's MTAF ADPCM table: 32 x 16 x {delta, next row x 16}
+    std::vector<int8_t> mtaf_gain;      // its per-category / mode track gains (16 x 16)
     void load_builtins(Iso& iso);
 
     // Output.
@@ -381,6 +479,13 @@ struct SoundDriver {
     std::FILE* wav = nullptr;
     uint64_t wav_frames = 0;
     std::vector<float> scratch;
+
+    // VAG streams (their own lock: commands and status come from the emulation thread).
+    Stream streams[2];
+    std::mutex smtx;
+    void render_streams(float* out, int frames);
+    Music music;
+    void music_frame();
 
     void rebuild();
     void apply(Cmd& c);
@@ -847,9 +952,128 @@ void SoundDriver::render(float* out, int frames) {
         }
         done += n;
     }
+    render_streams(out, frames);
     for (int i = 0; i < frames * 2; i++) {   // soft limit
         float x = out[i];
         out[i] = x / (1.0f + std::fabs(x) * 0.25f);
+    }
+}
+
+// One 256-sample frame of the song: the next block, every active track decoded and mixed.
+void SoundDriver::music_frame() {
+    Music& m = music;
+    if (m.ring.empty() || mtaf_table.empty()) {   // (not fed in time: silence, as the driver's)
+        for (int side = 0; side < 2; side++) m.pcm[side].insert(m.pcm[side].end(), 256, 0);
+        return;
+    }
+    std::vector<uint8_t> b = std::move(m.ring.front());
+    m.ring.pop_front();
+    double now = m.now_ms();
+    m.master.step(now);
+    int mix[2][256] = {};
+    size_t p = 0;
+    for (int i = 0; i < 8 && p + 0x110 <= b.size(); i++) {
+        if (!m.active[i]) continue;
+        m.track[i].step(now);
+        int cat = (int)(u32(&m.hdr[0x74]) >> ((i & 7) * 4) & 15);
+        int g = mtaf_gain.empty() ? 127 : mtaf_gain[cat * 16 + m.mode * 2];
+        int gain = g ? (g + 1) * 0x80 - 1 : 0;
+        int vol = ((m.master.cur * (int8_t)m.hdr[0x104 + i * 0xE0] >> 7) * gain >> 14) * m.track[i].cur >> 14;
+        const uint8_t* t = &b[p];
+        p += 0x110;
+        if (vol == 0) continue;
+        for (int side = 0; side < 2; side++) {
+            int row = (int16_t)(t[4 + side * 2] | t[5 + side * 2] << 8) << 4;
+            int smp = (int16_t)(t[8 + side * 4] | t[9 + side * 4] << 8);
+            const uint8_t* codes = t + 0x10 + side * 0x80;
+            for (int k = 0; k < 256; k++) {
+                int nib = (codes[k >> 1] >> ((k & 1) * 4)) & 15;
+                int e = std::clamp(row + nib, 0, 0x1FF) * 2;
+                smp += mtaf_table[e];
+                row = mtaf_table[e + 1];
+                mix[side][k] += smp * vol >> 14;
+            }
+        }
+    }
+    for (int side = 0; side < 2; side++)
+        for (int k = 0; k < 256; k++) m.pcm[side].push_back((int16_t)std::clamp(mix[side][k], -32768, 32767));
+    m.decoded++;
+    m.consumed_pos++;
+    if (m.consumed_pos >= m.loop_end && m.loop_end > m.loop_start) m.consumed_pos -= m.loop_end - m.loop_start;
+}
+
+void SoundDriver::render_streams(float* out, int frames) {
+    std::lock_guard<std::mutex> l(smtx);
+    // Music.
+    Music& m = music;
+    if (m.running && (m.state == 4 || m.state == 6)) {
+        double step = 48000.0 / rate;
+        for (int i = 0; i < frames; i++) {
+            for (int side = 0; side < 2; side++) {
+                float a = m.prev[side] + (m.cur2[side] - m.prev[side]) * (float)m.frac;
+                out[i * 2 + side] += a;
+            }
+            m.frac += step;
+            while (m.frac >= 1.0) {
+                m.frac -= 1.0;
+                if (m.pcm[0].empty()) {
+                    music_frame();
+                    m.frames++;
+                    if (++m.song_pos >= m.total && m.total > 0) m.song_pos = m.restart;
+                }
+                for (int side = 0; side < 2; side++) {
+                    m.prev[side] = m.cur2[side];
+                    m.cur2[side] = m.pcm[side].front() * (1.0f / 32768.0f);
+                    m.pcm[side].pop_front();
+                }
+            }
+            if (m.state == 6 && m.master.cur == 0 && m.now_ms() >= m.master.t0 + m.master.dur) {   // faded out
+                m.state = 0; m.running = false; m.ring.clear(); m.pcm[0].clear(); m.pcm[1].clear();
+                break;
+            }
+        }
+    }
+    for (auto& st : streams) {
+        if (st.state != 4) continue;
+        double step = st.rate / rate;
+        float vl, vr;
+        if (st.stereo) { vl = vr = 1.0f; }
+        else pan_levels(st.pan * 16, vl, vr);
+        for (int i = 0; i < frames; i++) {
+            if (st.fade_step != 0) {
+                st.gain += st.fade_step;
+                if ((st.fade_step > 0 && st.gain >= st.target) || (st.fade_step < 0 && st.gain <= st.target)) { st.gain = st.target; st.fade_step = 0; }
+            }
+            float a = st.prev[0] + (st.cur[0] - st.prev[0]) * (float)st.frac;
+            float b = st.stereo ? st.prev[1] + (st.cur[1] - st.prev[1]) * (float)st.frac : a;
+            out[i * 2] += a * st.gain * vl;
+            out[i * 2 + 1] += b * st.gain * vr;
+            st.frac += step;
+            while (st.frac >= 1.0) {
+                st.frac -= 1.0;
+                for (int side = 0; side < (st.stereo ? 2 : 1); side++) {
+                    st.prev[side] = st.cur[side];
+                    if (st.pcm[side].empty()) st.cur[side] = 0;   // (fed too late: silence, as the SPU would repeat old data)
+                    else { st.cur[side] = st.pcm[side].front() * (1.0f / 32768.0f); st.pcm[side].pop_front(); }
+                }
+                st.pos += 16.0 / 28.0;
+                // The voice has played past the last copy: copy the next chunk (one per half).
+                while (st.pos > st.refilled && !st.ring.empty()) {
+                    const auto& c = st.ring.front();
+                    st.decode(c.data(), 0);
+                    if (st.stereo) st.decode(c.data() + 0x800, 1);
+                    st.ring.pop_front();
+                    st.refilled += 0x800;
+                    st.allowed++;
+                }
+            }
+            if (st.pos >= st.size) {   // the end: the driver keys the voices off and goes idle
+                st.state = 1;
+                st.ring.clear();
+                st.pcm[0].clear(); st.pcm[1].clear();
+                break;
+            }
+        }
     }
 }
 
@@ -966,6 +1190,16 @@ void SoundDriver::load_builtins(Iso& iso) {
         b->d.assign(m.begin() + seg + 0x28188, m.begin() + seg + 0x28188 + 0x80);
         for (int k = 0; k < 6; k++) if (b->d[k * 16 + 1] != 0x07) return;   // (not this driver version)
         builtin = b;
+        // The music decoder's tables: 0x800 bytes at 0x12560 (checked: row 0 starts 1/0, 5/0)
+        // and the track gains, 0x100 bytes at 0x12460 (mode 0: 127 for every category).
+        if ((size_t)seg + 0x12D60 <= m.size()) {
+            const uint8_t* t = &m[seg + 0x12560];
+            if (u32(t) == 0x00000001u && u32(t + 4) == 0x00000005u) {
+                mtaf_table.resize(0x400);
+                std::memcpy(mtaf_table.data(), t, 0x800);
+                mtaf_gain.assign(m.begin() + seg + 0x12460, m.begin() + seg + 0x12560);
+            }
+        }
         return;
     }
 }
@@ -1126,6 +1360,197 @@ void snd_stop_all(SoundDriver* s) {
     Cmd x;
     x.kind = 2;
     s->pending.push_back(std::move(x));
+}
+
+void snd_stream_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, const std::vector<uint8_t>& data) {
+    if (!s) return;
+    int ch = cmd & 1;
+    std::lock_guard<std::mutex> l(s->smtx);
+    Stream& st = s->streams[ch];
+    auto stop = [&] {
+        st.state = 1; st.play_req = false;
+        st.ring.clear(); st.pcm[0].clear(); st.pcm[1].clear();
+    };
+    switch (cmd >> 24) {
+        case 0xCD: {   // start: data = the 0x40-byte header ("VAG1" mono / "VAG2" stereo)
+            if (st.state >= 2) stop();   // (the driver stops a busy channel first)
+            if (data.size() < 0x14 || std::memcmp(data.data(), "VAG", 3) != 0) break;
+            st = Stream{};
+            st.stereo = data[3] == '2';
+            st.size = (uint32_t)data[12] << 24 | data[13] << 16 | data[14] << 8 | data[15];
+            st.rate = (uint32_t)data[17] << 16 | data[18] << 8 | data[19];
+            if (st.rate == 0) st.rate = 48000;
+            st.allowed = 15;
+            st.refilled = 0x800;
+            st.state = 2;
+            break;
+        }
+        case 0xD2: {   // feed: b chunks
+            size_t chunk = st.stereo ? 0x1000 : 0x800;
+            for (uint32_t i = 0; i < b && (i + 1) * chunk <= data.size(); i++)
+                st.ring.emplace_back(data.begin() + i * chunk, data.begin() + (i + 1) * chunk);
+            st.fed += b;
+            st.received += b * 0x800;
+            break;
+        }
+        case 0xC3: st.play_req = true; break;
+        case 0xC4: if (st.state >= 3) stop(); break;
+        case 0xC5: {   // pause / resume (a: 0 toggle, 1 pause, 2 resume)
+            uint32_t m = a & 0x7F;
+            if (st.state == 4 && m != 2) st.state = 5;
+            else if (st.state == 5 && m != 1) st.state = 4;
+            break;
+        }
+        case 0xD9: {   // volume: bits 21-27 fade time, 14-20 pan, 7-13 volume, 0-6 trim
+            int fade = (a >> 21) & 0x7F;
+            st.pan = (a >> 14) & 0x7F;
+            st.vol = (a >> 7) & 0x7F;
+            st.trim = a & 0x7F;
+            st.target = (float)(std::max(0.0, trimmed(st.vol, st.trim)) / 16383.0);
+            double samples = fade ? fade * 20 * s->rate / 100.0 : 0;   // (x20 driver ticks)
+            if (samples < 1) { st.gain = st.target; st.fade_step = 0; }
+            else st.fade_step = (float)((st.target - st.gain) / samples);
+            break;
+        }
+        default: break;   // (0xCC global modes, 0xD6 reverb, 0xD7 / 0xD8 partial volumes: not yet)
+    }
+}
+
+void snd_stream_status(SoundDriver* s, int ch, uint32_t w[6]) {
+    std::lock_guard<std::mutex> l(s->smtx);
+    Stream& st = s->streams[ch & 1];
+    // Advance the start-up states here (once per VBlank, as the driver does within a tick or two).
+    if (st.state == 2) { st.size += 0x1000; st.state = 3; }
+    if (st.state == 3 && st.play_req && st.fed > 0) {
+        st.state = 4;
+        st.pcm[0].assign(0x1000 / 16 * 28, 0);   // the silent SPU buffer
+        if (st.stereo) st.pcm[1].assign(0x1000 / 16 * 28, 0);
+    }
+    uint32_t chunk = st.stereo ? 0x1000 : 0x800;
+    uint32_t pitch = ((((st.rate << 12) / 48000) - 0xFF) & 0xFFF) + 0xFF;
+    uint32_t played = (uint32_t)std::max(0.0, st.pos - 0x1000) << (st.stereo ? 1 : 0);
+    w[0] = (uint32_t)st.state;
+    w[1] = (pitch & 0x3FFF) | chunk << 19;
+    w[2] = (st.stereo ? 1u : 0u) | (played & 0x0FFFFFFF) << 1;
+    w[3] = st.received << (st.stereo ? 1 : 0);
+    w[4] = std::min(st.allowed, (st.size + 0x7FF) >> 11);
+    w[5] = st.fed;
+}
+
+void snd_music_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, const std::vector<uint8_t>& data) {
+    if (!s) return;
+    std::lock_guard<std::mutex> l(s->smtx);
+    Music& m = s->music;
+    uint32_t op = cmd >> 24;
+    switch (op) {
+        case 0x92: {   // start: data = the 0x800-byte header (a = 0: none)
+            int preset = m.preset_next, mode = m.mode;
+            m = Music{};
+            m.mode = mode;
+            if (a == 0 || data.size() < 0x800 || std::memcmp(data.data(), "MTAF", 4) != 0) { m.state = a ? -1 : 0; break; }
+            m.hdr = data;
+            m.blk = u32(&m.hdr[0x60]);
+            if (m.blk < 0x110 || m.blk > 0x7000) { m.state = -1; break; }
+            m.cap = 0x7000 / m.blk;
+            m.loop_start = (int)u32(&m.hdr[0x58]) >> 8;
+            m.loop_end = (int)u32(&m.hdr[0x5C]) >> 8;
+            m.total = (int)u32(&m.hdr[0x68]);
+            m.restart = (int)u32(&m.hdr[0x64]);
+            m.consumed_pos = (int)m.cap - 1;
+            m.master.cur = m.master.to = 0x3FFF;
+            for (int i = 0; i < 8; i++) {
+                uint32_t type = u32(&m.hdr[0x100 + i * 0xE0]);
+                m.active[i] = type == 0;   // (the only codec this disc's songs use; 0x100 decodes the same)
+                m.track[i].cur = m.track[i].to = Music::level((int8_t)m.hdr[0x105 + i * 0xE0]);
+            }
+            m.preset_next = preset;
+            if ((u32(&m.hdr[0x70]) >> 2 & 1) && preset >= 0) { m.preset(preset); m.preset_next = -1; }
+            m.state = 3;
+            break;
+        }
+        case 0x97: {   // feed: b blocks (the same buffer twice is ignored, as the driver does)
+            if (m.state < 3 || data.size() < 4) break;
+            uint32_t id = u32(data.data()) >> 8;
+            if (id == m.last_id) break;
+            m.last_id = id;
+            for (uint32_t i = 0; i < b && (i + 1) * m.blk <= data.size(); i++)
+                m.ring.emplace_back(data.begin() + i * m.blk, data.begin() + (i + 1) * m.blk);
+            m.fed += b;
+            m.fed_pos += (int)b;
+            if (m.fed_pos >= m.loop_end && m.loop_end > m.loop_start) m.fed_pos -= m.loop_end - m.loop_start;
+            break;
+        }
+        case 0x83:     // play: a preset queued by 0xA6 starts now (fading in)
+            if (m.state >= 3) {
+                m.running = true;
+                if (m.preset_next >= 0) { m.preset(m.preset_next); m.preset_next = -1; }
+            }
+            break;
+        case 0x84: {   // stop, fading out over bits 7-13 x 100 ms (at least 300)
+            if (!m.running) { m.state = 0; m.ring.clear(); break; }
+            int t = std::max(3, (int)((a >> 7) & 0x7F));
+            m.master.set(0, m.now_ms(), t * 100.0 + 1);
+            m.state = 6;
+            break;
+        }
+        case 0x88: {   // master volume: bits 0-6, fade bits 7-13 x 100 ms
+            int v = a & 0x7F, t = (a >> 7) & 0x7F;
+            if (!m.running) m.master.cur = m.master.to = Music::level(v);
+            else m.master.set(Music::level(v), m.now_ms(), t * 100.0 + 1);
+            break;
+        }
+        case 0x87: {   // track volume (bits 7-13), at once
+            int i = cmd & 7;
+            m.track[i].to = m.track[i].cur = Music::level((a >> 7) & 0x7F);
+            break;
+        }
+        case 0xA3: {   // track volume (bits 7-13) with a fade (bits 14-20 x 100 ms)
+            int i = cmd & 7;
+            m.track[i].set(Music::level((a >> 7) & 0x7F), m.now_ms(), ((a >> 14) & 0x7F) * 100.0 + 1);
+            break;
+        }
+        case 0x89: m.preset((int)(cmd & 0x7F)); break;     // volume preset
+        case 0xA6: m.preset_next = (int)(cmd & 0x3F); break;   // preset for the next start
+        case 0xA1: {   // mode (the lowest set bit of 0-6 + 1; 0 = none): picks the gain column
+            int md = 0;
+            for (int k = 6; k >= 0; k--) if (cmd & (1u << k)) md = k + 1;
+            m.mode = md;
+            break;
+        }
+        case 0x91:     // pause (2) / resume (3)
+            if ((cmd & 0xFFFFFF) == 2 && m.state == 4) m.state = 5;
+            else if ((cmd & 0xFFFFFF) == 3 && m.state == 5) m.state = 4;
+            break;
+        default: break;
+    }
+}
+
+void snd_music_status(SoundDriver* s, uint32_t w[11]) {
+    std::lock_guard<std::mutex> l(s->smtx);
+    Music& m = s->music;
+    if (m.state == 3) m.state = 4;   // (the driver's next tick)
+    uint32_t allowed = m.cap ? m.fed + (m.cap - (uint32_t)std::min<size_t>(m.ring.size(), m.cap)) - 1 : 0;
+    w[0] = (uint32_t)(m.state & 0xFF);
+    w[1] = allowed;
+    w[2] = m.fed;
+    w[3] = (uint32_t)m.consumed_pos;
+    w[4] = (uint32_t)m.fed_pos;
+    w[5] = m.frames;
+    w[6] = (uint32_t)m.song_pos;
+    w[7] = 0;
+    w[8] = m.blk;
+    w[9] = m.blk ? (uint32_t)m.loop_start : 0;
+    w[10] = m.blk ? (uint32_t)m.loop_end : 0;
+}
+
+uint32_t snd_music_block(SoundDriver* s) {
+    std::lock_guard<std::mutex> l(s->smtx);
+    return s->music.blk;
+}
+
+bool snd_stream_stereo(SoundDriver* s, int ch) {
+    std::lock_guard<std::mutex> l(s->smtx);
+    return s->streams[ch & 1].stereo;
 }
 
 void snd_vblank(SoundDriver* s) {

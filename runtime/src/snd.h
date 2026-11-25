@@ -28,6 +28,24 @@ uint32_t snd_find_stage_bank(Iso& iso, const std::string& stage);
 // distance; c = serial), 0x44 stop, 0x46 pitch, others update running effects.
 void snd_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, uint32_t c);
 void snd_vblank(SoundDriver* s);   // WAV mode: render 1/60 s
+
+// The driver's two VAG stream channels (commands 0xC0-0xDC, channel = bit 0): for 0xCD
+// `data` is the 0x40-byte VAG header at EE `a`, for 0xD2 the `b` chunks fed from EE `a`
+// (0x800 bytes each, 0x1000 for a stereo stream: snd_stream_stereo).
+void snd_stream_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, const std::vector<uint8_t>& data);
+bool snd_stream_stereo(SoundDriver* s, int ch);
+// The channel's six status words, as the driver writes them at status + 0x50 + ch * 0x18
+// (state, pitch | chunk size << 19, stereo | played bytes << 1, bytes received, chunks the
+// EE may have fed, chunks fed); call once per VBlank.
+void snd_stream_status(SoundDriver* s, int ch, uint32_t w[6]);
+
+// The driver's music player (commands 0x80-0xA7: MTAF songs). For 0x92 `data` is the
+// 0x800-byte header at EE `a`, for 0x97 the `b` blocks fed from EE `a` (snd_music_block
+// bytes each). Status: the eleven words the driver writes at status + 0 (state, blocks the
+// EE may have fed, blocks fed, positions, frames played, block size, loop points).
+void snd_music_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, const std::vector<uint8_t>& data);
+uint32_t snd_music_block(SoundDriver* s);
+void snd_music_status(SoundDriver* s, uint32_t w[11]);
 void snd_stop_all(SoundDriver* s); // (state load)
 
 // The bank loads that make up the current state, {sector, c}, oldest first (savestates keep them).
