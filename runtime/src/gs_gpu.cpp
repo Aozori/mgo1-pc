@@ -725,8 +725,10 @@ void GsGpu::push(const Gs::GsCmd& c) {
                 std::vector<uint32_t> rd, wr;
                 auto add_rd = [&](uint32_t blk) { rd.push_back(blk); };
                 auto add_wr = [&](uint32_t blk) { wr.push_back(blk); };
-                uint32_t tx0, ty0, tx1, ty1;   // texels it can sample (the whole texture when its coordinates wrap)
-                if (gs.tex_read_rect(c, tx0, ty0, tx1, ty1)) for_blocks(d.tbp, d.tbw, d.tpsm, tx0, ty0, tx1, ty1, add_rd);
+                Gs::Runs ur, vr;   // texels it can sample, as runs of columns / rows after wrapping
+                if (gs.tex_read_runs(c, ur, vr))
+                    for (auto& [ty0, ty1] : vr)
+                        for (auto& [tx0, tx1] : ur) for_blocks(d.tbp, d.tbw, d.tpsm, tx0, ty0, tx1, ty1, add_rd);
                 if (clut) for_blocks(d.cbp, 1, PSMCT32, 0, 0, 15, 15, add_rd);
                 for_blocks(d.fbp, d.fbw, d.psm, q.x0, q.y0, q.x1, q.y1, add_wr);
                 if (d.zte && d.zwrite) for_blocks(d.zbp, d.fbw, d.zpsm, q.x0, q.y0, q.x1, q.y1, add_wr);

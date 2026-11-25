@@ -241,6 +241,11 @@ void Iop::vblank() {
         // The stream channels' status, where the driver writes it (the EE answers its stream
         // queries 0xC8-0xD5 from these words and feeds a channel only as they allow).
         {
+            uint32_t t[88];
+            snd_effect_status(snd, t);
+            for (int k = 0; k < 88; k++) emu.mem.write32(snd_status + 0x8C + (uint32_t)k * 4, t[k]);
+        }
+        {
             uint32_t w[11];
             snd_music_status(snd, w);
             for (int k = 0; k < 11; k++) emu.mem.write32(snd_status + (uint32_t)k * 4, w[k]);

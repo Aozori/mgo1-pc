@@ -166,7 +166,11 @@ struct Gs {
     };
     // Texels a draw can sample: its vertices' coordinate range, wrapped as wrap_tex
     // maps it (the whole texture when it wraps), inclusive. False without TME.
-    bool tex_read_rect(const GsCmd& c, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const;
+    // The texels a textured primitive can sample, as runs [lo, hi] of columns and of rows
+    // (after wrapping: region repeat picks scattered ones, which one bounding box would
+    // merge with the ones in between). False if it isn't textured.
+    using Runs = std::vector<std::pair<uint32_t, uint32_t>>;
+    bool tex_read_runs(const GsCmd& c, Runs& us, Runs& vs) const;
     void gs_sync() const;                 // wait until every queued command has run (before reading VRAM)
     GsCmd& ring_slot() const;             // (threaded) the next queue slot to fill, once the workers are past it
     void ring_commit() const;             // (threaded) hand the filled slot to the workers

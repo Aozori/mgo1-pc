@@ -45,7 +45,15 @@ void snd_stream_status(SoundDriver* s, int ch, uint32_t w[6]);
 // EE may have fed, blocks fed, positions, frames played, block size, loop points).
 void snd_music_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, const std::vector<uint8_t>& data);
 uint32_t snd_music_block(SoundDriver* s);
+// The running-effects table the driver writes at status + 0x8C: per sequence slot (44)
+// {effect ID | key << 13 (0x1FFF: free), serial}. The EE checks it (query 0x47) to see
+// which of its effects still play, e.g. to keep updating a moving one.
+void snd_effect_status(SoundDriver* s, uint32_t w[88]);
 void snd_music_status(SoundDriver* s, uint32_t w[11]);
+// The music player's and stream channels' state for savestates (snd_stop_all clears it;
+// load it after the banks are restored).
+std::vector<uint8_t> snd_save_streams(SoundDriver* s);
+bool snd_load_streams(SoundDriver* s, const std::vector<uint8_t>& v);
 void snd_stop_all(SoundDriver* s); // (state load)
 
 // The bank loads that make up the current state, {sector, c}, oldest first (savestates keep them).

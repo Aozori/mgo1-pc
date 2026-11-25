@@ -712,7 +712,7 @@ bool Gs::tex_stq(const DrawCtx& d, const Vertex* const v[3], float S[3], float T
     return persp;
 }
 
-bool Gs::tex_read_rect(const GsCmd& c, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const {
+bool Gs::tex_read_runs(const GsCmd& c, Runs& us, Runs& vs) const {
     const DrawCtx& d = c.d;
     if (!d.tme) return false;
     float umin = 0, umax = 0, vmin = 0, vmax = 0;
@@ -727,18 +727,60 @@ bool Gs::tex_read_rect(const GsCmd& c, uint32_t& x0, uint32_t& y0, uint32_t& x1,
     // Q of one sign); 1/64 texel covers float rounding.
     const float m = 1.0f / 64;
     int iu0 = (int)std::floor(umin - m), iu1 = (int)std::floor(umax + m), iv0 = (int)std::floor(vmin - m), iv1 = (int)std::floor(vmax + m);
-    if (d.linear) {   // (bilinear reads the texel at floor(u - 0.5) and the next one)
+    if (c.kind == 1) {
+        // A sprite samples at its pixels' top-left corners (draw_sprite / the shader:
+        // u0 + (u1 - u0) * fx), so only the first to the last pixel's coordinates are
+        // read, not the far vertex. The first pixel of an aligned sprite samples u0 / v0
+        // exactly (fx = 0), and an exact integer needs no margin below it; the others keep
+        // 1/64 texel for rounding. (The thermal-goggle passes draw bilinear 8x2 sprites
+        // reading a 32-bit buffer as 8-bit at v 4.5..5.5: from the vertices (v up to 6.5)
+        // each row of them seemed to read the previous row's column, ~1,300 GPU segments
+        // a frame.)
+        const Vertex& a = c.v[0];
+        const Vertex& b = c.v[1];
+        int x0 = a.x - d.ofx16, y0 = a.y - d.ofy16, x1 = b.x - d.ofx16, y1 = b.y - d.ofy16;
+        float u0, v0, u1, v1;
+        tex_coords(d, a, u0, v0);
+        tex_coords(d, b, u1, v1);
+        if (x0 > x1) { std::swap(x0, x1); std::swap(u0, u1); }
+        if (y0 > y1) { std::swap(y0, y1); std::swap(v0, v1); }
+        int px0 = (x0 + 15) >> 4, px1 = (x1 + 15) >> 4, py0 = (y0 + 15) >> 4, py1 = (y1 + 15) >> 4;
+        if (px0 < px1 && py0 < py1) {
+            float dx = (float)(x1 - x0) / 16.0f, dy = (float)(y1 - y0) / 16.0f;
+            auto at = [](float c0, float c1, int p, int p0_16, float dd) { float f = dd > 0 ? ((float)p - p0_16 / 16.0f) / dd : 0.0f; return c0 + (c1 - c0) * f; };
+            float ua = at(u0, u1, px0, x0, dx), ub = at(u0, u1, px1 - 1, x0, dx);
+            float va = at(v0, v1, py0, y0, dy), vb = at(v0, v1, py1 - 1, y0, dy);
+            // (bilinear: the texel at floor(t - 0.5) and the next one)
+            float h = d.linear ? 0.5f : 0.0f;
+            int e = d.linear ? 1 : 0;
+            auto lo = [&](float t) { t -= h; return t == std::floor(t) ? (int)t : (int)std::floor(t - m); };
+            iu0 = lo(std::min(ua, ub)); iu1 = (int)std::floor(std::max(ua, ub) - h + m) + e;
+            iv0 = lo(std::min(va, vb)); iv1 = (int)std::floor(std::max(va, vb) - h + m) + e;
+        }
+    }
+    if (d.linear && c.kind != 1) {   // (bilinear reads the texel at floor(u - 0.5) and the next one)
         iu0 = (int)std::floor(umin - 0.5f - m); iu1 = (int)std::floor(umax - 0.5f + m) + 1;
         iv0 = (int)std::floor(vmin - 0.5f - m); iv1 = (int)std::floor(vmax - 0.5f + m) + 1;
     }
-    auto span = [](int c0, int c1, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx, uint32_t& lo, uint32_t& hi) {
-        if (mode == 0 && (c0 < 0 || c1 >= (int)size)) { lo = 0; hi = size - 1; return; }
-        if (c1 - c0 > 2048) { lo = 0; hi = mode == 3 ? 1023 : size - 1; return; }
-        lo = ~0u; hi = 0;
-        for (int k = c0; k <= c1; k++) { uint32_t t = wrap_tex(k, size, mode, mn, mx); lo = std::min(lo, t); hi = std::max(hi, t); }
+    auto span = [](int c0, int c1, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx, Runs& out) {
+        out.clear();
+        if (mode == 0 && (c0 < 0 || c1 >= (int)size)) { out.push_back({0, size - 1}); return; }
+        if (c1 - c0 > 2048) { out.push_back({0, mode == 3 ? 1023u : size - 1}); return; }
+        uint64_t seen[2048 / 64] = {};   // (texture sizes are at most 1024; wrapped values stay below)
+        uint32_t lo = ~0u, hi = 0;
+        for (int k = c0; k <= c1; k++) {
+            uint32_t t = std::min<uint32_t>(wrap_tex(k, size, mode, mn, mx), 2047);
+            seen[t >> 6] |= 1ull << (t & 63);
+            lo = std::min(lo, t); hi = std::max(hi, t);
+        }
+        for (uint32_t x = lo; x <= hi; x++) {
+            if (!((seen[x >> 6] >> (x & 63)) & 1)) continue;
+            if (!out.empty() && x == out.back().second + 1) out.back().second = x;
+            else out.push_back({x, x});
+        }
     };
-    span(iu0, iu1, d.tw, d.wms, d.minu, d.maxu, x0, x1);
-    span(iv0, iv1, d.th, d.wmt, d.minv, d.maxv, y0, y1);
+    span(iu0, iu1, d.tw, d.wms, d.minu, d.maxu, us);
+    span(iv0, iv1, d.th, d.wmt, d.minv, d.maxv, vs);
     return true;
 }
 

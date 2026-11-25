@@ -100,6 +100,11 @@ bool save_state(Emu& e, const std::string& path) {
         w.raw("SND1", 4);
         w.count(banks.size());
         for (auto& [lba, slot] : banks) { w.pod(lba); w.pod(slot); }
+        // ...and the music player / stream channels (optional too)
+        std::vector<uint8_t> streams = snd_save_streams(e.iop->snd);
+        w.raw("SNS1", 4);
+        w.count(streams.size());
+        if (!streams.empty()) w.raw(streams.data(), streams.size());
     }
     bool ok = w.ok;
     if (std::fclose(f) != 0) ok = false;
@@ -132,6 +137,14 @@ bool load_state(Emu& e, const std::string& path, std::string& error) {
             std::vector<std::pair<uint32_t, uint32_t>> banks(t.count());
             for (auto& [lba, slot] : banks) { t.pod(lba); t.pod(slot); }
             e.iop->snd_restore(t.ok ? &banks : nullptr);
+            char tag2[4] = {};
+            t.raw(tag2, 4);
+            if (t.ok && std::memcmp(tag2, "SNS1", 4) == 0) {
+                size_t n = t.count();
+                std::vector<uint8_t> streams(t.ok && n < (64u << 20) ? n : 0);
+                if (!streams.empty()) t.raw(streams.data(), streams.size());
+                if (t.ok) snd_load_streams(e.iop->snd, streams);
+            }
         } else {
             e.iop->snd_restore(nullptr);
         }

@@ -17,8 +17,7 @@
 // from `a` bits 7-13.
 // Streams: the music player (MTAF) and two VAG stream channels, fed by the EE (see Music / Stream).
 // Not yet: the other Konami functions (sequence volume / pan offsets 0x380-0x382,
-// 0x802, 0x880), the stream latency of waves kept in IOP memory (BVAG), SysEx, reverb,
-// stream state in savestates.
+// 0x802, 0x880), the stream latency of waves kept in IOP memory (BVAG), SysEx, reverb.
 #include "snd.h"
 
 #include <algorithm>
@@ -131,7 +130,8 @@ std::shared_ptr<Bank> parse_bank(const std::vector<uint8_t>& raw, size_t start, 
 // ---------------------------------------------------------------------------
 // Synthesis
 
-constexpr int MAX_VOICES = 48;   // (the SPU2's two cores)
+constexpr int MAX_VOICES = 44;   // (the driver's effect voices: the SPU2's 48 less its four stream voices)
+constexpr int MAX_SEQS = 44;     // (and its sequence slots)
 const int ADPCM_K[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
 
 // SPU ADSR (as the PS1/PS2 SPU computes it, one step per output sample).
@@ -457,11 +457,12 @@ struct SoundDriver {
     // which now picks the new bank's instrument at that index (some effects rely on that).
     std::map<uint32_t, std::pair<int, uint32_t>> reg;
     std::shared_ptr<Bank> slot_bank[6];
-    Seq seqs[64];
+    Seq seqs[MAX_SEQS];
+    uint32_t seq_table[MAX_SEQS * 2] = {};   // the running-effects table for the status block (snapshot, under mtx)
     Voice voices[MAX_VOICES];
     uint64_t age = 0, seq_order = 0;
     int peak_voices = 0;
-    uint64_t inst_missing = 0;
+    uint64_t inst_missing = 0, notes_dropped = 0;
     std::map<uint32_t, uint64_t> missing_ids;
     // The driver's built-in waveforms (6 one-block looping waves it puts in SPU RAM), used for
     // programs no bank provides; read from the disc's MODNCD.IPK (see load_builtins).
@@ -562,15 +563,15 @@ void SoundDriver::apply(Cmd& c) {
             rebuild();
             break;
         case 3:
-            for (int i = 0; i < 64; i++) if (matches(seqs[i], c)) stop_seq(i);
+            for (int i = 0; i < MAX_SEQS; i++) if (matches(seqs[i], c)) stop_seq(i);
             break;
         case 6:
-            for (int i = 0; i < 64; i++) if (seqs[i].on) stop_seq(i);
+            for (int i = 0; i < MAX_SEQS; i++) if (seqs[i].on) stop_seq(i);
             break;
         case 4: {
             int v = (int)(c.a & 0x3FFF);
             if (v & 0x2000) v -= 0x4000;
-            for (int i = 0; i < 64; i++)
+            for (int i = 0; i < MAX_SEQS; i++)
                 if (matches(seqs[i], c)) { seqs[i].shift = v / 128.0; for (int ch = 0; ch < 16; ch++) update_pitch(i, ch); }
             break;
         }
@@ -590,7 +591,7 @@ void SoundDriver::start_se(const Cmd& c) {
     // a lower priority than every candidate (then it doesn't play).
     const int cls = h[0], prio = (int8_t)h[1], limit = h[6] ? h[6] : 1;
     int count = 0, victim = -1;
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < MAX_SEQS; i++) {
         const Seq& o = seqs[i];
         if (!o.on || o.stopping) continue;
         if (cls == 0 ? !(o.cls == 0 && o.id == c.id) : !(o.cls == cls && o.key == c.key)) continue;
@@ -605,7 +606,7 @@ void SoundDriver::start_se(const Cmd& c) {
         stop_seq(victim);
     }
     int si = -1;
-    for (int i = 0; i < 64; i++) if (!seqs[i].on) { si = i; break; }
+    for (int i = 0; i < MAX_SEQS; i++) if (!seqs[i].on) { si = i; break; }
     if (si < 0) return;
     Seq& s = seqs[si];
     s = Seq{};
@@ -780,16 +781,19 @@ void SoundDriver::note_on(int si, Seq& s, int ch, int key, int vel) {
         bank = builtin;
         start = fallback < 6 ? (uint32_t)fallback * 16 : 0;
     }
-    // A free voice, else the quietest releasing one, else the oldest.
-    int vi = -1;
-    for (int i = 0; i < MAX_VOICES; i++) if (!voices[i].on) { vi = i; break; }
-    if (vi < 0) {
-        uint64_t best = UINT64_MAX;
-        for (int i = 0; i < MAX_VOICES; i++) {
-            uint64_t score = (voices[i].env.phase == 3 ? 0 : (1ull << 62)) + voices[i].age;
-            if (score < best) { best = score; vi = i; }
-        }
+    // The voice, as the driver picks it: channels are monophonic (no sequence here switches
+    // one to poly), so a note takes over its channel's voice; else a free voice; else the
+    // sounding (not releasing) voice of the lowest-priority effect below this one's; else
+    // the note doesn't play.
+    int vi = -1, free_vi = -1, steal = -1, steal_prio = s.prio;
+    for (int i = 0; i < MAX_VOICES; i++) {
+        const Voice& o = voices[i];
+        if (o.on && o.seq == si && o.chan == ch) { vi = i; break; }
+        if (!o.on) { if (free_vi < 0) free_vi = i; }
+        else if (o.env.phase < 3 && seqs[o.seq].prio < steal_prio) { steal_prio = seqs[o.seq].prio; steal = i; }
     }
+    if (vi < 0) vi = free_vi >= 0 ? free_vi : steal;
+    if (vi < 0) { notes_dropped++; return; }
     Voice& v = voices[vi];
     v = Voice{};
     v.on = true;
@@ -893,7 +897,7 @@ void SoundDriver::render(float* out, int frames) {
     for (int done = 0; done < frames;) {
         int n = std::min(64, frames - done);
         // Sequencers: events due by the end of this slice.
-        for (int si = 0; si < 64; si++) {
+        for (int si = 0; si < MAX_SEQS; si++) {
             Seq& s = seqs[si];
             if (!s.on) continue;
             s.tick += s.ticks_per_sample * n;
@@ -953,6 +957,16 @@ void SoundDriver::render(float* out, int frames) {
         done += n;
     }
     render_streams(out, frames);
+    {   // the running-effects table the driver reports (status + 0x8C): {ID | key << 13, serial}, 0x1FFF free
+        uint32_t t[MAX_SEQS * 2];
+        for (int i = 0; i < MAX_SEQS; i++) {
+            const Seq& q = seqs[i];
+            t[i * 2] = q.on ? ((q.id & 0xFFF) | (q.key & 0xFFF) << 13) : 0x1FFFu;
+            t[i * 2 + 1] = q.on ? q.serial : 0;
+        }
+        std::lock_guard<std::mutex> l(mtx);
+        std::memcpy(seq_table, t, sizeof t);
+    }
     for (int i = 0; i < frames * 2; i++) {   // soft limit
         float x = out[i];
         out[i] = x / (1.0f + std::fabs(x) * 0.25f);
@@ -1355,6 +1369,11 @@ void snd_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, uint32_t 
 
 void snd_stop_all(SoundDriver* s) {
     if (!s) return;
+    {   // (streams too: a state without their block resumes with them idle)
+        std::lock_guard<std::mutex> ls(s->smtx);
+        s->music = Music{};
+        for (auto& st : s->streams) st = Stream{};
+    }
     std::lock_guard<std::mutex> l(s->mtx);
     s->load_log.clear();
     Cmd x;
@@ -1543,9 +1562,90 @@ void snd_music_status(SoundDriver* s, uint32_t w[11]) {
     w[10] = m.blk ? (uint32_t)m.loop_end : 0;
 }
 
+void snd_effect_status(SoundDriver* s, uint32_t w[88]) {
+    std::lock_guard<std::mutex> l(s->mtx);
+    std::memcpy(w, s->seq_table, sizeof s->seq_table);
+}
+
 uint32_t snd_music_block(SoundDriver* s) {
     std::lock_guard<std::mutex> l(s->smtx);
     return s->music.blk;
+}
+
+// Stream state for savestates: the music player and both VAG channels, as they are (the EE's
+// stream objects in the saved memory expect the driver's counters to carry on).
+namespace {
+struct Out {
+    std::vector<uint8_t>& v;
+    template <class T> void pod(const T& x) { const uint8_t* p = (const uint8_t*)&x; v.insert(v.end(), p, p + sizeof x); }
+    void bytes(const std::vector<uint8_t>& b) { pod((uint32_t)b.size()); v.insert(v.end(), b.begin(), b.end()); }
+    void pcm(const std::deque<int16_t>& q) { pod((uint32_t)q.size()); for (int16_t x : q) pod(x); }
+    void ring(const std::deque<std::vector<uint8_t>>& r) { pod((uint32_t)r.size()); for (auto& b : r) bytes(b); }
+};
+struct In {
+    const uint8_t* p; size_t n; bool ok = true;
+    template <class T> void pod(T& x) { if (n < sizeof x) { ok = false; std::memset((void*)&x, 0, sizeof x); return; } std::memcpy(&x, p, sizeof x); p += sizeof x; n -= sizeof x; }
+    void bytes(std::vector<uint8_t>& b) {
+        uint32_t k = 0; pod(k);
+        if (!ok || k > n) { ok = false; return; }
+        b.assign(p, p + k); p += k; n -= k;
+    }
+    void pcm(std::deque<int16_t>& q) {
+        uint32_t k = 0; pod(k);
+        if (!ok || (size_t)k * 2 > n) { ok = false; return; }
+        q.clear(); for (uint32_t i = 0; i < k; i++) { int16_t x; pod(x); q.push_back(x); }
+    }
+    void ring(std::deque<std::vector<uint8_t>>& r) {
+        uint32_t k = 0; pod(k);
+        if (!ok || k > 4096) { ok = false; return; }
+        r.clear(); for (uint32_t i = 0; i < k && ok; i++) { std::vector<uint8_t> b; bytes(b); r.push_back(std::move(b)); }
+    }
+};
+template <class IO, class M> void music_io(IO& io, M& m) {
+    io.pod(m.state); io.pod(m.running); io.bytes(m.hdr); io.pod(m.blk); io.pod(m.cap);
+    io.pod(m.loop_start); io.pod(m.loop_end); io.pod(m.total); io.pod(m.restart);
+    io.ring(m.ring); io.pod(m.fed); io.pod(m.last_id); io.pod(m.consumed_pos); io.pod(m.fed_pos);
+    io.pod(m.frames); io.pod(m.decoded); io.pod(m.song_pos); io.pod(m.preset_next); io.pod(m.mode);
+    io.pod(m.master);
+    for (auto& t : m.track) io.pod(t);
+    for (auto& a : m.active) io.pod(a);
+    io.pcm(m.pcm[0]); io.pcm(m.pcm[1]); io.pod(m.frac); io.pod(m.prev); io.pod(m.cur2);
+}
+template <class IO, class S> void stream_io(IO& io, S& st) {
+    io.pod(st.state); io.pod(st.stereo); io.pod(st.play_req); io.pod(st.rate); io.pod(st.size);
+    io.pod(st.allowed); io.pod(st.fed); io.pod(st.received); io.pod(st.refilled); io.pod(st.pos);
+    io.ring(st.ring); io.pcm(st.pcm[0]); io.pcm(st.pcm[1]); io.pod(st.h1); io.pod(st.h2);
+    io.pod(st.frac); io.pod(st.prev); io.pod(st.cur);
+    io.pod(st.vol); io.pod(st.trim); io.pod(st.pan); io.pod(st.gain); io.pod(st.target); io.pod(st.fade_step);
+}
+}  // namespace
+
+std::vector<uint8_t> snd_save_streams(SoundDriver* s) {
+    std::vector<uint8_t> v;
+    if (!s) return v;
+    std::lock_guard<std::mutex> l(s->smtx);
+    Out o{v};
+    o.pod((uint32_t)1);   // (layout version)
+    music_io(o, s->music);
+    for (auto& st : s->streams) stream_io(o, st);
+    return v;
+}
+
+bool snd_load_streams(SoundDriver* s, const std::vector<uint8_t>& v) {
+    if (!s || v.empty()) return false;
+    Music m;
+    Stream st[2];
+    In in{v.data(), v.size()};
+    uint32_t ver = 0;
+    in.pod(ver);
+    if (ver != 1) return false;
+    music_io(in, m);
+    for (auto& x : st) stream_io(in, x);
+    if (!in.ok) return false;
+    std::lock_guard<std::mutex> l(s->smtx);
+    s->music = std::move(m);
+    for (int i = 0; i < 2; i++) s->streams[i] = std::move(st[i]);
+    return true;
 }
 
 bool snd_stream_stereo(SoundDriver* s, int ch) {
@@ -1576,9 +1676,10 @@ std::vector<std::pair<uint32_t, uint32_t>> snd_banks(const SoundDriver* s) {
 std::string snd_report(const SoundDriver* s) {
     if (!s) return "";
     char b[256];
-    std::snprintf(b, sizeof b, "sound: %llu bank loads, %llu effects played, %llu not found in the loaded banks, %llu notes without an instrument, peak %d voices",
+    std::snprintf(b, sizeof b, "sound: %llu bank loads, %llu effects played, %llu not found in the loaded banks, %llu notes without an instrument, %llu without a voice, peak %d voices",
                   (unsigned long long)s->banks_loaded, (unsigned long long)s->se_played.load(),
-                  (unsigned long long)s->se_missing.load(), (unsigned long long)s->inst_missing, s->peak_voices);
+                  (unsigned long long)s->se_missing.load(), (unsigned long long)s->inst_missing,
+                  (unsigned long long)s->notes_dropped, s->peak_voices);
     std::string r = b;
     if (!s->live && !s->missing_ids.empty()) {
         r += "; missing IDs:";
