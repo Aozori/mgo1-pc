@@ -289,6 +289,7 @@ void Gs::gs_sync() const {
     Gs& g = const_cast<Gs&>(*this);
     if (gpu_mode == 1) {
         gpu_drain();
+        gs_gpu_take_counts(*gpu, g);
         gs_gpu_flush(*gpu, g.vram.data());
         hazard_reset();
         return;

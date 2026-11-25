@@ -82,6 +82,10 @@ struct Iop {
     uint32_t snd_next = 0;                   // next ring entry to process
     int snd_busy_frames = 0;                 // a bank load in progress (state 3)
     std::map<uint32_t, uint64_t> snd_cmds;   // command byte -> count
+    struct SoundDriver* snd = nullptr;       // native driver (snd.h): plays what the ring asks for (null: silent)
+    // After a state load: reload the banks the state had loaded (`saved`, from newer
+    // savestates), else what the ring's history and the stream slots point at.
+    void snd_restore(const std::vector<std::pair<uint32_t, uint32_t>>* saved);
     void vblank();                           // called by Devices at every VBlank start
 
     // dbcman (dbc.cpp): SIO2 device sockets for pads and memory cards.

@@ -17,6 +17,7 @@ add_executable(mgo1-run
   src/devices.cpp
   src/iso.cpp
   src/jsifman.cpp
+  src/snd.cpp
   src/gs.cpp
   src/gs_mem.cpp
   src/gs_vif0.cpp
@@ -51,4 +52,4 @@ endforeach()
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Static runtime so the exe runs without the toolchain's DLLs on PATH.
 target_link_options(mgo1-run PRIVATE -static)
-target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm)
+target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm ole32)

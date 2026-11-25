@@ -14,6 +14,8 @@
 //   --trace-hw       print hardware register accesses
 //   --quiet          don't print syscalls as they happen (network calls are still logged)
 //   --no-net-log     don't print [net] lines
+//   --no-sound       no sound (the window plays it by default; MGO_SND_WAV=FILE renders it to a WAV instead,
+//                    advanced per VBlank, also headless)
 //   --iso PATH       the disc image; serves cdrom0: to the game's file I/O
 //   --resolve H=IP   answer gethostbyname(H) with IP ("*=IP" for every name)
 //   --web-base URL   rewrite the online web base (e.g. http://127.0.0.1/us/mgs3/)
@@ -49,6 +51,7 @@
 #include "profiler.h"
 #include "savestate.h"
 #include "window.h"
+#include "snd.h"
 #include "emu.h"
 #include "iop.h"
 #include "kernel.h"
@@ -86,7 +89,7 @@ int main(int argc, char** argv) {
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     uint64_t max_vblanks = 0;   // 0 = no frame limit
-    bool max_steps_given = false, use_window = false;
+    bool max_steps_given = false, use_window = false, no_sound = false;
     uint64_t capture_at = 0;     // --capture-at VBLANK: start a graphics capture there (headless)
     uint64_t save_state_at = 0;  // --save-state-at VBLANK PATH
     std::string save_state_path, load_state_path;
@@ -119,6 +122,7 @@ int main(int argc, char** argv) {
         else if (a == "--trace-hw") emu.mem.trace_hw = true;
         else if (a == "--quiet") emu.trace_syscalls = false;
         else if (a == "--no-net-log") emu.trace_net = false;
+        else if (a == "--no-sound") no_sound = true;
         else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
         else if (a == "--memcard" && i + 1 < argc) memcard_path = argv[++i];
         else if (a == "--no-memcard") memcard_path.clear();
@@ -193,6 +197,16 @@ int main(int argc, char** argv) {
         gs.vu0_micro.trace_program = std::strtoull(t, nullptr, 10);
         const char* dash = std::strchr(t, '-');
         gs.vu0_micro.trace_until = dash ? std::strtoull(dash + 1, nullptr, 10) : gs.vu0_micro.trace_program;
+    }
+    // Sound: the native driver (snd.h) follows the game's sound command ring.
+    {
+        const char* wav = std::getenv("MGO_SND_WAV");
+        const char* off = std::getenv("MGO_SOUND");
+        if (!no_sound && !(off && off[0] == '0') && (use_window || wav) && iop.iso.is_open()) {
+            std::string info;
+            iop.snd = snd_create(use_window && !wav, wav ? wav : "", info);
+            std::printf("sound: %s\n", info.c_str());
+        }
     }
     if (!load_state_path.empty()) {
         std::string err;
@@ -393,6 +407,7 @@ int main(int argc, char** argv) {
                                  gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds,
                                  (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits);
     ee_block_report();
+    if (iop.snd) { std::printf("  %s\n", snd_report(iop.snd).c_str()); snd_free(iop.snd); iop.snd = nullptr; }
     if (gs.fog_prims) std::printf("  fog requested (PRIM.FGE) by %llu primitives, not applied; FOGCOL %06llX\n",(unsigned long long)gs.fog_prims, (unsigned long long)(gs.reg[0x3D] & 0xFFFFFF));
     if (gs.rast_stats) gs.print_rast_stats();
     if (gs.gpu) {

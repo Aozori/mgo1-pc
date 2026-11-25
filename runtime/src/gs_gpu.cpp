@@ -57,6 +57,9 @@ PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 constexpr uint32_t PRIM_WORDS = 32;    // (as in the shader)
 constexpr uint32_t CTX_WORDS = 48;
 constexpr size_t UP_BYTES = 16u << 20;  // upload buffer per ring
+// Segments queued before a submit (MGO_GPU_SEGS; 8 cost ~10% on effect-heavy frames: thermal
+// goggles make ~1,500 segments a frame, and each submit has driver and fence costs).
+const size_t SEGS_PER_SUBMIT = [] { const char* v = std::getenv("MGO_GPU_SEGS"); return v ? (size_t)std::max(1, std::atoi(v)) : (size_t)32; }();
 constexpr int RINGS = 3;                // submits in flight (the GPU works while emulation goes on)
 constexpr size_t VRAM_BYTES = 4u << 20;
 constexpr uint32_t TILES = 256 * 256;  // 8x8 tiles over 2048x2048
@@ -155,6 +158,9 @@ struct GsGpu {
     std::vector<uint32_t> tile_count = std::vector<uint32_t>(TILES, 0);
     std::vector<uint32_t> touched;
     bool count_stats = true;          // (not when the software renderer also counts)
+    // Counted here on the worker and added to Gs's counters at gs_sync (writing them on
+    // Gs directly shared a cache line with fields the emulation thread uses per primitive).
+    uint64_t n_sprites = 0, n_triangles = 0, n_trx_pixels = 0, n_local_copies = 0;
     // The open segment reads from a snapshot (whole-primitive commands): which pages.
     // Consecutive such primitives with the same pages share it (as on the CPU,
     // where they run back to back on one worker with no barrier between them).
@@ -508,7 +514,7 @@ void GsGpu::close_segment() {
     std::memcpy(u + data_off, seg_data.data(), seg_data.size());
     for (size_t p = 0; p < rects.size(); p++) {   // contexts / IMAGE data: absolute offsets now
         uint32_t* w = &prims[p * PRIM_WORDS];
-        if (w[0] <= 2) w[1] = ctx_off + w[1] * CTX_WORDS;
+        if ((w[0] & 0xFF) <= 2) w[1] = ctx_off + w[1] * CTX_WORDS;   // (bit 8: reads the snapshot)
         else if (w[0] == 3) w[10] += data_off * 4;
     }
     std::memcpy(u + s.prims_off, prims.data(), prims.size() * 4);
@@ -543,7 +549,7 @@ void GsGpu::close_segment() {
     rects.clear();
     seg_ctx.clear();
     seg_data.clear();
-    if (segs.size() >= 8 || up_used > UP_BYTES / 4) submit(nullptr, nullptr);   // let the GPU start on it
+    if (segs.size() >= SEGS_PER_SUBMIT || up_used > UP_BYTES / 4) submit(nullptr, nullptr);   // let the GPU start on it
 }
 
 namespace {
@@ -574,7 +580,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
     const Gs::DrawCtx& d = c.d;
     std::memset(w, 0, PRIM_WORDS * 4);
     if (c.kind == 1) {   // sprite (same setup as Gs::draw_sprite)
-        if (count_stats) gs.sprites_drawn++;
+        if (count_stats) n_sprites++;
         const Gs::Vertex &a = c.v[0], &b = c.v[1];
         int x0 = a.x - d.ofx16, y0 = a.y - d.ofy16, x1 = b.x - d.ofx16, y1 = b.y - d.ofy16;
         float u0, v0, u1, v1;
@@ -593,7 +599,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         out = rect_of(px0, py0, px1 - 1, py1 - 1);
         return true;
     } else if (c.kind == 2) {   // triangle (as Gs::draw_triangle)
-        if (count_stats) gs.triangles_drawn++;
+        if (count_stats) n_triangles++;
         float ox = (float)d.ofx16 / 16.0f, oy = (float)d.ofy16 / 16.0f;
         const Gs::Vertex* v[3] = {&c.v[0], &c.v[1], &c.v[2]};
         float X[3], Y[3], U[3], T[3];
@@ -658,7 +664,7 @@ void GsGpu::push_trx_data(const std::vector<uint8_t>& data) {
     if (trx.y0 + r1 < 2048) { r.ty0 = (uint16_t)((trx.y0 + r0) >> 3); r.ty1 = (uint16_t)((trx.y0 + r1) >> 3); }
     else { r.ty0 = 0; r.ty1 = 255; }
     add_prim(w, r);
-    if (count_stats) gs.trx_pixels += n;
+    if (count_stats) n_trx_pixels += n;
     trx.next += n;
     trx.pend.erase(trx.pend.begin(), trx.pend.begin() + (long)((size_t)n * bpp / 8));
     if (trx.next >= total) trx.active = false;
@@ -697,7 +703,7 @@ void GsGpu::push(const Gs::GsCmd& c) {
                 open_snap = true;
                 open_regions = regions_of({Gs::page_span(sbp, sbw, spsm, ssax + w, ssay + h)});
                 add_prim(p, r);
-                if (count_stats) gs.local_copies++;
+                if (count_stats) n_local_copies++;
                 close_segment();
             }
             return;
@@ -733,15 +739,22 @@ void GsGpu::push(const Gs::GsCmd& c) {
                 if (self) stats.excl_self++;
                 if (reads_batch) stats.split_raw++;
                 else if (writes_read && !self) stats.split_war++;
+                // Reading the snapshot is per primitive (kind bit 8), so the other primitives
+                // of a segment that has one keep reading GS memory: a whole-primitive command
+                // only starts a new segment for a block-level hazard inside this one. (Hazards
+                // with ordinary primitives are pages written since the last barrier: the
+                // emulation thread puts a barrier there, which closes the segment.)
                 if (!self) {
-                    if (open_snap || reads_batch || writes_read) close_segment();
+                    if (reads_batch || writes_read) close_segment();
                     for (uint32_t b2 : rd) {
                         uint64_t& m = batch_read[b2 >> 6];
                         if (!m) read_list.push_back(b2 >> 6);
                         m |= 1ull << (b2 & 63);
                     }
                 } else {
-                    if (!open_snap || reads_batch) { close_segment(); open_snap = true; }
+                    if (reads_batch) close_segment();
+                    open_snap = true;
+                    w[0] |= 0x100;
                     for (uint32_t b2 : rd)
                         if (!bit(snap_bits, b2)) { snap_bits[b2 >> 6] |= 1ull << (b2 & 63); snap_list.push_back(b2); }
                 }
@@ -753,7 +766,6 @@ void GsGpu::push(const Gs::GsCmd& c) {
                     m |= 1ull << (b2 & 63);
                 }
             } else {
-                if (open_snap) close_segment();
                 push_draw(c);
             }
             return;
@@ -1081,6 +1093,12 @@ void gs_gpu_flush_pages(GsGpu& g, uint32_t* vram_out, uint32_t first_page, uint3
 void gs_gpu_upload(GsGpu& g, const uint32_t* vram) {
     g.close_segment();
     g.submit(nullptr, vram);
+}
+
+void gs_gpu_take_counts(GsGpu& g, Gs& gs) {
+    gs.sprites_drawn += g.n_sprites; gs.triangles_drawn += g.n_triangles;
+    gs.trx_pixels += g.n_trx_pixels; gs.local_copies += g.n_local_copies;
+    g.n_sprites = g.n_triangles = g.n_trx_pixels = g.n_local_copies = 0;
 }
 
 GsGpuStats gs_gpu_stats(const GsGpu& g) { return g.stats; }

@@ -13,6 +13,7 @@
 #include "devices.h"
 #include "emu.h"
 #include "gs.h"
+#include "snd.h"
 #include "hle.h"
 #include "iop.h"
 #include "kernel.h"
@@ -94,6 +95,12 @@ bool save_state(Emu& e, const std::string& path) {
     gs_state_save(*e.gs, w);
     e.iop->state_io(w);
     net_state_save(w);
+    {   // optional trailer (older states end before it): the sound banks loaded
+        auto banks = snd_banks(e.iop->snd);
+        w.raw("SND1", 4);
+        w.count(banks.size());
+        for (auto& [lba, slot] : banks) { w.pod(lba); w.pod(slot); }
+    }
     bool ok = w.ok;
     if (std::fclose(f) != 0) ok = false;
     return ok;
@@ -117,6 +124,18 @@ bool load_state(Emu& e, const std::string& path, std::string& error) {
     bool ok = r.ok && gs_state_load(*e.gs, r);
     if (ok) e.iop->state_io(r);
     if (ok) ok = r.ok && net_state_load(r);
+    if (ok) {
+        char tag[4] = {};
+        Reader t{f};
+        t.raw(tag, 4);
+        if (t.ok && std::memcmp(tag, "SND1", 4) == 0) {
+            std::vector<std::pair<uint32_t, uint32_t>> banks(t.count());
+            for (auto& [lba, slot] : banks) { t.pod(lba); t.pod(slot); }
+            e.iop->snd_restore(t.ok ? &banks : nullptr);
+        } else {
+            e.iop->snd_restore(nullptr);
+        }
+    }
     std::fclose(f);
     if (!ok) error = path + " is truncated or damaged";
     return ok;

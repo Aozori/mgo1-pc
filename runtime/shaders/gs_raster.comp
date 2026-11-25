@@ -106,8 +106,10 @@ uint expand16(Ctx d, uint c) {
     return o | (a << 24);
 }
 
+bool g_snap = false;   // the primitive being drawn reads its texture / CLUT from the snapshot (kind bit 8)
+
 uint texel(Ctx d, uint x, uint y) {   // (as Gs::texel)
-    bool sn = (pc.mode & 1u) != 0u;
+    bool sn = g_snap;
     uint t = read_pixel(d.tbp, d.tbw, d.tpsm, x, y, sn);
     switch (d.tpsm) {
         case PSMCT32: return t;
@@ -234,7 +236,8 @@ bool covers(int64_t e, int64_t a, int64_t b) { return e > 0 || (e == 0 && (a > 0
 // 4 copy:     sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, w, h (source from the snapshot)
 
 uint run_prim(uint o, int x, int y, int phase, uint texel) {
-    uint kind = up[o];
+    uint kind = up[o] & 0xFFu;
+    g_snap = (up[o] & 0x100u) != 0u;
     if (kind == 1u) {
         Ctx d = load_ctx(up[o + 1]);
         int x0 = int(up[o + 2]), y0 = int(up[o + 3]), x1 = int(up[o + 4]), y1 = int(up[o + 5]);

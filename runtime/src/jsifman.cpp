@@ -25,12 +25,16 @@
 //              status block and the EE's command ring (see Iop::vblank below).
 //   cmd 0      Control/ping. Logged only.
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <ctime>
 
 #include "emu.h"
 #include "iop.h"
+#include "snd.h"
 
 namespace {
 uint32_t pkt_word(const std::vector<uint8_t>& p, size_t off) {
@@ -180,10 +184,80 @@ void Iop::vblank() {
         if (++snd_cmds[op] == 1 && trace)
             std::printf("[sound] cmd 0x%02X (0x%08X) %08X %08X %08X\n", op, cmd, emu.mem.read32(e + 4), emu.mem.read32(e + 8),
                         emu.mem.read32(e + 12));
+        // MGO_SND_LOG=file: every command with the VBlank it was seen at (sound driver research).
+        static FILE* snd_log = std::getenv("MGO_SND_LOG") ? std::fopen(std::getenv("MGO_SND_LOG"), "w") : nullptr;
+        if (snd_log)
+            std::fprintf(snd_log, "%llu %08X %08X %08X %08X\n", (unsigned long long)vblanks_seen, cmd, emu.mem.read32(e + 4),
+                         emu.mem.read32(e + 8), emu.mem.read32(e + 12));
         if (op == 0x4C) {
             emu.mem.write32(snd_status + 0x80, 3);
             snd_busy_frames = 4;
+            // a = absolute disc sector of the stage's sound section, c = destination slot.
+            if (snd && !snd_load_bank(snd, iso, emu.mem.read32(e + 4), emu.mem.read32(e + 12)) && trace)
+                std::printf("[sound] no bank at sector 0x%X\n", emu.mem.read32(e + 4));
+        } else if (snd) {
+            snd_command(snd, cmd, emu.mem.read32(e + 4), emu.mem.read32(e + 8), emu.mem.read32(e + 12));
         }
         snd_next = (snd_next + 1) & 0xFF;
     }
+    // MGO_SND_INJECT="VBLANK:CMD:A:C,..." (hex, VBLANK decimal): extra commands for testing
+    // effects without playing (e.g. the IDs from an MGO_SND_LOG of a real session).
+    if (snd) {
+        static std::vector<std::array<uint32_t, 4>> inject = [] {
+            std::vector<std::array<uint32_t, 4>> v;
+            if (const char* e = std::getenv("MGO_SND_INJECT")) {
+                std::string s = e;
+                size_t p = 0;
+                while (p < s.size()) {
+                    size_t q = s.find(',', p);
+                    std::string item = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+                    unsigned long long vb = 0, cmd = 0, a = 0, c = 0;
+                    if (std::sscanf(item.c_str(), "%llu:%llx:%llx:%llx", &vb, &cmd, &a, &c) >= 2)
+                        v.push_back({(uint32_t)vb, (uint32_t)cmd, (uint32_t)a, (uint32_t)c});
+                    if (q == std::string::npos) break;
+                    p = q + 1;
+                }
+            }
+            return v;
+        }();
+        for (auto& x : inject)
+            if (x[0] == vblanks_seen) snd_command(snd, x[1], x[2], 0, x[3]);
+    }
+    snd_vblank(snd);
+}
+
+void Iop::snd_restore(const std::vector<std::pair<uint32_t, uint32_t>>* saved) {
+    if (!snd) return;
+    snd_stop_all(snd);
+    if (saved) {   // (newer savestates list them, oldest first; earlier versions logged repeats)
+        std::vector<std::pair<uint32_t, uint32_t>> order;
+        for (auto& e : *saved) {
+            order.erase(std::remove_if(order.begin(), order.end(), [&](auto& o) { return o.first == e.first; }), order.end());
+            order.push_back(e);
+        }
+        for (auto& [lba, slot] : order) snd_load_bank(snd, iso, lba, slot);
+        return;
+    }
+    // Older savestates: the latest bank load per slot still in the ring's history...
+    std::map<uint32_t, uint32_t> found;   // slot -> sector
+    if (snd_queue) {
+        uint32_t head = emu.mem.read32(snd_queue) & 0xFF;
+        for (uint32_t k = 0; k < 256; k++) {
+            uint32_t e = snd_queue + 0x10 + ((head + k) & 0xFF) * 0x10;   // oldest first
+            if (emu.mem.read32(e) >> 24 == 0x4C) found[emu.mem.read32(e + 12)] = emu.mem.read32(e + 4);
+        }
+    }
+    // ...and the map's: after a stage load, stream slot 2's last sector is where the map
+    // stage's sound section starts (checked: it must hold a bank).
+    if (js_status && !found.count(0x800000)) {
+        uint32_t lsn = emu.mem.read32(js_status + 0x20 + 2 * 0x20);
+        std::vector<uint8_t> sec;
+        if (lsn && iso.read_lsn(lsn, 1, sec) && sec.size() >= 4 && std::memcmp(sec.data(), "IPSQ", 4) == 0) found[0x800000] = lsn;
+    }
+    // ...and with no rule stage bank known: the menu's. Its first two banks (shared sounds,
+    // IDs 0-58; characters and weapons, 100-595) are laid out as every rule stage's.
+    if (!found.count(0x600000) && !found.count(0x400000)) {
+        if (uint32_t lba = snd_find_stage_bank(iso, "ntmenu2")) found[0x600000] = lba;
+    }
+    for (auto& [slot, lba] : found) snd_load_bank(snd, iso, lba, slot);
 }
