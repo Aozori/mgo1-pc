@@ -36,6 +36,8 @@ add_executable(mgo1-run
   src/dbc.cpp
   src/netcnf.cpp
   src/window.cpp
+  src/ds3.cpp
+  src/pad_map.cpp
 )
 target_include_directories(mgo1-run PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../toolchain/vulkan-headers/Vulkan-Headers-1.4.363/include)
@@ -52,4 +54,4 @@ endforeach()
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Static runtime so the exe runs without the toolchain's DLLs on PATH.
 target_link_options(mgo1-run PRIVATE -static)
-target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm ole32)
+target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm ole32 hid setupapi shell32 uuid)

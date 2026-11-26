@@ -106,12 +106,15 @@ struct Iop {
     uint32_t netcnf_logged = 0, lgaud_logged = 0;
 
     // Pads: scripted input (--pad "VBLANK:button[+button][/frames],...").
-    struct PadEvent { uint64_t vblank = 0; uint32_t frames = 10, buttons = 0; };
+    // press: pressure per button (pad_button_bit order) while held; 0xFF unless the script
+    // gives one ("square@64").
+    struct PadEvent { uint64_t vblank = 0; uint32_t frames = 10, buttons = 0; uint8_t press[16]; PadEvent() { for (auto& p : press) p = 0xFF; } };
     std::vector<PadEvent> pad_script;
     uint64_t vblanks_seen = 0;
     uint32_t pad_seq = 0, pad_last_held = 0;
     uint32_t live_buttons = 0;                             // --window: keyboard / controller, merged with the script
     uint8_t live_sticks[4] = {0x80, 0x80, 0x80, 0x80};     // RX RY LX LY
+    uint8_t live_press[16] = {};                           // live pressures (pad_button_bit order; 0 = from live_buttons: 0xFF)
     bool parse_pad_script(const std::string& spec);
     void pad_vblank(uint64_t vblank);   // refresh every pad socket's records
 

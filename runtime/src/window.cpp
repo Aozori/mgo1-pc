@@ -18,6 +18,9 @@
 // overrides controller entries.
 #include "window.h"
 
+#include "ds3.h"
+#include "pad_map.h"
+
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
@@ -68,6 +71,16 @@ struct PadConfig {
     JoyMap joy;
     int deadzone = 31;            // stick dead zone around the centre, in 0..127 steps
     bool show_input = false;      // print raw controller buttons / hat / axes as they change
+    // [options]
+    int ready_button = 1;         // ready / unready weapon toggle (Master Collection: L3) on pads without pressure; -1 none
+    int ready_pressure = 64;      // the light square press it holds (the game: ~20-112 raises the weapon, >= ~120 fires)
+    bool ready_on_ds3 = false;    // also on a DualShock 3 (it has real pressure)
+    bool use_ds3 = true;          // DualShock 3 with pressure through DsHidMini (SXS)
+    std::string pcsx2 = "auto";   // PCSX2.ini to take [Pad1] from: auto (Documents\PCSX2\inis), off, or a path
+    int ready_vk = 0;             // [keyboard] ready = key
+    // [gamepad]: DualShock 3 / XInput mapping entries, applied over PCSX2's [Pad1] (or the
+    // standard layout) when the window opens.
+    std::vector<std::pair<std::string, std::string>> gamepad;
 };
 
 const char* const BUTTON_NAMES[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
@@ -79,6 +92,13 @@ std::string lower_trim(std::string v) {
     v = a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
     for (char& c : v) c = (char)std::tolower((unsigned char)c);
     return v;
+}
+
+std::string trim_keep_case(std::string v) {
+    size_t cm = v.find_first_of(";#");
+    if (cm != std::string::npos) v = v.substr(0, cm);
+    size_t a = v.find_first_not_of(" \t\r\n"), b = v.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
 }
 
 int button_index(const std::string& name) {
@@ -178,7 +198,10 @@ PadConfig load_pad_config() {
                 if (eq == std::string::npos) { std::printf("[pad] %s:%d: expected name = value\n", path.c_str(), lineno); continue; }
                 std::string key = lower_trim(l.substr(0, eq)), val = lower_trim(l.substr(eq + 1));
                 bool ok = false;
-                if (section == "keyboard") {
+                if (section == "keyboard" && key == "ready") {
+                    c.ready_vk = vk_from_name(val);
+                    ok = c.ready_vk != 0;
+                } else if (section == "keyboard") {
                     int b = button_index(key);
                     if (b >= 0) {
                         ok = true;
@@ -206,8 +229,25 @@ PadConfig load_pad_config() {
                     }
                 } else if (section == "controller") {
                     ok = apply_controller(c, key, val);
+                } else if (section == "gamepad") {
+                    PadMapping check = default_pad_mapping();   // (checked now, for the line number)
+                    ok = apply_gamepad_entry(check, key, val);
+                    if (ok) c.gamepad.emplace_back(key, val);
+                } else if (section == "options") {
+                    auto on = [&](const std::string& v) { return v == "1" || v == "on" || v == "yes" || v == "true"; };
+                    ok = true;
+                    if (key == "ready_toggle") { c.ready_button = val == "none" ? -1 : button_index(val); ok = val == "none" || c.ready_button >= 0; }
+                    else if (key == "ready_pressure") { c.ready_pressure = std::atoi(val.c_str()); ok = c.ready_pressure >= 1 && c.ready_pressure <= 255; }
+                    else if (key == "ready_on_ds3") c.ready_on_ds3 = on(val);
+                    else if (key == "ds3") c.use_ds3 = on(val);
+                    else if (key == "pcsx2") {   // (a path keeps its case: from the line as written)
+                        std::string raw = line;
+                        size_t e2 = raw.find('=');
+                        c.pcsx2 = val == "auto" || val == "off" || e2 == std::string::npos ? val : trim_keep_case(raw.substr(e2 + 1));
+                    }
+                    else ok = false;
                 } else {
-                    std::printf("[pad] %s:%d: entry outside [keyboard] / [controller]\n", path.c_str(), lineno);
+                    std::printf("[pad] %s:%d: entry outside [keyboard] / [controller] / [gamepad] / [options]\n", path.c_str(), lineno);
                     continue;
                 }
                 if (ok) used++;
@@ -242,6 +282,7 @@ struct Window::Impl {
     XInputGetStateFn xinput = nullptr;
     int xpad = 0;                     // XInput slot last seen connected
     int joy = -1;                     // joystick id in use (-1: none found yet)
+    bool sony_pad = false;            // (a DualShock 4 / DualSense: touchpad = select)
     JOYCAPSW joycaps{};
     PadConfig pad;
     DWORD shown_buttons = 0, shown_pov = JOY_POVCENTERED;   // (show_input: last state printed)
@@ -249,6 +290,11 @@ struct Window::Impl {
     LARGE_INTEGER joy_scan_at{};      // (look for a controller again about once a second)
     Window::GpuPresent gpu_present;
     std::wstring title;
+    Ds3Reader ds3;                    // DualShock 3 with pressure (DsHidMini SXS)
+    PadMapping map;                   // canonical controls -> PS2 (standard, or PCSX2's [Pad1])
+    bool ready = false, ready_held = false, ready_key_held = false;   // the ready / unready weapon toggle
+    bool ds3_seen = false;
+    bool read_xinput_canon(CanonState& c);
     // Stats overlay: text drawn with GDI into a DIB section, redrawn when it changes.
     bool overlay = false, overlay_dirty = true;
     Window::StatsSource stats;
@@ -261,7 +307,6 @@ struct Window::Impl {
     uint32_t* ov_bits = nullptr;
     int ov_w = 0, ov_h = 0;
     void draw_overlay(int client_h);
-    bool read_xinput(PadInput& in);
     bool read_joystick(PadInput& in);
 
     static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -412,6 +457,18 @@ bool Window::open(const std::string& title, int client_w, int client_h) {
     for (const char* dll : {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"})
         if (HMODULE m = LoadLibraryA(dll)) { impl->xinput = (XInputGetStateFn)(void*)GetProcAddress(m, "XInputGetState"); if (impl->xinput) break; }
     impl->pad = load_pad_config();
+    impl->map = default_pad_mapping();
+    if (impl->pad.pcsx2 != "off") {   // a controller set up for PCSX2 works the same here
+        std::string info;
+        if (load_pcsx2_mapping(impl->pad.pcsx2, impl->map, info)) std::printf("[pad] controller mapping: %s\n", info.c_str());
+        else std::printf("[pad] controller mapping: standard layout (PCSX2's not used: %s)\n", info.c_str());
+    }
+    if (!impl->pad.gamepad.empty()) {   // pad.ini [gamepad] over it
+        for (auto& [k, v] : impl->pad.gamepad) apply_gamepad_entry(impl->map, k, v);
+        impl->map.origin += " + pad.ini [gamepad]";
+        std::printf("[pad] controller mapping: %s (%zu entries)\n", impl->map.origin.c_str(), impl->pad.gamepad.size());
+    }
+    if (impl->pad.use_ds3) impl->ds3.start();
     return true;
 }
 
@@ -470,7 +527,8 @@ bool Window::vblank(const FrameSource& source) {
     return true;
 }
 
-bool Window::Impl::read_xinput(PadInput& in) {
+// XInput into the canonical layout: buttons full, triggers as pressures, sticks.
+bool Window::Impl::read_xinput_canon(CanonState& c) {
     if (!xinput) return false;
     for (int k = 0; k < 4; k++) {   // the slot that worked last time first
         int slot = (xpad + k) & 3;
@@ -478,22 +536,19 @@ bool Window::Impl::read_xinput(PadInput& in) {
         if (xinput((DWORD)slot, &s) != 0) continue;
         xpad = slot;
         WORD b = s.pad.buttons;
-        struct { WORD x; uint32_t bit; } map[] = {
-            {0x0001, B_UP}, {0x0002, B_DOWN}, {0x0004, B_LEFT}, {0x0008, B_RIGHT}, {0x0010, B_START}, {0x0020, B_SELECT},
-            {0x0040, B_L3}, {0x0080, B_R3}, {0x0100, B_L1}, {0x0200, B_R1},
-            {0x1000, B_CROSS}, {0x2000, B_CIRCLE}, {0x4000, B_SQUARE}, {0x8000, B_TRIANGLE}};
-        for (auto& m : map) if (b & m.x) in.buttons |= m.bit;
-        if (s.pad.lt > 64) in.buttons |= B_L2;
-        if (s.pad.rt > 64) in.buttons |= B_R2;
+        static const struct { WORD x; int c; } map[] = {
+            {0x0001, C_DUP}, {0x0002, C_DDOWN}, {0x0004, C_DLEFT}, {0x0008, C_DRIGHT}, {0x0010, C_START}, {0x0020, C_BACK},
+            {0x0040, C_LSTICK}, {0x0080, C_RSTICK}, {0x0100, C_LSHOULDER}, {0x0200, C_RSHOULDER},
+            {0x1000, C_SOUTH}, {0x2000, C_EAST}, {0x4000, C_WEST}, {0x8000, C_NORTH}};
+        for (auto& m : map) if (b & m.x) c.press[m.c] = 0xFF;
+        c.press[C_LTRIGGER] = s.pad.lt > 30 ? s.pad.lt : 0;   // (XInput's trigger threshold)
+        c.press[C_RTRIGGER] = s.pad.rt > 30 ? s.pad.rt : 0;
         auto axis = [](SHORT v, bool invert) {
             int x = invert ? -(int)v - 1 : (int)v;      // XInput up = +, PS2 up = 0x00
-            if (x > -7849 && x < 7849) return (uint8_t)0x80;   // dead zone
             return (uint8_t)((x + 32768) >> 8);
         };
-        in.sticks[0] = axis(s.pad.rx, false);
-        in.sticks[1] = axis(s.pad.ry, true);
-        in.sticks[2] = axis(s.pad.lx, false);
-        in.sticks[3] = axis(s.pad.ly, true);
+        c.lx = axis(s.pad.lx, false); c.ly = axis(s.pad.ly, true);
+        c.rx = axis(s.pad.rx, false); c.ry = axis(s.pad.ry, true);
         return true;
     }
     return false;
@@ -518,6 +573,8 @@ bool Window::Impl::read_joystick(PadInput& in) {
             if (joyGetPosEx(id, &ji) != JOYERR_NOERROR) continue;
             joy = (int)id;
             joycaps = caps;
+            sony_pad = name.find(L"Wireless Controller") != std::wstring::npos || name.find(L"DualSense") != std::wstring::npos ||
+                       name.find(L"DUALSHOCK") != std::wstring::npos;
             std::printf("[pad] controller: %ls (%u buttons, %u axes)\n", caps.szPname, caps.wNumButtons, caps.wNumAxes);
             break;
         }
@@ -557,6 +614,9 @@ bool Window::Impl::read_joystick(PadInput& in) {
         int jb = pad.joy.button[b];
         if (jb >= 0 && jb < 32 && (ji.dwButtons >> jb) & 1) in.buttons |= 1u << b;
     }
+    // DualShock 4 / DualSense (DirectInput button 14 = the touchpad click): the touchpad
+    // opens the codec, as the Master Collection's layout (PS2 select).
+    if (sony_pad && joycaps.wNumButtons >= 14 && ((ji.dwButtons >> 13) & 1)) in.buttons |= B_SELECT;
     if (ji.dwPOV != JOY_POVCENTERED && ji.dwPOV <= 36000) {   // hat in hundredths of a degree, 0 = up
         DWORD p = ji.dwPOV;
         if (p >= 31500 || p <= 4500) in.buttons |= B_UP;
@@ -585,7 +645,51 @@ PadInput Window::input() const {
     Impl& d = *impl;
     PadInput in;
     for (const KeyMap& k : d.pad.keys) if (k.bit && d.keys[k.vk]) in.buttons |= k.bit;
-    if (!d.read_xinput(in)) d.read_joystick(in);
+    // Controllers, first found: a DualShock 3 with pressure (DsHidMini SXS), an XInput
+    // pad (both through the canonical layout and the mapping: standard or PCSX2's
+    // [Pad1]), else any other game controller (pad.ini [controller]).
+    Ds3State s = d.pad.use_ds3 ? d.ds3.state() : Ds3State{};
+    CanonState c;
+    bool pressure_pad = false;
+    if (s.connected) {
+        if (!d.ds3_seen) { d.ds3_seen = true; std::printf("[pad] DualShock 3 in use, with pressure; mapping: %s\n", d.map.origin.c_str()); }
+        c.press[C_SOUTH] = s.press[14]; c.press[C_EAST] = s.press[13]; c.press[C_WEST] = s.press[15]; c.press[C_NORTH] = s.press[12];
+        c.press[C_BACK] = s.press[0]; c.press[C_LSTICK] = s.press[1]; c.press[C_RSTICK] = s.press[2]; c.press[C_START] = s.press[3];
+        c.press[C_DUP] = s.press[4]; c.press[C_DRIGHT] = s.press[5]; c.press[C_DDOWN] = s.press[6]; c.press[C_DLEFT] = s.press[7];
+        c.press[C_LTRIGGER] = s.press[8]; c.press[C_RTRIGGER] = s.press[9]; c.press[C_LSHOULDER] = s.press[10]; c.press[C_RSHOULDER] = s.press[11];
+        c.press[C_GUIDE] = s.ps ? 0xFF : 0;
+        c.lx = s.sticks[2]; c.ly = s.sticks[3]; c.rx = s.sticks[0]; c.ry = s.sticks[1];
+        map_pad(d.map, c, in.buttons, in.press, in.sticks);
+        pressure_pad = true;
+    } else {
+        if (d.ds3_seen) { d.ds3_seen = false; }
+        if (d.read_xinput_canon(c)) map_pad(d.map, c, in.buttons, in.press, in.sticks);
+        else d.read_joystick(in);
+    }
+    // Ready / unready weapon (the Master Collection's L3), for pads without pressure:
+    // its button toggles a light square press (raises the weapon without firing);
+    // pressing square while ready fires (a full press) and returns to ready; toggling
+    // off releases from the light press, which lowers the weapon without firing.
+    bool on_pad = d.pad.ready_button >= 0 && (!pressure_pad || d.pad.ready_on_ds3);
+    if (on_pad) {
+        uint32_t rb = 1u << d.pad.ready_button;
+        bool held = (in.buttons & rb) != 0;
+        if (held && !d.ready_held) d.ready = !d.ready;
+        d.ready_held = held;
+        in.buttons &= ~rb;   // (used by the toggle, not passed on)
+        in.press[d.pad.ready_button] = 0;
+    }
+    if (d.pad.ready_vk) {
+        bool k = d.keys[d.pad.ready_vk];
+        if (k && !d.ready_key_held) d.ready = !d.ready;
+        d.ready_key_held = k;
+    }
+    if (!on_pad && !d.pad.ready_vk) d.ready = false;
+    if (d.ready) {
+        const int SQ = 15;
+        if (in.buttons & (1u << SQ)) { if (!in.press[SQ]) in.press[SQ] = 0xFF; }
+        else { in.buttons |= 1u << SQ; in.press[SQ] = (uint8_t)d.pad.ready_pressure; }
+    }
     return in;
 }
 

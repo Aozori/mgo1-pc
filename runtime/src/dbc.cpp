@@ -209,9 +209,12 @@ bool Iop::parse_pad_script(const std::string& spec) {
         while (p <= rest.size()) {
             size_t plus = rest.find('+', p);
             std::string b = rest.substr(p, plus == std::string::npos ? std::string::npos : plus - p);
+            int press = -1;   // "square@64": a pressure (0-255) instead of a full press
+            if (size_t at = b.find('@'); at != std::string::npos) { press = std::atoi(b.c_str() + at + 1); b = b.substr(0, at); }
             uint32_t bit = pad_button_bit(b);
             if (!bit) { std::fprintf(stderr, "unknown pad button \"%s\"\n", b.c_str()); return false; }
             ev.buttons |= bit;
+            if (press >= 0) for (int k = 0; k < 16; k++) if (bit == 1u << k) ev.press[k] = (uint8_t)std::min(press, 255);
             if (plus == std::string::npos) break;
             p = plus + 1;
         }
@@ -222,9 +225,17 @@ bool Iop::parse_pad_script(const std::string& spec) {
 
 void Iop::pad_vblank(uint64_t vblank) {
     uint32_t held = 0;
+    uint8_t press[16] = {};   // pressure per button (pad_button_bit order)
     for (auto& ev : pad_script)
-        if (vblank >= ev.vblank && vblank < ev.vblank + ev.frames) held |= ev.buttons;
-    held |= live_buttons;
+        if (vblank >= ev.vblank && vblank < ev.vblank + ev.frames) {
+            held |= ev.buttons;
+            for (int k = 0; k < 16; k++) if ((ev.buttons >> k) & 1) press[k] = std::max(press[k], ev.press[k]);
+        }
+    for (int k = 0; k < 16; k++) {   // live input: its pressure, or a full press for a plain button
+        uint8_t p = live_press[k] ? live_press[k] : ((live_buttons >> k) & 1) ? 0xFF : 0;
+        press[k] = std::max(press[k], p);
+        if (p) held |= 1u << k;
+    }
     if (held != pad_last_held && trace) std::printf("[pad] vblank %llu: buttons 0x%04X\n", (unsigned long long)vblank, held);
     pad_last_held = held;
     for (auto& [id, s] : dbc_sockets) {
@@ -236,7 +247,7 @@ void Iop::pad_vblank(uint64_t vblank) {
         data[0] = (uint8_t)digital; data[1] = (uint8_t)(digital >> 8);
         for (int k = 0; k < 4; k++) data[2 + k] = live_sticks[k];   // centred (0x80) unless a controller moves them
         static const uint32_t press_bit[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};   // ids 0x14..0x1F
-        for (int k = 0; k < 12; k++) data[6 + k] = (held >> press_bit[k]) & 1 ? 0xFF : 0x00;
+        for (int k = 0; k < 12; k++) data[6 + k] = press[press_bit[k]];
         const uint8_t profile[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0x00};
         bool on = s.connected;
         emu.mem.write8(rec + 0, on ? 1 : 0);

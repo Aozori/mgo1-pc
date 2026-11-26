@@ -277,6 +277,7 @@ int main(int argc, char** argv) {
             if (!window->vblank(frame_source)) { stop_reason = "window closed"; break; }
             PadInput in = window->input();
             iop.live_buttons = in.buttons;
+            std::memcpy(iop.live_press, in.press, sizeof iop.live_press);
             std::memcpy(iop.live_sticks, in.sticks, 4);
             if (window->state_requested()) {
                 static unsigned states = 0;

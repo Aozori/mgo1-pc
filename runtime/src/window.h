@@ -10,6 +10,7 @@
 struct PadInput {
     uint32_t buttons = 0;                         // libpad2 bit order (see pad_button_bit): 1 = held
     uint8_t sticks[4] = {0x80, 0x80, 0x80, 0x80}; // RX RY LX LY, 0x80 = centre
+    uint8_t press[16] = {};                       // pressure per button (same order; 0 = a held button counts as full)
 };
 
 class Window {
