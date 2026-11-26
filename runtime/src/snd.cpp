@@ -198,12 +198,11 @@ struct Voice {
     int porta_off = 0, porta_step = 0, porta_count = 0;
     uint8_t vib_phase = 0, vib_delay = 0;
     uint32_t step = 0;                     // 16.16 samples per output sample
-    int vel = 0, patch_vol = 127;          // (volume: see voice_levels)
+    int vel = 0;                           // (volume: see the voice levels in render)
     bool noise = false;                    // the SPU noise generator instead of a wave
     bool rev = false;                      // sends to the reverb (decided at note-on, as the driver)
     int noise_clock = 0, noise_timer = 0;
     uint16_t noise_level = 0;
-    int pan_offset = 0;                    // the patch's pan, 0x40 = none (angle units, see voice levels)
     Env env;
 
     void decode_block() {
@@ -240,7 +239,7 @@ struct Voice {
 };
 
 struct Chan {
-    uint8_t prog = 0, bank = 0, vol = 100, expr = 127, pan = 64, rpn_l = 127, rpn_m = 127;
+    uint8_t prog = 0, bank = 0, vol = 127, expr = 127, pan = 64, rpn_l = 127, rpn_m = 127;   // (the driver starts CC7 / CC11 at 127, CC10 at 64)
     uint8_t sel_hi = 0, sel_lo = 0;           // CC30 / CC62: Konami function selector
     // Portamento: CC65 on, CC5 time (driver ticks), the key it slides from (CC84; every
     // note and glide sets it; -1 after a reset, as the driver's 0xFF).
@@ -248,6 +247,7 @@ struct Chan {
     bool porta = false;
     int8_t vib_depth = 0;                     // vibrato: CC1 depth, CC21 rate, CC26 delay (ticks)
     uint8_t rev = 0;                          // CC91: reverb send (its highest value so far; 0 = off)
+    int x880 = 0;                             // Konami function 0x880 (a second pan value; 0 at start)
     uint8_t vib_rate = 0x10, vib_delay = 0;
     int bend = 8192, bend_range = 2, fine = 0;
     // Envelope overrides (Konami functions 0x500-0x507): the voice's ADSR (ADSR1 | ADSR2 << 16)
@@ -295,6 +295,7 @@ struct Seq {
     int category = 0;       // header bits 17-19 (ducking)
     uint32_t flags = 0;     // header word 3 (bit 3: not affected by the global fade, 0x54)
     int extra_dist = 0;     // the random extra distance it started with
+    int range = 0;          // `a` bits 21-27 (non-zero: no channel pan law gain)
     int duck_mode = -1, duck_from = 127, duck_cur = 127;   // the driver's per-sequence ducking state
     double shift = 0;       // semitones (0x46)
     // Instance rules (sequence header): byte 0 class, byte 1 priority, byte 6 instance limit.
@@ -576,6 +577,17 @@ struct SoundDriver {
     std::vector<int8_t> mtaf_gain;      // its per-category / mode track gains (16 x 16)
     std::vector<int8_t> duck_table;     // the driver's ducking levels: [mode * 8 + category] (0-127)
     std::vector<int16_t> key_pitch;     // its per-key pitch offsets (16, 1/128 semitone; key & 15, class != 0)
+    std::vector<uint8_t> pan_map;       // its CC10 / 0x880 -> angle table (image 0x28A44, 0x1100 bytes)
+    std::vector<int16_t> surround_pan;  // its matrix-surround pan table: 512 x {left, right} (image 0x28280)
+    // The pan mode (EE command 0x04 sub 4 / 5, the game's surround setting): the surround
+    // table instead of the stereo fold, and its signs kept (sounds behind phase-inverted).
+    bool pan_surround = false, pan_signed = false;
+    std::vector<int16_t> sd_curve_a, sd_curve_b, sd_pan;   // sdlib's volume curves and pan law (128 each)
+    // The driver's levels for a voice: volume (0-127) through sdlib's curve with the trim,
+    // and the left / right pan gains (0-16383) for an angle in 1024ths of a turn.
+    double curve(int v, int t) const;
+    void pan_gains(int units, float& l, float& r) const;
+    int pan_offset(int cc10, int x) const;
     std::vector<int16_t> rev_presets;   // libsd's reverb presets: 10 modes x 32 registers
     std::vector<uint32_t> rev_sizes;    // and their work-area sizes (8-byte units)
     // Reverb state (audio thread). The driver's mode (command 0x06 -> its 0x51: 10 = libsd's
@@ -669,6 +681,61 @@ void SoundDriver::reverb_set(int mode, int depth) {
     }
 }
 
+// sdlib's volume curve (export 17): v = 0-127, t = the trim (-128..255) blending the
+// square-ish curve A towards a straight line (t > 0) or the steeper curve B (t < 0).
+double SoundDriver::curve(int v, int t) const {
+    v = std::clamp(v, 0, 127);
+    if (sd_curve_a.empty()) return trimmed(v, t);
+    if (t >= 0) return t * v + ((128 - t) * sd_curve_a[v] >> 7);
+    return ((t + 128) * sd_curve_a[v] >> 7) + ((-t) * sd_curve_b[v] >> 7);
+}
+
+// The driver's channel-pan offset (FUN at 0x11820): CC10 and the 0x880 value -> an angle
+// in 1024ths of a turn through its table (CC10 64 = 0; 127 = a quarter turn right).
+int SoundDriver::pan_offset(int p1, int p2) const {
+    if (pan_map.empty()) return (p1 - 64) * 16;
+    auto at = [&](int i) { return (int)pan_map[(size_t)std::clamp(i, 0, (int)pan_map.size() - 1)]; };
+    if (p1 > 0x3F) {
+        if (p1 == 0x40) return p2 >= 0x41 ? 0x200 : 0;
+        if (p2 == 0x40) return 0x100;
+        if (p2 < 0x40) return at(p2 * 0x40 + p1);
+        return at((0x7F - p1) * 0x40 + p2) + 0x100;
+    }
+    if (p2 == 0x40) return 0x700;
+    if (p2 < 0x40) return 0x800 - at(0x7F + p2 * 0x40 - p1);   // (the same table, indexed from 0x28AC3)
+    return 0x700 - at(p1 * 0x40 + p2);
+}
+
+// The driver's stereo pan (FUN at 0x11540, stereo mode): the angle folded to a position
+// 0-127 (front 64, right 127, behind back to the middle, left 0), then sdlib's pan law
+// (export 18): left = law[p], right = law[127 - p].
+// In surround mode (FUN at 0x11540 with its mode bit 0) the angle indexes a table instead:
+// 512 steps for the right half-turn, mirrored for the left; behind, one side is negative,
+// which the driver keeps (SPU phase inversion) once the game asked for surround (0x4A 4).
+void SoundDriver::pan_gains(int units, float& l, float& r) const {
+    if (pan_surround && !surround_pan.empty()) {
+        auto side = [&](int ch) {
+            int g;
+            if (!(units & 0x200)) g = surround_pan[(units & 0x1FF) * 2 + ch];
+            else g = -surround_pan[(0x400 - (units & 0x3FF)) * 2 + (ch ^ 1)];
+            if (units & 0x400) g = -g;
+            if (!pan_signed) g = std::abs(g);
+            return g / 16383.0f;
+        };
+        l = side(0); r = side(1);
+        return;
+    }
+    if (sd_pan.empty()) { pan_levels(units, l, r); return; }
+    if (units < 0) units += 3;
+    int a = (units >> 2) & 0xFF, p;
+    if (a < 0x40) p = a + 0x40;
+    else if (a < 0xC0) p = (int8_t)(uint8_t)(-0x41 - a);
+    else p = a - 0xC0;
+    p = std::clamp(p, 0, 127);
+    l = sd_pan[p] / 16383.0f;
+    r = sd_pan[127 - p] / 16383.0f;
+}
+
 // The driver's per-sequence ducking level (FUN at 0xA36C): a mode change starts from the
 // level it had; inside the crossfade window it moves linearly to the new mode's level.
 int SoundDriver::duck_level(Seq& q) {
@@ -735,14 +802,16 @@ void SoundDriver::apply(Cmd& c) {
             int drv = (int)(c.a & 0xFF), sd = (int8_t)((c.a >> 8) & 0xFF), depth = (int)((c.a >> 16) & 0xFF);
             rev_drv_mode = drv;
             duck_mode = (int)(c.a >> 24) & 7;
+            if ((c.a >> 29) & 1) { pan_surround = (c.a >> 27) & 1; pan_signed = (c.a >> 28) & 1; }   // (layout 3 on)
             rev_sdlib_mode = -1;
             if (sd >= 10) reverb_set(drv == 10 ? 4 : drv, depth);   // (libsd kept the previous mode's registers)
             if (sd >= 0) reverb_set(sd, depth);
             break;
         }
-        case 8: {   // ducking mode (EE command 0x04 0x0C-0x12)
+        case 8: {   // ducking mode (EE command 0x04 0x0C-0x12) or the pan mode (4 / 5)
             static const int modes[7] = {4, 0, 0, 1, 2, 3, 4};
             uint32_t sub = c.a;
+            if (sub == 4 || sub == 5) { pan_surround = pan_signed = sub == 4; break; }
             if (sub >= 0x0C && sub <= 0x12) duck_mode = modes[sub - 0x0C];
             if (sub == 0x0C || sub == 0x0D) { duck_t0 = clock_ms; duck_t1 = clock_ms + 501; }
             break;
@@ -780,6 +849,7 @@ void SoundDriver::apply(Cmd& c) {
                     if (!(s.flags & 8)) s.dist = distance_of(c.a);
                     if (!(s.flags & 16)) s.angle = angle_of(c.a);
                     s.trim = trim_of(c.a);
+                    s.range = (int)((c.a >> 21) & 0x7F);
                 }
             break;
     }
@@ -835,6 +905,7 @@ void SoundDriver::start_se(const Cmd& c) {
             }
         }
         if (!(fl & 16)) s.angle = angle_of(c.a);
+        s.range = (int)((c.a >> 21) & 0x7F);
     }
     s.trim = trim_of(c.a);
     s.hdr_trim = (int8_t)(h[7] << 1) >> 1;
@@ -893,6 +964,7 @@ void SoundDriver::konami(int si, Seq& s, Track& t, int ch, uint32_t key, int val
             break;
         }
         case 0x15: c.vib_rate = (uint8_t)value; break;    // (as CC21)
+        case 0x880: c.x880 = value & 0x7F; break;
         case 0x1A: c.vib_delay = (uint8_t)value; break;   // (as CC26)
         case 0x680: c.start = (uint16_t)((c.start & 0x3F80) | (value & 0x7F)); break;          // sample start (low 7 bits)
         case 0x681: c.start = (uint16_t)((c.start & 0x007F) | ((value & 0x7F) << 7)); break;   // (high 7 bits)
@@ -1034,8 +1106,6 @@ void SoundDriver::note_on(int si, Seq& s, int ch, int key, int vel) {
     if (w) {
         v.rate_ratio = (double)w->rate / rate;
         v.root = p->root;
-        v.patch_vol = p->vol;
-        v.pan_offset = (int)p->pan - 64;
         adsr = (uint32_t)w->adsr1 | (uint32_t)w->adsr2 << 16;
     } else {
         // Built-in waves play at SPU rate (48 kHz) for note 93 + 12/128 semitone; the
@@ -1157,15 +1227,18 @@ void SoundDriver::render(float* out, int frames) {
             // As the driver: a 7-bit volume from velocity, CC7, CC11 and the sequence's volume
             // (and the patch's), less the distance; then the trim curve and the pan curve.
             int v7 = (int)((int64_t)v.vel * c.vol * c.expr * (int)(sq.vol * 127.0f + 0.5f) >> 21);
-            v7 = v7 * v.patch_vol / 127;
             v7 = v7 * (127 - std::min(127, sq.dist + sq.extra_dist)) / 127;
             int t = sq.trim + sq.hdr_trim;
             t = std::clamp(t < 0 ? t * 2 : t * 4, -128, 255);
-            float level = (float)(std::max(0.0, trimmed(v7, t)) / 16383.0);
+            float level = (float)(std::max(0.0, curve(v7, t)) / 16383.0);
+            if (sq.range == 0 && !sd_pan.empty()) {   // (no range: the channel's pan law gain, sdlib 18)
+                int p6 = std::abs(c.x880 - 64) < std::abs(c.pan - 64) ? c.pan : c.x880;
+                level *= (p6 < 0x40 ? sd_pan[p6] : sd_pan[127 - p6]) / 16383.0f;
+            }
             level *= duck_level(seqs[v.seq]) / 128.0f;   // (ducking, after the curve as the driver)
             if (!(sq.flags & 8)) level *= fade_level();
             float pl, pr;
-            pan_levels((sq.angle + c.pan + v.pan_offset) * 16, pl, pr);
+            pan_gains(sq.angle * 16 + pan_offset(c.pan, c.x880), pl, pr);
             float l = level * pl, r = level * pr;
             float* o = out + (size_t)done * 2;
             float* w = wet.data() + (size_t)done * 2;
@@ -1299,7 +1372,7 @@ void SoundDriver::render_streams(float* out, int frames) {
         double step = st.rate / rate;
         float vl, vr;
         if (st.stereo) { vl = vr = 1.0f; }
-        else pan_levels(st.pan * 16, vl, vr);
+        else pan_gains(st.pan * 16, vl, vr);
         for (int i = 0; i < frames; i++) {
             if (st.fade_step != 0) {
                 st.gain += st.fade_step;
@@ -1457,6 +1530,20 @@ void SoundDriver::load_builtins(Iso& iso) {
             }
             continue;
         }
+        if (name.find("sdlib") != std::string::npos && m.size() >= 0x60 && sd_pan.empty()) {
+            // sdlib's volume curves (export 17: 2 x 128 int16 at image 0x35A8 / 0x36A8) and pan
+            // law (export 18: 128 int16 at 0x37A8). Checked: pan[0] = 16383, pan[127] = 0.
+            uint32_t ph = u32(&m[0x1C]);
+            if (ph + 64 <= m.size()) {
+                uint32_t sg = u32(&m[ph + 32 + 4]);
+                if ((size_t)sg + 0x37A8 + 256 <= m.size()) {
+                    auto tab = [&](uint32_t at) { std::vector<int16_t> t(128); std::memcpy(t.data(), &m[sg + at], 256); return t; };
+                    std::vector<int16_t> p = tab(0x37A8);
+                    if (p[0] == 16383 && p[127] == 0) { sd_pan = p; sd_curve_a = tab(0x35A8); sd_curve_b = tab(0x36A8); }
+                }
+            }
+            continue;
+        }
         if (name.find("sddrv_mn") == std::string::npos || m.size() < 0x60) continue;
         uint32_t phoff = u32(&m[0x1C]);
         if (phoff + 64 > m.size()) return;
@@ -1473,6 +1560,14 @@ void SoundDriver::load_builtins(Iso& iso) {
             bool flat = true;
             for (int k = 0; k < 8; k++) flat = flat && m[seg + 0x137E8 + k] == 127;
             if (flat) duck_table.assign(m.begin() + seg + 0x137E8, m.begin() + seg + 0x137E8 + 64);
+            // The surround pan table (0x28280; checked: entry 0 is {11584, 11584}, -3 dB each).
+            // (513 entries read: the mirror of a sound straight behind indexes one past the end.)
+            if ((size_t)seg + 0x28280 + 2052 <= m.size() && u32(&m[seg + 0x28280]) == 0x2D402D40u) {
+                surround_pan.resize(1026);
+                std::memcpy(surround_pan.data(), &m[seg + 0x28280], 2052);
+            }
+            // The CC10 -> angle table the pan uses (0x28A44; read as the driver indexes it).
+            if ((size_t)seg + 0x28A44 + 0x1100 <= m.size()) pan_map.assign(m.begin() + seg + 0x28A44, m.begin() + seg + 0x28A44 + 0x1100);
             // The per-key pitch offsets: 16 x int16 at 0x28240 (checked: entry 0 = 0, 1 = -64).
             if ((size_t)seg + 0x28260 <= m.size() && u32(&m[seg + 0x28240]) == 0xFFC00000u) {
                 key_pitch.resize(16);
@@ -1633,7 +1728,8 @@ void snd_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, uint32_t 
         case 0x51: case 0x52:
             return;                     // (driver settings / loads / queries)
         case 0x54: x.kind = 10; break;  // global effects fade
-        case 0x04:                      // ducking mode (0x0C-0x12; the others: pause / stream modes, not yet)
+        case 0x04:                      // ducking mode (0x0C-0x12), surround on / off (4 / 5); (the others: pause modes, not yet)
+            if ((cmd & 0xFFFFFF) == 4 || (cmd & 0xFFFFFF) == 5) { x.kind = 8; break; }
             if ((cmd & 0xFFFFFF) < 0x0C || (cmd & 0xFFFFFF) > 0x12) return;
             x.kind = 8;
             break;
@@ -1717,7 +1813,7 @@ void snd_stream_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, co
             st.pan = (a >> 14) & 0x7F;
             st.vol = (a >> 7) & 0x7F;
             st.trim = a & 0x7F;
-            st.target = (float)(std::max(0.0, trimmed(st.vol, st.trim)) / 16383.0);
+            st.target = (float)(std::max(0.0, s->curve(st.vol, st.trim)) / 16383.0);
             double samples = fade ? fade * 20 * s->rate / 100.0 : 0;   // (x20 driver ticks)
             if (samples < 1) { st.gain = st.target; st.fade_step = 0; }
             else st.fade_step = (float)((st.target - st.gain) / samples);
@@ -1917,12 +2013,13 @@ std::vector<uint8_t> snd_save_streams(SoundDriver* s) {
     if (!s) return v;
     std::lock_guard<std::mutex> l(s->smtx);
     Out o{v};
-    o.pod((uint32_t)2);   // (layout version)
+    o.pod((uint32_t)3);   // (layout version)
     music_io(o, s->music);
     for (auto& st : s->streams) stream_io(o, st);
-    // (2) reverb and ducking modes: the driver's mode, sdlib's, the depth, the ducking mode
+    // (2) reverb and ducking modes: the driver's mode, sdlib's, the depth, the ducking and pan modes
     o.pod((int32_t)s->rev_drv_mode); o.pod((int32_t)s->rev_sdlib_mode);
-    o.pod((int32_t)std::lround(s->rev_target * 128.0f)); o.pod((int32_t)s->duck_mode);
+    o.pod((int32_t)std::lround(s->rev_target * 128.0f));
+    o.pod((int32_t)(s->duck_mode | (s->pan_surround ? 8 : 0) | (s->pan_signed ? 16 : 0)));   // (+ the pan mode)
     return v;
 }
 
@@ -1933,7 +2030,7 @@ bool snd_load_streams(SoundDriver* s, const std::vector<uint8_t>& v) {
     In in{v.data(), v.size()};
     uint32_t ver = 0;
     in.pod(ver);
-    if (ver != 1 && ver != 2) return false;
+    if (ver < 1 || ver > 3) return false;
     music_io(in, m);
     for (auto& x : st) stream_io(in, x);
     int32_t rdrv = 0, rsd = -1, rdepth = 0, duck = 0;
@@ -1942,7 +2039,7 @@ bool snd_load_streams(SoundDriver* s, const std::vector<uint8_t>& v) {
     if (ver >= 2) {   // (applied on the audio thread, like the commands)
         Cmd c;
         c.kind = 9;
-        c.a = (uint32_t)(rdrv & 0xFF) | (uint32_t)(rsd & 0xFF) << 8 | (uint32_t)(rdepth & 0xFF) << 16 | (uint32_t)(duck & 0xFF) << 24;
+        c.a = (uint32_t)(rdrv & 0xFF) | (uint32_t)(rsd & 0xFF) << 8 | (uint32_t)(rdepth & 0xFF) << 16 | (uint32_t)(duck & 0x1F) << 24 | (ver >= 3 ? 1u << 29 : 0u);
         std::lock_guard<std::mutex> lm(s->mtx);
         s->pending.push_back(std::move(c));
     }
