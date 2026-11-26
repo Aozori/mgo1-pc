@@ -24,6 +24,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
+#include <cmath>
 #include <mmsystem.h>
 
 #include <cctype>
@@ -301,12 +302,15 @@ struct Window::Impl {
     uint64_t game_frames_at_title = 0;
     double game_fps = 0, speed = 0;
     int ping_ms = -1, ov_font_h = 0;
-    HDC ov_dc = nullptr;
-    HBITMAP ov_bmp = nullptr;
+    HDC ov_dc = nullptr, mask_dc = nullptr;      // the overlay (premultiplied BGRA) and its text mask
+    HBITMAP ov_bmp = nullptr, mask_bmp = nullptr;
     HFONT ov_font = nullptr;
     uint32_t* ov_bits = nullptr;
-    int ov_w = 0, ov_h = 0;
-    void draw_overlay(int client_h);
+    uint32_t* mask_bits = nullptr;
+    int ov_w = 0, ov_h = 0, ov_x = 0, ov_y = 0, ov_pad = 0, ov_line = 0, ov_lead = 0;
+    int ov_scale = 1, mask_w = 0, mask_h = 0;   // (a bitmap font is drawn at its size, then scaled by whole pixels)
+    bool ov_bitmap_font = false;
+    void draw_overlay(int client_w, int client_h);
     bool read_joystick(PadInput& in);
 
     static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -365,66 +369,161 @@ struct Window::Impl {
         if (vy > 0) { RECT a{0, 0, cw, vy}, b{0, vy + vh, cw, ch}; FillRect(dc, &a, (HBRUSH)GetStockObject(BLACK_BRUSH)); FillRect(dc, &b, (HBRUSH)GetStockObject(BLACK_BRUSH)); }
         StretchDIBits(dc, vx, vy, vw, vh, 0, 0, (int)w, (int)h, bgr.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
         if (overlay) {
-            draw_overlay(ch);
-            if (ov_dc) BitBlt(dc, Window::OVERLAY_MARGIN, Window::OVERLAY_MARGIN, ov_w, ov_h, ov_dc, 0, 0, SRCCOPY);
+            draw_overlay(cw, ch);
+            BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};   // (per-pixel, premultiplied)
+            if (ov_dc && ov_w > 0) AlphaBlend(dc, ov_x, ov_y, ov_w, ov_h, ov_dc, 0, 0, ov_w, ov_h, bf);
         }
         ReleaseDC(hwnd, dc);
     }
 };
 
-// The overlay: two lines ("FPS 30  100%" = the game's frames per second and the emulation
-// speed; "Ping 42 ms") on a dark box, sized with the window (font = 1/44 of its height).
-void Window::Impl::draw_overlay(int client_h) {
-    int fh = std::max(13, client_h / 44);
-    if (fh != ov_font_h || !ov_dc) {
+// The overlay: "FPS 30" (the game's own frames per second; the emulation speed after it,
+// yellow / red, only while below full speed) and "PING 42 ms", white text with a soft drop
+// shadow and no box, in the top-left corner of the game picture, above the HUD's name and
+// health bar, scaled with the picture. The font is Windows' "Terminal" (a bitmap font: drawn
+// at its 8x12 size and scaled by whole pixels, ~1.5% of the picture height per pixel row
+// step), else Consolas. Drawn into a premultiplied BGRA bitmap (AlphaBlend; the GPU blends
+// the same pixels), again only when the numbers change.
+void Window::Impl::draw_overlay(int cw, int ch) {
+    int vw = cw, vh = cw * 3 / 4;   // (the 4:3 picture, letterboxed: as present)
+    if (vh > ch) { vh = ch; vw = ch * 4 / 3; }
+    if (vw <= 0 || vh <= 0) { ov_w = ov_h = 0; return; }
+    int vx = (cw - vw) / 2, vy = (ch - vh) / 2;
+    int fh = std::max(11, (int)std::lround(vh * 0.019));   // (Consolas: its height; Terminal: picks the scale)
+    int scale = std::max(1, (int)std::lround(vh / 600.0));
+    int key = fh * 16 + scale;
+    if (key != ov_font_h || !ov_dc) {
         if (ov_bmp) DeleteObject(ov_bmp);
+        if (mask_bmp) DeleteObject(mask_bmp);
         if (ov_font) DeleteObject(ov_font);
         if (!ov_dc) ov_dc = CreateCompatibleDC(nullptr);
-        ov_font = CreateFontW(-fh, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              NONANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-        SelectObject(ov_dc, ov_font);
+        if (!mask_dc) mask_dc = CreateCompatibleDC(nullptr);
+        // Terminal: a raster font in the OEM character set, asked for by its cell (8 x 12).
+        ov_font = CreateFontW(12, 8, 0, 0, FW_NORMAL, 0, 0, 0, OEM_CHARSET, OUT_RASTER_PRECIS, CLIP_DEFAULT_PRECIS,
+                              NONANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Terminal");
+        SelectObject(mask_dc, ov_font);
+        wchar_t face[64] = {};
+        GetTextFaceW(mask_dc, 64, face);
+        ov_bitmap_font = _wcsicmp(face, L"Terminal") == 0;
+        if (!ov_bitmap_font) {   // (no Terminal: Consolas, antialiased, at the picture's size)
+            DeleteObject(ov_font);
+            ov_font = CreateFontW(-fh, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+            SelectObject(mask_dc, ov_font);
+        }
+        ov_scale = ov_bitmap_font ? scale : 1;
+        TEXTMETRICW tm{};
+        GetTextMetricsW(mask_dc, &tm);
+        ov_lead = tm.tmInternalLeading;                         // (caps and digits only: start at the cap line)
+        int cap = std::max(1, (int)tm.tmAscent - ov_lead);
+        int gap = ov_bitmap_font ? 3 : std::max(2, fh / 3);
+        ov_line = cap + gap;                                    // (all in the mask's pixels)
+        int pad = ov_bitmap_font ? 2 : std::max(2, fh / 4);     // room for the shadow
         SIZE sz{};
-        GetTextExtentPoint32W(ov_dc, L"FPS 60  100%", 12, &sz);
-        int pad = std::max(3, fh / 4);
-        ov_w = sz.cx + pad * 2;
-        ov_h = sz.cy * 2 + pad * 2;
+        GetTextExtentPoint32W(mask_dc, L"PING 9999 ms", 12, &sz);
+        mask_w = sz.cx + pad * 2;
+        mask_h = ov_line + cap + std::max(1, (int)tm.tmDescent / 2) + pad * 2;
+        ov_pad = pad;
+        ov_w = mask_w * ov_scale;
+        ov_h = mask_h * ov_scale;
         BITMAPINFO bi{};
         bi.bmiHeader.biSize = sizeof bi.bmiHeader;
-        bi.bmiHeader.biWidth = ov_w;
-        bi.bmiHeader.biHeight = -ov_h;   // top-down
         bi.bmiHeader.biPlanes = 1;
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = BI_RGB;
         void* bits = nullptr;
+        bi.bmiHeader.biWidth = ov_w;
+        bi.bmiHeader.biHeight = -ov_h;   // top-down
         ov_bmp = CreateDIBSection(ov_dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
         ov_bits = (uint32_t*)bits;
-        if (!ov_bmp) { ov_w = ov_h = 0; return; }
+        bits = nullptr;
+        bi.bmiHeader.biWidth = mask_w;
+        bi.bmiHeader.biHeight = -mask_h;
+        mask_bmp = CreateDIBSection(mask_dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        mask_bits = (uint32_t*)bits;
+        if (!ov_bmp || !mask_bmp) { ov_w = ov_h = 0; return; }
         SelectObject(ov_dc, ov_bmp);
-        ov_font_h = fh;
+        SelectObject(mask_dc, mask_bmp);
+        ov_font_h = key;
         overlay_dirty = true;
     }
+    ov_x = vx + std::max(2, (int)std::lround(vw * 0.012)) - ov_pad * ov_scale;
+    ov_y = vy + std::max(2, (int)std::lround(vh * 0.008)) - ov_pad * ov_scale;
     if (!overlay_dirty) return;
     overlay_dirty = false;
-    RECT all{0, 0, ov_w, ov_h};
-    HBRUSH bg = CreateSolidBrush(RGB(16, 16, 16));
-    FillRect(ov_dc, &all, bg);
-    DeleteObject(bg);
-    SetBkMode(ov_dc, TRANSPARENT);
-    SIZE sz{};
-    GetTextExtentPoint32W(ov_dc, L"P", 1, &sz);
-    int pad = std::max(3, fh / 4);
-    wchar_t line[64];
-    int n = _snwprintf(line, 64, L"FPS %2.0f", game_fps);
-    SetTextColor(ov_dc, RGB(235, 235, 235));
-    TextOutW(ov_dc, pad, pad, line, n);
-    n = _snwprintf(line, 64, L"%3.0f%%", speed);
-    SetTextColor(ov_dc, speed >= 97 ? RGB(150, 150, 150) : speed >= 85 ? RGB(240, 200, 60) : RGB(240, 80, 70));
-    TextOutW(ov_dc, pad + sz.cx * 8, pad, line, n);
-    if (ping_ms < 0) n = _snwprintf(line, 64, L"Ping  --");
-    else n = _snwprintf(line, 64, L"Ping %d ms", std::min(ping_ms, 9999));
-    SetTextColor(ov_dc, ping_ms < 0 ? RGB(150, 150, 150) : ping_ms < 80 ? RGB(110, 220, 110) : ping_ms < 150 ? RGB(240, 200, 60) : RGB(240, 80, 70));
-    TextOutW(ov_dc, pad, pad + sz.cy, line, n);
-    GdiFlush();   // (the Vulkan path reads the bits directly)
+    // The text, white on black (its coverage) at the font's size, each piece with its colour.
+    struct Piece { int x0, x1; int y0, y1; uint32_t rgb; };
+    std::vector<Piece> pieces;
+    RECT all{0, 0, mask_w, mask_h};
+    FillRect(mask_dc, &all, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    SetBkMode(mask_dc, TRANSPARENT);
+    SetTextColor(mask_dc, RGB(255, 255, 255));
+    auto text = [&](int x, int row, const char* s, uint32_t rgb) {   // (ASCII: the same in the OEM set)
+        wchar_t w[64];
+        int n = 0;
+        for (; s[n] && n < 63; n++) w[n] = (wchar_t)(unsigned char)s[n];
+        int y = ov_pad + row * ov_line - ov_lead;
+        TextOutW(mask_dc, x, y, w, n);
+        SIZE sz{};
+        GetTextExtentPoint32W(mask_dc, w, n, &sz);
+        pieces.push_back({x, x + sz.cx, y, std::min(mask_h, y + (int)sz.cy), rgb});
+        return x + sz.cx;
+    };
+    char line[64];
+    std::snprintf(line, sizeof line, "FPS %.0f", game_fps);
+    int x = text(ov_pad, 0, line, 0xF2F2F2);
+    if (speed > 0 && speed < 97) {   // (emulation below full speed)
+        std::snprintf(line, sizeof line, " %.0f%%", speed);
+        text(x, 0, line, speed >= 85 ? 0xF0C83C : 0xF05046);
+    }
+    if (ping_ms < 0) std::snprintf(line, sizeof line, "PING --");
+    else std::snprintf(line, sizeof line, "PING %d ms", std::min(ping_ms, 9999));
+    text(ov_pad, 1, line, 0xF2F2F2);
+    GdiFlush();
+    // Coverage (scaled up by whole pixels for the bitmap font), then the shadow: the coverage
+    // offset down-right and blurred (two box passes each way, close to a gaussian), black at
+    // up to 80%.
+    const int k = ov_scale, n = ov_w * ov_h;
+    const int unit = ov_bitmap_font ? 12 * k : fh;   // (shadow size from the text height)
+    const int off = std::max(1, unit / 12), rad = std::max(1, unit / 8);
+    std::vector<float> cov(n), sh(n, 0.0f), tmp(std::max(ov_w, ov_h));
+    std::vector<uint32_t> col(n);
+    for (int y = 0; y < ov_h; y++)
+        for (int x2 = 0; x2 < ov_w; x2++) {
+            int mx = x2 / k, my = y / k;
+            uint32_t m = mask_bits[my * mask_w + mx];
+            cov[y * ov_w + x2] = std::max({m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF}) / 255.0f;
+            uint32_t rgb = 0xF2F2F2;
+            for (const Piece& p : pieces) if (mx >= p.x0 && mx < p.x1 && my >= p.y0 && my < p.y1) { rgb = p.rgb; break; }
+            col[y * ov_w + x2] = rgb;
+        }
+    for (int y = off; y < ov_h; y++)
+        for (int x2 = off; x2 < ov_w; x2++) sh[y * ov_w + x2] = cov[(y - off) * ov_w + x2 - off];
+    auto blur = [&](bool horizontal) {
+        int len = horizontal ? ov_w : ov_h, lines = horizontal ? ov_h : ov_w;
+        for (int l = 0; l < lines; l++) {
+            auto at = [&](int i2) -> float& { return horizontal ? sh[l * ov_w + i2] : sh[i2 * ov_w + l]; };
+            float sum = 0;
+            for (int i2 = 0; i2 <= rad && i2 < len; i2++) sum += at(i2);
+            for (int i2 = 0; i2 < len; i2++) {
+                tmp[i2] = sum / (2 * rad + 1);
+                int a = i2 - rad, b = i2 + rad + 1;
+                if (a >= 0) sum -= at(a);
+                if (b < len) sum += at(b);
+            }
+            for (int i2 = 0; i2 < len; i2++) at(i2) = tmp[i2];
+        }
+    };
+    for (int pass = 0; pass < 2; pass++) { blur(true); blur(false); }
+    for (int i = 0; i < n; i++) {
+        uint32_t rgb = col[i];
+        float t = cov[i], s2 = std::min(1.0f, sh[i] * 1.8f) * 0.8f;
+        float a = t + s2 * (1.0f - t);
+        uint32_t A = (uint32_t)std::lround(a * 255.0f);
+        uint32_t R = (uint32_t)std::lround(((rgb >> 16) & 0xFF) * t), G = (uint32_t)std::lround(((rgb >> 8) & 0xFF) * t),
+                 B = (uint32_t)std::lround((rgb & 0xFF) * t);
+        ov_bits[i] = A << 24 | std::min(R, A) << 16 | std::min(G, A) << 8 | std::min(B, A);
+    }
 }
 
 Window::Window() : impl(new Impl) {}
@@ -432,6 +531,8 @@ Window::~Window() {
     if (impl->hwnd) DestroyWindow(impl->hwnd);
     if (impl->ov_dc) DeleteDC(impl->ov_dc);
     if (impl->ov_bmp) DeleteObject(impl->ov_bmp);
+    if (impl->mask_dc) DeleteDC(impl->mask_dc);
+    if (impl->mask_bmp) DeleteObject(impl->mask_bmp);
     if (impl->ov_font) DeleteObject(impl->ov_font);
 }
 
@@ -484,9 +585,9 @@ bool Window::vblank(const FrameSource& source) {
     if (since_present >= 1.0 / 62) {
         RECT rc{};
         GetClientRect(d.hwnd, &rc);
-        if (d.overlay) d.draw_overlay(rc.bottom - rc.top);
+        if (d.overlay) d.draw_overlay(rc.right - rc.left, rc.bottom - rc.top);
         bool ov = d.overlay && d.ov_bits && d.ov_w > 0;
-        if (d.gpu_present && d.gpu_present(d.hwnd, rc.right - rc.left, rc.bottom - rc.top, ov ? d.ov_bits : nullptr, d.ov_w, d.ov_h)) {
+        if (d.gpu_present && d.gpu_present(d.hwnd, rc.right - rc.left, rc.bottom - rc.top, ov ? d.ov_bits : nullptr, d.ov_w, d.ov_h, d.ov_x, d.ov_y)) {
             d.last_present = now;
         } else {
         static std::vector<uint32_t> frame;

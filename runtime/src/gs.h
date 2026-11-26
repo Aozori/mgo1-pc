@@ -202,7 +202,7 @@ struct Gs {
     void trx_data(const uint8_t* q);      // IMAGE qword from the GIF (staged, then queued)
     bool threaded = false;
     bool screenshot(const std::string& path) const;   // the displayed frame as PNG
-    bool present_gpu(void* hwnd, int cw, int ch, const uint32_t* overlay = nullptr, int ow = 0, int oh = 0) const;   // Vulkan mode: show the displayed frame from the GPU (false: use display_frame)
+    bool present_gpu(void* hwnd, int cw, int ch, const uint32_t* overlay = nullptr, int ow = 0, int oh = 0, int ox = 0, int oy = 0) const;   // Vulkan mode: show the displayed frame from the GPU (false: use display_frame)
     void display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;   // displayed frame, 0x00BBGGRR
     bool vram_png(const std::string& path) const;     // all of VRAM as a 1024x1024 CT32 PNG
     uint64_t local_copies = 0, trx_pixels = 0, pixels_drawn = 0, sprites_drawn = 0, triangles_drawn = 0;

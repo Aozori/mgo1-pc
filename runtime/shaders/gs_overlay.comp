@@ -1,0 +1,29 @@
+// The window's stats overlay over the presented picture: one buffer holds the overlay
+// (premultiplied 0xAARRGGBB, w x h) and, from word `bg`, the swapchain pixels under it
+// (copied out of the image; B8G8R8A8 or, with `rgba`, R8G8B8A8). Blended in place there
+// ("over"), then copied back into the image.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) buffer Pixels { uint px[]; };
+
+layout(push_constant) uniform PC { uint w, h, bg, rgba; } pc;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= pc.w || y >= pc.h) return;
+    uint i = y * pc.w + x;
+    uint o = px[i];
+    uint a = o >> 24;
+    if (a == 0u) return;
+    uint b = px[pc.bg + i];
+    uint br, bgc, bb;
+    if (pc.rgba != 0u) { br = b & 0xFFu; bgc = (b >> 8) & 0xFFu; bb = (b >> 16) & 0xFFu; }
+    else { br = (b >> 16) & 0xFFu; bgc = (b >> 8) & 0xFFu; bb = b & 0xFFu; }
+    uint k = 255u - a;
+    uint r = min(((o >> 16) & 0xFFu) + (br * k + 127u) / 255u, 255u);
+    uint g = min(((o >> 8) & 0xFFu) + (bgc * k + 127u) / 255u, 255u);
+    uint bl = min((o & 0xFFu) + (bb * k + 127u) / 255u, 255u);
+    px[pc.bg + i] = pc.rgba != 0u ? (0xFF000000u | (bl << 16) | (g << 8) | r) : (0xFF000000u | (r << 16) | (g << 8) | bl);
+}

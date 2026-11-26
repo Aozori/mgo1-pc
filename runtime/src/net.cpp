@@ -183,6 +183,69 @@ uint32_t local_ip() {   // the address of the interface the default route uses (
 }
 }  // namespace
 
+// One A-record lookup straight from a DNS server (UDP 53; two tries of 2 s): for names this
+// PC's resolver doesn't know, as a PS2 asks the DNS server in its network settings.
+bool dns_query_a(const std::string& server, const std::string& name, uint32_t& addr) {
+    uint32_t srv = 0;
+    if (inet_pton(AF_INET, server.c_str(), &srv) != 1) {   // (a server given by name)
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_INET;
+        if (getaddrinfo(server.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
+        srv = ((sockaddr_in*)res->ai_addr)->sin_addr.s_addr;
+        freeaddrinfo(res);
+    }
+    std::string q;
+    uint16_t id = (uint16_t)(GetTickCount64() * 2654435761u >> 16);
+    const uint8_t head[12] = {(uint8_t)(id >> 8), (uint8_t)id, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0};   // RD, one question
+    q.append((const char*)head, 12);
+    size_t i = 0;
+    while (i < name.size()) {
+        size_t dot = name.find('.', i);
+        std::string label = name.substr(i, dot == std::string::npos ? std::string::npos : dot - i);
+        if (label.empty() || label.size() > 63) return false;
+        q.push_back((char)label.size());
+        q += label;
+        i = dot == std::string::npos ? name.size() : dot + 1;
+    }
+    q.append("\0\0\x01\0\x01", 5);   // root, QTYPE A, QCLASS IN
+    SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return false;
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(53);
+    to.sin_addr.s_addr = srv;
+    bool ok = false;
+    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+        ::sendto(s, q.data(), (int)q.size(), 0, (sockaddr*)&to, sizeof to);
+        if (!wait_ready(s, false, 2000)) continue;
+        uint8_t r[1500];
+        int n = ::recv(s, (char*)r, sizeof r, 0);
+        if (n < 12 || r[0] != head[0] || r[1] != head[1] || (r[3] & 15) != 0) continue;
+        int an = r[6] << 8 | r[7];
+        size_t p = 12;
+        auto skip_name = [&](size_t& at) {
+            while (at < (size_t)n) {
+                uint8_t len = r[at];
+                if (len == 0) { at++; return true; }
+                if ((len & 0xC0) == 0xC0) { at += 2; return true; }
+                at += 1 + len;
+            }
+            return false;
+        };
+        if (!skip_name(p)) continue;
+        p += 4;   // QTYPE, QCLASS
+        for (int k = 0; k < an && !ok; k++) {
+            if (!skip_name(p) || p + 10 > (size_t)n) break;
+            uint16_t type = (uint16_t)(r[p] << 8 | r[p + 1]), len = (uint16_t)(r[p + 8] << 8 | r[p + 9]);
+            p += 10;
+            if (type == 1 && len == 4 && p + 4 <= (size_t)n) { std::memcpy(&addr, r + p, 4); ok = true; }
+            p += len;
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+
 void net_add_resolve(const std::string& spec) {
     size_t eq = spec.find('=');
     if (eq != std::string::npos) g.resolve[spec.substr(0, eq)] = spec.substr(eq + 1);
@@ -641,7 +704,22 @@ void install_net_hooks(Emu& e, Hle& h) {
                 freeaddrinfo(res);
             }
         }
-        log(e, "%s(\"%s\") -> %s%s", which, name.c_str(), ok ? "resolved" : "not found", !ip.empty() ? " (--resolve)" : "");
+        bool via_dns = false;
+        if (!ok && ip.empty() && !net_options.dns.empty()) {   // --dns: the names this PC doesn't know
+            static std::map<std::string, uint32_t> cache;
+            auto it = cache.find(name);
+            if (it != cache.end()) { addr = it->second; ok = via_dns = true; }
+            else if (dns_query_a(net_options.dns, name, addr)) { cache[name] = addr; ok = via_dns = true; }
+        }
+        log(e, "%s(\"%s\") -> %s%s", which, name.c_str(), ok ? "resolved" : "not found",
+            !ip.empty() ? " (--resolve)" : via_dns ? " (--dns)" : "");
+        if (!ok && net_options.dns.empty()) {
+            static bool told = false;   // (once)
+            if (!told) std::printf("[net] \"%s\" isn't known to this PC's DNS. Revival servers answer Konami's old names from their own DNS server: "
+                                   "pass it with --dns <server> (or MGO_DNS, or play_local -Dns), the DNS server from your PS2 / PCSX2 network settings or the server's guide.\n",
+                                   name.c_str());
+            told = true;
+        }
         if (!ok) { e.mem.write32(H_ERRNO_ADDR, 1); Hle::ret(e, 0); return; }
         // hostent at HOSTENT_ADDR: name @+0x40, alias list @+0x20 (empty), addr list @+0x28, address @+0x30
         uint32_t he = HOSTENT_ADDR;

@@ -20,6 +20,12 @@
 //   --iso PATH       the disc image; serves cdrom0: to the game's file I/O
 //   --resolve H=IP   answer gethostbyname(H) with IP ("*=IP" for every name)
 //   --web-base URL   rewrite the online web base (e.g. http://127.0.0.1/us/mgs3/)
+//   --dns SERVER     DNS server (address or name) for names this PC can't resolve, as a
+//                    PS2's network settings name one (revival servers answer Konami's old
+//                    host names there). Also MGO_DNS.
+//   --server MODE    which servers: "local" (the local test server: every name -> 127.0.0.1,
+//                    web base http://127.0.0.1/us/mgs3/) or "live" (SaveMGO: web base
+//                    http://savemgo.com/us/mgs3/, names through this PC's DNS). Also MGO_SERVER.
 //   --keep-dnas / --kmsg-crypto  keep the DNAS check / KMsg payload encryption (skipped / off by default)
 //   --allow-upnp     let the game's UPnP code reach the LAN (it may add port mappings on your router)
 //   --pad SCRIPT     scripted pad 1 input: "VBLANK:button[+button][/frames],..." (e.g. 2400:cross,2600:start/30)
@@ -90,7 +96,8 @@ int main(int argc, char** argv) {
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     uint64_t max_vblanks = 0;   // 0 = no frame limit
-    bool max_steps_given = false, use_window = false, no_sound = false, overlay = false;
+    bool max_steps_given = false, use_window = false, no_sound = false, overlay = false, resolve_given = false;
+    std::string server_mode;   // --server / MGO_SERVER: local | live
     uint64_t capture_at = 0;     // --capture-at VBLANK: start a graphics capture there (headless)
     uint64_t save_state_at = 0;  // --save-state-at VBLANK PATH
     std::string save_state_path, load_state_path;
@@ -129,11 +136,13 @@ int main(int argc, char** argv) {
         else if (a == "--memcard" && i + 1 < argc) memcard_path = argv[++i];
         else if (a == "--no-memcard") memcard_path.clear();
         else if (a == "--pad" && i + 1 < argc) pad_spec = argv[++i];
-        else if (a == "--resolve" && i + 1 < argc) net_add_resolve(argv[++i]);
+        else if (a == "--resolve" && i + 1 < argc) { net_add_resolve(argv[++i]); resolve_given = true; }
+        else if (a == "--server" && i + 1 < argc) server_mode = argv[++i];
         else if (a == "--keep-dnas") net_options.keep_dnas = true;
         else if (a == "--kmsg-crypto") net_options.kmsg_crypto = true;
         else if (a == "--allow-upnp") net_options.allow_upnp = true;
         else if (a == "--web-base" && i + 1 < argc) net_options.web_base = argv[++i];
+        else if (a == "--dns" && i + 1 < argc) net_options.dns = argv[++i];
         else if (a == "--shots" && i + 1 < argc) shots_spec = argv[++i];
         else if (a == "--call" && i + 5 < argc) {
             call_func = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
@@ -156,6 +165,25 @@ int main(int argc, char** argv) {
             peeks.push_back({addr, *end == ':' ? (uint32_t)std::strtoul(end + 1, nullptr, 10) : 4});
         }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 1; }
+    }
+    // Which servers (--server / MGO_SERVER). The live revival service needs what its
+    // PCSX2 cheat does: DNAS skipped and plain KMsg payloads (both already the default
+    // here) and its web base; the game then downloads its config there, which names the
+    // gateway and STUN hosts, resolved through this PC's DNS.
+    if (server_mode.empty()) if (const char* v = std::getenv("MGO_SERVER")) server_mode = v;
+    if (net_options.dns.empty()) if (const char* v = std::getenv("MGO_DNS")) net_options.dns = v;
+    if (server_mode == "live") {
+        if (net_options.web_base.empty()) net_options.web_base = "http://savemgo.com/us/mgs3/";
+        if (resolve_given) std::printf("network: note: --resolve also given; those names won't reach the live servers\n");
+        std::printf("network: live servers (web base %s; host names through this PC's DNS%s)\n", net_options.web_base.c_str(),
+                    net_options.dns.empty() ? ", no --dns given" : ", then the --dns server");
+    } else if (server_mode == "local") {
+        if (!resolve_given) net_add_resolve("*=127.0.0.1");
+        if (net_options.web_base.empty()) net_options.web_base = "http://127.0.0.1/us/mgs3/";
+        std::printf("network: local test server (%s)\n", net_options.web_base.c_str());
+    } else if (!server_mode.empty()) {
+        std::fprintf(stderr, "--server / MGO_SERVER: \"%s\" is not local or live\n", server_mode.c_str());
+        return 1;
     }
 
     FILE* f = std::fopen(image, "rb");
@@ -242,7 +270,7 @@ int main(int argc, char** argv) {
     if (use_window) {
         window.reset(new Window);
         if (!window->open("mgo1-run", 960, 720)) { std::fprintf(stderr, "cannot open the window\n"); return 1; }
-        if (gs.gpu_mode == 1) window->set_gpu_present([&gs](void* hwnd, int w, int h, const uint32_t* ov, int ow, int oh) { return gs.present_gpu(hwnd, w, h, ov, ow, oh); });
+        if (gs.gpu_mode == 1) window->set_gpu_present([&gs](void* hwnd, int w, int h, const uint32_t* ov, int ow, int oh, int ox, int oy) { return gs.present_gpu(hwnd, w, h, ov, ow, oh, ox, oy); });
         window->set_stats_source([&gs] { return Window::Stats{gs.game_frames, net_ping_ms()}; });
         if (const char* v = std::getenv("MGO_OVERLAY")) overlay = overlay || (*v && *v != '0');
         window->set_overlay(overlay);

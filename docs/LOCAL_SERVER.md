@@ -82,7 +82,22 @@ runtime/build/mgo1-run.exe disc/MGS3_N.unpacked.bin --iso <disc 2 ISO> --quiet -
 
 With `--window` you play with the keyboard (see `runtime/README.md`; circle = L, cross = K)
 and type on the game's on-screen keyboard; `--pad <script>` replays scripted presses instead
-(or as well).
+(or as well). `--server local` is a shorthand for those two options.
+
+## Switching to the live servers
+
+`--server live` (or `MGO_SERVER=live`, or `tools\play_local.cmd -Server live`, which then
+starts nothing locally) connects to SaveMGO's live servers instead. It does what their
+PCSX2 cheat does: DNAS skipped and plain KMsg payloads (both already mgo1-run's defaults)
+and the web base `http://savemgo.com/us/mgs3/`. The game downloads its online config
+there, which still names Konami's old gateway and STUN hosts (`mgs3sgate02` / `mgs3sstun`
+`.konamionline.com`). Those no longer exist in public DNS: a PS2 or PCSX2 player reaches them
+through the DNS server in the PS2's network settings, which the revival service answers.
+Give mgo1-run that same server with `--dns <server>` (or `MGO_DNS`, or `-Dns` for
+play_local): names this PC's DNS can't find are asked there (a plain A query, cached).
+Without it the game stops at "Checking UDP port" (UDP error 518:1024). Keep the address in
+the environment variable or the command line, not in the repository. Hosting a room may need the game's UDP port (5730) reachable from outside:
+forward it on the router, or allow the game's own UPnP with `-Extra --allow-upnp`.
 
 ## Joining from PCSX2 too
 

@@ -6,6 +6,11 @@
 #
 # -Iso can be left out when the MGO_ISO environment variable holds the path.
 # -NoGame starts only the servers; -Extra passes more options to mgo1-run.
+# -Server live connects to SaveMGO's live servers instead (no local servers are started;
+#   host names go through this PC's DNS). The MGO_SERVER environment variable (local /
+#   live) sets the default. -Server local is the default.
+#   -Dns <server> (or MGO_DNS) is the DNS server that answers Konami's old host names for
+#   the live service (the one in your PS2 / PCSX2 network settings).
 # -Overlay starts the game with the FPS / ping overlay on (F9 toggles it in the window).
 # -Address lan (or an IPv4 address) makes mgops, STUN and the web stand-in listen on
 #   this PC's LAN address instead, so PCSX2 can join too (with the cheat file from
@@ -19,11 +24,28 @@ param(
     [switch]$Overlay,
     [string]$Address = '127.0.0.1',
     [switch]$Stop,
+    [string]$Server = $(if ($env:MGO_SERVER) { $env:MGO_SERVER } else { 'local' }),
+    [string]$Dns = $env:MGO_DNS,
     [string[]]$Extra = @()
 )
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
+$Mode = $Server
+if ($Mode -notin @('local', 'live')) { throw "-Server (or MGO_SERVER) must be local or live, not '$Mode'" }
 $Server = Join-Path $Root 'server'
+
+if ($Mode -eq 'live' -and -not $Stop) {   # SaveMGO's servers: nothing local to start
+    if ($NoGame) { 'nothing to start for -Server live'; return }
+    if (-not $Iso) { throw 'pass -Iso "<path to the disc 2 ISO>" (or set MGO_ISO)' }
+    if (-not (Test-Path -LiteralPath $Iso)) { throw "ISO not found: $Iso" }
+    'Connecting to the SaveMGO live servers (web base http://savemgo.com/us/mgs3/).'
+    $exe = Join-Path $Root 'runtime\build\mgo1-run.exe'
+    Push-Location $Root
+    try {
+        & $exe 'disc\MGS3_N.unpacked.bin' --iso $Iso --quiet --window --server live @(if ($Dns) { '--dns', $Dns }) @(if ($Overlay) { '--overlay' }) @Extra
+    } finally { Pop-Location }
+    return
+}
 
 function Get-Listener([int]$Port, [switch]$Udp) {
     if ($Udp) { Get-NetUDPEndpoint -LocalPort $Port -ErrorAction SilentlyContinue }
