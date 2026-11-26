@@ -453,6 +453,7 @@ uint32_t GsGpu::ctx_index(const Gs::DrawCtx& d) {
     w[37] = d.tcc; w[38] = d.four; w[39] = (uint32_t)d.texa; w[40] = (uint32_t)(d.texa >> 32);
     w[41] = d.minu; w[42] = d.maxu; w[43] = d.minv; w[44] = d.maxv;
     w[45] = d.linear ? 1u : 0u;
+    w[46] = d.fge ? 1u : 0u; w[47] = d.fogcol;
     size_t n = seg_ctx.size() / CTX_WORDS;
     if (n && std::memcmp(w, &seg_ctx[(n - 1) * CTX_WORDS], sizeof w) == 0) return (uint32_t)(n - 1);   // (most primitives share it)
     seg_ctx.insert(seg_ctx.end(), w, w + CTX_WORDS);
@@ -598,7 +599,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[0] = 1; w[1] = ctx_index(d);
         w[2] = (uint32_t)x0; w[3] = (uint32_t)y0; w[4] = (uint32_t)x1; w[5] = (uint32_t)y1;
         w[6] = fbits(u0); w[7] = fbits(v0); w[8] = fbits(u1); w[9] = fbits(v1);
-        w[10] = rgba(b); w[11] = b.z;
+        w[10] = rgba(b); w[11] = b.z; w[12] = b.f;
         out = rect_of(px0, py0, px1 - 1, py1 - 1);
         return true;
     } else if (c.kind == 2) {   // triangle (as Gs::draw_triangle)
@@ -624,6 +625,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         }
         w[8] = fbits((float)(1.0 / (double)area));
         w[21] = (d.gouraud ? 1u : 0u) | (persp ? 2u : 0u);
+        w[25] = (v[0]->f & 0xFF) | (v[1]->f & 0xFF) << 8 | (v[2]->f & 0xFF) << 16;
         out = rect_of(xs, ys, xe, ye);
         return true;
     } else if (c.kind == 0) {   // point
@@ -633,7 +635,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         float u, t;
         gs.tex_coords(d, p, u, t);
         w[0] = 0; w[1] = ctx_index(d);
-        w[2] = (uint32_t)x; w[3] = (uint32_t)y; w[4] = rgba(p); w[5] = p.z; w[6] = fbits(u); w[7] = fbits(t);
+        w[2] = (uint32_t)x; w[3] = (uint32_t)y; w[4] = rgba(p); w[5] = p.z; w[6] = fbits(u); w[7] = fbits(t); w[8] = p.f;
         out = rect_of(x, y, x, y);
         return true;
     }

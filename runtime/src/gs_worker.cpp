@@ -377,7 +377,7 @@ void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c
     if (skip_source && skip_source == source_id()) return;   // debugging (replay)
     flush_stage();
     if (dctx_dirty) { dctx_cache = draw_ctx(); dctx_dirty = false; }
-    if (dctx_cache.prim & 0x20) fog_prims++;   // PRIM.FGE: fog requested (not drawn yet; report)
+    if (dctx_cache.fge) fog_prims++;   // PRIM.FGE (report)
     bool cmd_excl = false;
     if ((threaded && nworkers > 1) || gpu) {
         auto spans_overlap = [](PageSpan x, PageSpan y) {

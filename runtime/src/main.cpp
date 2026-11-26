@@ -414,7 +414,7 @@ int main(int argc, char** argv) {
                                  (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits);
     ee_block_report();
     if (iop.snd) { std::printf("  %s\n", snd_report(iop.snd).c_str()); snd_free(iop.snd); iop.snd = nullptr; }
-    if (gs.fog_prims) std::printf("  fog requested (PRIM.FGE) by %llu primitives, not applied; FOGCOL %06llX\n",(unsigned long long)gs.fog_prims, (unsigned long long)(gs.reg[0x3D] & 0xFFFFFF));
+    if (gs.fog_prims) std::printf("  fog (PRIM.FGE) on %llu primitives; FOGCOL %06llX\n",(unsigned long long)gs.fog_prims, (unsigned long long)(gs.reg[0x3D] & 0xFFFFFF));
     if (gs.rast_stats) gs.print_rast_stats();
     if (gs.gpu) {
         gs.gpu_drain();

@@ -76,6 +76,7 @@ struct Ctx {
     uint texa_lo, texa_hi;
     uint minu, maxu, minv, maxv;
     uint linear;
+    uint fge, fogcol;
 };
 
 Ctx load_ctx(uint o) {
@@ -90,6 +91,7 @@ Ctx load_ctx(uint o) {
     c.tcc = up[o + 37]; c.four = up[o + 38]; c.texa_lo = up[o + 39]; c.texa_hi = up[o + 40];
     c.minu = up[o + 41]; c.maxu = up[o + 42]; c.minv = up[o + 43]; c.maxv = up[o + 44];
     c.linear = up[o + 45];
+    c.fge = up[o + 46]; c.fogcol = up[o + 47];
     return c;
 }
 
@@ -199,7 +201,7 @@ void put_pixel(Ctx d, int x, int y, uint r, uint g, uint b, uint a, uint zin) {
 }
 
 // phase -1: sample and draw; 0: only sample (returns the texel); 1: draw with `texel`.
-uint shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, float v, uint z, int phase, uint texel) {
+uint shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, float v, uint z, int phase, uint texel, float f) {
     uint R = uint(max(0.0, r)), G = uint(max(0.0, g)), B = uint(max(0.0, b)), A = uint(max(0.0, a));
     if (d.tme != 0u) {
         uint t = phase == 1 ? texel : sample_texture(d, u, v);
@@ -217,6 +219,12 @@ uint shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, flo
         }
     }
     if (phase == 0) return 0u;
+    if (d.fge != 0u) {   // fog (as Gs's fog()): C = (F * C + (255 - F) * FOGCOL) >> 8
+        uint F = uint(clamp(f, 0.0, 255.0)), K = 255u - F;
+        R = (F * R + K * (d.fogcol & 0xFFu)) >> 8;
+        G = (F * G + K * ((d.fogcol >> 8) & 0xFFu)) >> 8;
+        B = (F * B + K * ((d.fogcol >> 16) & 0xFFu)) >> 8;
+    }
     put_pixel(d, x, y, R, G, B, A, z);
     return 0u;
 }
@@ -228,10 +236,10 @@ float uf(uint w) { return uintBitsToFloat(w); }
 bool covers(int64_t e, int64_t a, int64_t b) { return e > 0 || (e == 0 && (a > 0 || (a == 0 && b > 0))); }
 
 // ---- primitive kinds ----
-// 0 point:    ctx, x, y, rgba, z, u, v
-// 1 sprite:   ctx, x0, y0, x1, y1 (12.4, window), u0, v0, u1, v1, rgba, z
+// 0 point:    ctx, x, y, rgba, z, u, v, fog
+// 1 sprite:   ctx, x0, y0, x1, y1 (12.4, window), u0, v0, u1, v1, rgba, z, fog
 // 2 triangle: ctx, X0..2, Y0..2, inv_area, U0..2, T0..2, rgba0..2, z0..2, flags (1 gouraud,
-//             2 perspective: U/T are S*w/T*h, divided per pixel by Q), Q0..2
+//             2 perspective: U/T are S*w/T*h, divided per pixel by Q), Q0..2, fog0..2 (bytes)
 // 3 upload:   bp, bw, psm, x0, y0, w, h, first pixel, count, data byte offset, bpp
 // 4 copy:     sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, w, h (source from the snapshot)
 
@@ -249,7 +257,7 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         float fx = dx > 0.0 ? (float(x) - float(x0) / 16.0) / dx : 0.0;
         uint c = up[o + 10];
         return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
-                     u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy, up[o + 11], phase, texel);
+                     u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy, up[o + 11], phase, texel, float(up[o + 12]));
     } else if (kind == 2u) {
         Ctx d = load_ctx(up[o + 1]);
         float X0 = uf(up[o + 2]), X1 = uf(up[o + 3]), X2 = uf(up[o + 4]);
@@ -294,13 +302,15 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
             float iq = 1.0 / (w0 * uf(up[o + 22]) + w1 * uf(up[o + 23]) + w2 * uf(up[o + 24]));
             uu *= iq; tt *= iq;
         }
-        return shade(d, x, y, r, g, bb, al, uu, tt, uint(z), phase, texel);
+        uint fw = up[o + 25];   // fog, interpolated whatever the shading mode
+        float ff = d.fge != 0u ? w0 * float(fw & 0xFFu) + w1 * float((fw >> 8) & 0xFFu) + w2 * float((fw >> 16) & 0xFFu) : 255.0;
+        return shade(d, x, y, r, g, bb, al, uu, tt, uint(z), phase, texel, ff);
     } else if (kind == 0u) {
         if (x != int(up[o + 2]) || y != int(up[o + 3])) return 0u;
         Ctx d = load_ctx(up[o + 1]);
         uint c = up[o + 4];
         return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
-                     uf(up[o + 6]), uf(up[o + 7]), up[o + 5], phase, texel);
+                     uf(up[o + 6]), uf(up[o + 7]), up[o + 5], phase, texel, float(up[o + 8]));
     } else if (kind == 3u) {
         uint bp = up[o + 1], bw = up[o + 2], psm = up[o + 3], x0 = up[o + 4], y0 = up[o + 5], w = up[o + 6], h = up[o + 7];
         uint dx = (uint(x) - x0) & 2047u, dy = (uint(y) - y0) & 2047u;

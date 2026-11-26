@@ -56,6 +56,7 @@ void Gs::gs_write(uint32_t addr, uint64_t data) {
         case 0x04: case 0x05: case 0x0C: case 0x0D:                           // XYZF2 / XYZ2 / XYZF3 / XYZ3
             vertex_kicks++;
             last_xyz_reg = addr;
+            if (addr == 0x04 || addr == 0x0C) reg[0x0A] = data & 0xFF00000000000000ull;   // XYZF sets the current fog (FOG.F)
             vertex_kick(addr == 0x04 || addr == 0x05);                        // the *3 forms queue without drawing
             break;
         case 0x60: {   // SIGNAL: SIGID = (SIGID & ~mask) | (id & mask)

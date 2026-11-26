@@ -9,7 +9,7 @@
 // The rasterizer is deliberately simple: points, triangles (+strip/fan) and
 // sprites, flat/Gouraud colour, nearest-neighbour texturing (CT32/24/16, T8/T4
 // with a CT32/CT16 CLUT read straight from memory), the standard alpha blend
-// formula, scissor, alpha test, depth test and FBMSK. No fog or dithering yet.
+// formula, scissor, alpha test, depth test, FBMSK and fog. No dithering yet.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -292,6 +292,7 @@ void Gs::vertex_kick(bool draw) {
     std::memcpy(&v.q, &qbits, 4); std::memcpy(&v.s, &sbits, 4); std::memcpy(&v.t, &tbits, 4);
     v.u = (float)(reg[0x03] & 0x3FFF) / 16.0f;
     v.v = (float)((reg[0x03] >> 16) & 0x3FFF) / 16.0f;
+    v.f = (uint32_t)(reg[0x0A] >> 56);   // (XYZF2/XYZF3 set it just before the kick)
     uint32_t prim = (uint32_t)reg[0x00] & 0x7FF;
     uint32_t type = prim & 7;
     if (nverts < 3) verts[nverts++] = v;
@@ -369,6 +370,8 @@ Gs::DrawCtx Gs::draw_ctx() const {
     static const bool filter = [] { const char* v = std::getenv("MGO_TEX_FILTER"); return !(v && v[0] == '0'); }();
     if (!filter) d.linear = false;   // MGO_TEX_FILTER=0: nearest everywhere (faster software drawing)
     d.prim = prim;
+    d.fge = (prim & 0x20) != 0;
+    d.fogcol = (uint32_t)reg[0x3D] & 0xFFFFFF;
     uint64_t of = reg[c ? 0x19 : 0x18];
     d.ofx16 = (int)(of & 0xFFFF); d.ofy16 = (int)((of >> 32) & 0xFFFF);
     d.gouraud = (prim & 0x08) != 0;
@@ -428,6 +431,18 @@ uint32_t Gs::texel(const DrawCtx& d, uint32_t x, uint32_t y) const {
         default: return t;
     }
 }
+
+namespace {
+// GS fog (PRIM.FGE): C = (F * C + (255 - F) * FOGCOL) >> 8 per colour channel, alpha
+// untouched, after the texture function and before the alpha test and blending. F is
+// the per-vertex coefficient (255 = no fog), interpolated across triangles.
+inline void fog(const Gs::DrawCtx& d, float f, uint32_t& R, uint32_t& G, uint32_t& B) {
+    uint32_t F = (uint32_t)std::clamp(f, 0.0f, 255.0f), K = 255 - F;
+    R = (F * R + K * (d.fogcol & 0xFF)) >> 8;
+    G = (F * G + K * ((d.fogcol >> 8) & 0xFF)) >> 8;
+    B = (F * B + K * ((d.fogcol >> 16) & 0xFF)) >> 8;
+}
+}  // namespace
 
 void Gs::put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
     if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return;
@@ -494,7 +509,7 @@ void Gs::put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint3
     rs.pixels++;
 }
 
-void Gs::shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v) {
+void Gs::shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v, float f) {
     uint32_t R = (uint32_t)std::max(0.0f, r), G = (uint32_t)std::max(0.0f, g), B = (uint32_t)std::max(0.0f, b), A = (uint32_t)std::max(0.0f, a);
     if (d.tme) {
         uint32_t t = sample_texture(d, u, v);
@@ -505,6 +520,7 @@ void Gs::shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, flo
             default: R = std::min((tr * R >> 7) + A, 255u); G = std::min((tg * G >> 7) + A, 255u); B = std::min((tb * B >> 7) + A, 255u); if (d.tcc) A = d.tfx == 2 ? std::min(ta + A, 255u) : ta; break;
         }
     }
+    if (d.fge) fog(d, f, R, G, B);
     put_pixel(d, rs, x, y, R, G, B, A);
 }
 
@@ -564,7 +580,7 @@ int Gs::pick_shade(const DrawCtx& d, Raster& rs) const {
 }
 
 template <int TK>
-[[gnu::always_inline]] inline void Gs::shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v) {
+[[gnu::always_inline]] inline void Gs::shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v, float f) {
     // Scissor and depth test first: a pixel that fails either is dropped with no
     // effect whatever the texture and alpha test say, so it needn't be textured.
     if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return;
@@ -621,6 +637,7 @@ template <int TK>
             default: R = std::min((tr * R >> 7) + A, 255u); G = std::min((tg * G >> 7) + A, 255u); B = std::min((tb * B >> 7) + A, 255u); if (d.tcc) A = d.tfx == 2 ? std::min(ta + A, 255u) : ta; break;
         }
     }
+    if (d.fge) fog(d, f, R, G, B);
     // ---- put_pixel, CT32/CT24 frame and Z32/Z24 depth ----
     bool write_fb = true, write_z = d.zte && d.zwrite;
     uint32_t msk = d.fbmsk;
@@ -685,7 +702,7 @@ template <int TK>
 template <class Body>
 void Gs::dispatch_shade(const DrawCtx& d, Raster& rs, int kind, Body&& body) {
 #define MGO_SHADE_CASE(K) \
-    case K: body([&](int x, int y, float r, float g, float b, float a, float u, float v) { shade_fast<K>(d, rs, x, y, r, g, b, a, u, v); }); break;
+    case K: body([&](int x, int y, float r, float g, float b, float a, float u, float v, float f) { shade_fast<K>(d, rs, x, y, r, g, b, a, u, v, f); }); break;
     switch (kind) {
         MGO_SHADE_CASE(TK_NONE)
         MGO_SHADE_CASE(TK_GENERIC)
@@ -693,7 +710,7 @@ void Gs::dispatch_shade(const DrawCtx& d, Raster& rs, int kind, Body&& body) {
         MGO_SHADE_CASE(TK_CT24)
         MGO_SHADE_CASE(TK_T8)
         MGO_SHADE_CASE(TK_T4)
-        default: body([&](int x, int y, float r, float g, float b, float a, float u, float v) { shade(d, rs, x, y, r, g, b, a, u, v); }); break;
+        default: body([&](int x, int y, float r, float g, float b, float a, float u, float v, float f) { shade(d, rs, x, y, r, g, b, a, u, v, f); }); break;
     }
 #undef MGO_SHADE_CASE
 }
@@ -796,7 +813,7 @@ void Gs::draw_point(const DrawCtx& d, Raster& rs, const Vertex& v) {
     float u, t;
     tex_coords(d, v, u, t);
     rs.z = v.z;
-    dispatch_shade(d, rs, pick_shade(d, rs), [&](auto sh) { sh(x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t); });
+    dispatch_shade(d, rs, pick_shade(d, rs), [&](auto sh) { sh(x, y, (float)v.r, (float)v.g, (float)v.b, (float)v.a, u, t, (float)v.f); });
 }
 
 void Gs::draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex& b) {
@@ -824,7 +841,7 @@ void Gs::draw_sprite(const DrawCtx& d, Raster& rs, const Vertex& a, const Vertex
             for (int x = px0; x < px1; x++) {
                 float fx = dx > 0 ? ((float)x - x0 / 16.0f) / dx : 0.0f;
                 rs.z = b.z;
-                sh(x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy);
+                sh(x, y, (float)b.r, (float)b.g, (float)b.b, (float)b.a, u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy, (float)b.f);
             }
         }
     });
@@ -907,7 +924,9 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
             }
             float uu = w0 * U[0] + w1 * U[1] + w2 * U[2], tt = w0 * T[0] + w1 * T[1] + w2 * T[2];
             if (persp) { float iq = 1.0f / (w0 * Q[0] + w1 * Q[1] + w2 * Q[2]); uu *= iq; tt *= iq; }
-            sh(x, y, r, g, bb, al, uu, tt);
+            // Fog: interpolated across the triangle whatever the shading mode.
+            float ff = d.fge ? w0 * (float)a.f + w1 * (float)b.f + w2 * (float)c.f : 255.0f;
+            sh(x, y, r, g, bb, al, uu, tt, ff);
         }
     }
     });

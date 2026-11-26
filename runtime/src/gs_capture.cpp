@@ -36,6 +36,13 @@ template <class IO> void pending_io(IO& io, Vu1::PendingQueue& q) {
     }
 }
 
+// A queued vertex: the fields savestates had before the fog coefficient, in their order
+// (the same bytes as the old raw copy); the fog comes back from the FOG register.
+template <class IO> void vertex_io(IO& io, Gs::Vertex& v) {
+    io.pod(v.x); io.pod(v.y); io.pod(v.z); io.pod(v.r); io.pod(v.g); io.pod(v.b); io.pod(v.a);
+    io.pod(v.s); io.pod(v.t); io.pod(v.q); io.pod(v.u); io.pod(v.v);
+}
+
 // One function lists the state for both directions, so save and load can't drift apart.
 template <class IO> void state_io(Gs& g, IO& io) {
     io.pod(g.reg); io.raw(g.priv, sizeof g.priv);
@@ -43,7 +50,12 @@ template <class IO> void state_io(Gs& g, IO& io) {
     io.vec(g.vram);
     io.pod(g.trx.active); io.pod(g.trx.bp); io.pod(g.trx.bw); io.pod(g.trx.psm); io.pod(g.trx.x0); io.pod(g.trx.y0);
     io.pod(g.trx.w); io.pod(g.trx.h); io.pod(g.trx.x); io.pod(g.trx.y); io.vec(g.trx.pend);
-    io.raw(g.verts, sizeof g.verts); io.pod(g.fan0); io.pod(g.nverts); io.pod(g.last_xyz_reg);
+    for (auto& v : g.verts) vertex_io(io, v);
+    vertex_io(io, g.fan0); io.pod(g.nverts); io.pod(g.last_xyz_reg);
+    if constexpr (!IO::writing) {
+        for (auto& v : g.verts) v.f = (uint32_t)(g.reg[0x0A] >> 56);
+        g.fan0.f = (uint32_t)(g.reg[0x0A] >> 56);
+    }
     io.raw(g.path, sizeof g.path); io.pod(g.gif_mode);
     io.vec(g.vu1_data); io.vec(g.vu1_code);
     io.pod(g.vif_cycle); io.pod(g.vif_mode); io.pod(g.vif_mask); io.pod(g.vif_mark); io.pod(g.vif_code); io.pod(g.vif_num);

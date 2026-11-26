@@ -85,7 +85,9 @@ struct Gs {
     struct Raster;
     void trx_start_exec(uint32_t dir, uint64_t bb, uint64_t pos, uint64_t rr, Raster& rs);
     void trx_qword(const uint8_t* q, size_t n, Raster& rs);   // (drawing thread) IMAGE data (whole qwords) into VRAM (this worker's rows)
-    struct Vertex { int32_t x = 0, y = 0; uint32_t z = 0, r = 0, g = 0, b = 0, a = 0; float s = 0, t = 0, q = 1, u = 0, v = 0; };
+    // f: the fog coefficient (XYZF2/XYZF3 bits 56-63, else the FOG register's; 255 = no fog).
+    // (Savestates keep the fields before it, in this order: gs_capture.cpp vertex_io.)
+    struct Vertex { int32_t x = 0, y = 0; uint32_t z = 0, r = 0, g = 0, b = 0, a = 0; float s = 0, t = 0, q = 1, u = 0, v = 0; uint32_t f = 255; };
     // Per drawing worker: which rows it owns (8-row bands, band % nbands), the depth
     // of the pixel being shaded, and its pixel count (merged in gs_sync).
     // Per drawing worker. Band 0 (and the single-thread path) keeps its host->local
@@ -116,6 +118,7 @@ struct Gs {
         uint32_t minu, maxu, minv, maxv;   // CLAMP region (REGION_CLAMP bounds; REGION_REPEAT mask / fixed bits)
         bool linear;                       // TEX1: bilinear filtering for this primitive (else nearest)
         uint32_t prim; int ofx16, ofy16; bool gouraud; float twf, thf;   // PRIM, XYOFFSET (12.4), texture size for STQ
+        bool fge; uint32_t fogcol;         // PRIM.FGE: fog, towards FOGCOL (0x00BBGGRR)
         uint32_t dbg_path, dbg_prog; uint64_t dbg_run;                   // where the primitive came from (traces)
     };
     DrawCtx draw_ctx() const;
@@ -141,13 +144,13 @@ struct Gs {
     // and Q per vertex and returns true; returns false (U/V in S/T, Q = 1, linear) for
     // FST, equal Q at all vertices (the same result) or Q of mixed sign.
     bool tex_stq(const DrawCtx& d, const Vertex* const v[3], float S[3], float T[3], float Q[3]) const;
-    void shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v);
+    void shade(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v, float f);
     // Specialised shade + put_pixel for the common layouts (CT32/CT24 frame, Z32/Z24
     // depth) per texture kind, picked once per primitive; same results as shade().
     // pick_shade: the specialised kind for this primitive, or -1 for shade(); the
     // pixel loops are instantiated per kind (dispatch_shade) so it inlines.
     int pick_shade(const DrawCtx& d, Raster& rs) const;
-    template <int TK> void shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v);
+    template <int TK> void shade_fast(const DrawCtx& d, Raster& rs, int x, int y, float r, float g, float b, float a, float u, float v, float f);
     template <class Body> void dispatch_shade(const DrawCtx& d, Raster& rs, int kind, Body&& body);
     void put_pixel(const DrawCtx& d, Raster& rs, int x, int y, uint32_t r, uint32_t g, uint32_t b, uint32_t a);
     void draw_point(const DrawCtx& d, Raster& rs, const Vertex& v);
@@ -203,7 +206,7 @@ struct Gs {
     void display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;   // displayed frame, 0x00BBGGRR
     bool vram_png(const std::string& path) const;     // all of VRAM as a 1024x1024 CT32 PNG
     uint64_t local_copies = 0, trx_pixels = 0, pixels_drawn = 0, sprites_drawn = 0, triangles_drawn = 0;
-    uint64_t fog_prims = 0;   // primitives with PRIM.FGE (fog is not applied yet)
+    uint64_t fog_prims = 0;   // primitives with PRIM.FGE
     mutable uint64_t barriers = 0, excl_cmds = 0;   // drawing workers: hazard barriers, whole-primitive commands
     mutable uint64_t full_waits = 0, sync_waits = 0;   // emulation thread waited: queue full, gs_sync
     int gs_workers() const { return nworkers; }
