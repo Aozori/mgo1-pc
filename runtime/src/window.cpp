@@ -380,10 +380,10 @@ struct Window::Impl {
 // The overlay: "FPS 30" (the game's own frames per second; the emulation speed after it,
 // yellow / red, only while below full speed) and "PING 42 ms", white text with a soft drop
 // shadow and no box, in the top-left corner of the game picture, above the HUD's name and
-// health bar, scaled with the picture. The font is Windows' "Terminal" (a bitmap font: drawn
-// at its 8x12 size and scaled by whole pixels, ~1.5% of the picture height per pixel row
-// step), else Consolas. Drawn into a premultiplied BGRA bitmap (AlphaBlend; the GPU blends
-// the same pixels), again only when the numbers change.
+// health bar, scaled with the picture (the font's height is 1.9% of the picture's). The font
+// is Bahnschrift (square, digital-looking; built into Windows 10+), else Lucida Console /
+// Consolas. Drawn into a premultiplied BGRA bitmap (AlphaBlend; the GPU blends the same
+// pixels), again only when the numbers change.
 void Window::Impl::draw_overlay(int cw, int ch) {
     int vw = cw, vh = cw * 3 / 4;   // (the 4:3 picture, letterboxed: as present)
     if (vh > ch) { vh = ch; vw = ch * 4 / 3; }
@@ -398,20 +398,23 @@ void Window::Impl::draw_overlay(int cw, int ch) {
         if (ov_font) DeleteObject(ov_font);
         if (!ov_dc) ov_dc = CreateCompatibleDC(nullptr);
         if (!mask_dc) mask_dc = CreateCompatibleDC(nullptr);
-        // Terminal: a raster font in the OEM character set, asked for by its cell (8 x 12).
-        ov_font = CreateFontW(12, 8, 0, 0, FW_NORMAL, 0, 0, 0, OEM_CHARSET, OUT_RASTER_PRECIS, CLIP_DEFAULT_PRECIS,
-                              NONANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Terminal");
-        SelectObject(mask_dc, ov_font);
-        wchar_t face[64] = {};
-        GetTextFaceW(mask_dc, 64, face);
-        ov_bitmap_font = _wcsicmp(face, L"Terminal") == 0;
-        if (!ov_bitmap_font) {   // (no Terminal: Consolas, antialiased, at the picture's size)
-            DeleteObject(ov_font);
-            ov_font = CreateFontW(-fh, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        // A square, digital-looking face that ships with Windows: Bahnschrift (Windows 10+,
+        // SemiBold), else Lucida Console, else Consolas; TrueType, antialiased, at the
+        // picture's size (so it scales smoothly with the window).
+        static const struct { const wchar_t* face; int weight; } faces[] = {
+            {L"Bahnschrift SemiBold", FW_NORMAL}, {L"Bahnschrift", FW_SEMIBOLD}, {L"Lucida Console", FW_NORMAL}, {L"Consolas", FW_BOLD}};
+        for (auto& f : faces) {
+            if (ov_font) DeleteObject(ov_font);
+            ov_font = CreateFontW(-fh, 0, 0, 0, f.weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, f.face);
             SelectObject(mask_dc, ov_font);
+            wchar_t got[64] = {};
+            GetTextFaceW(mask_dc, 64, got);
+            if (_wcsicmp(got, f.face) == 0) break;   // (else Windows substituted another font: try the next)
         }
-        ov_scale = ov_bitmap_font ? scale : 1;
+        ov_bitmap_font = false;
+        ov_scale = 1;
+        (void)scale;
         TEXTMETRICW tm{};
         GetTextMetricsW(mask_dc, &tm);
         ov_lead = tm.tmInternalLeading;                         // (caps and digits only: start at the cap line)
