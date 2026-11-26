@@ -200,6 +200,7 @@ struct Voice {
     uint32_t step = 0;                     // 16.16 samples per output sample
     int vel = 0, patch_vol = 127;          // (volume: see voice_levels)
     bool noise = false;                    // the SPU noise generator instead of a wave
+    bool rev = false;                      // sends to the reverb (decided at note-on, as the driver)
     int noise_clock = 0, noise_timer = 0;
     uint16_t noise_level = 0;
     int pan_offset = 0;                    // the patch's pan, 0x40 = none (angle units, see voice levels)
@@ -246,6 +247,7 @@ struct Chan {
     int8_t porta_time = 0, last_key = -1;
     bool porta = false;
     int8_t vib_depth = 0;                     // vibrato: CC1 depth, CC21 rate, CC26 delay (ticks)
+    uint8_t rev = 0;                          // CC91: reverb send (its highest value so far; 0 = off)
     uint8_t vib_rate = 0x10, vib_delay = 0;
     int bend = 8192, bend_range = 2, fine = 0;
     // Envelope overrides (Konami functions 0x500-0x507): the voice's ADSR (ADSR1 | ADSR2 << 16)
@@ -289,6 +291,11 @@ struct Seq {
     int trim = 0;           // volume trim, signed 7-bit (`a` bits 14-20)
     int hdr_trim = 0;       // the sequence header's byte 7 (signed 7-bit)
     int hdr_prog = 0;       // its bytes 4-5 (int16): added to every program change
+    int hdr3 = 0;           // its byte 3 (bit 0: every voice sends to the reverb, except in mode 10)
+    int category = 0;       // header bits 17-19 (ducking)
+    uint32_t flags = 0;     // header word 3 (bit 3: not affected by the global fade, 0x54)
+    int extra_dist = 0;     // the random extra distance it started with
+    int duck_mode = -1, duck_from = 127, duck_cur = 127;   // the driver's per-sequence ducking state
     double shift = 0;       // semitones (0x46)
     // Instance rules (sequence header): byte 0 class, byte 1 priority, byte 6 instance limit.
     int cls = 0, prio = 0;
@@ -297,7 +304,7 @@ struct Seq {
 };
 
 // kind 0 bank chain, 1 play, 2 reset (state load), 3 stop (0x44), 4 pitch (0x46), 5 update (others), 6 stop all (0x53)
-struct Cmd { int kind = 0; uint32_t id = 0, key = 0, a = 0, c = 0; std::vector<std::shared_ptr<Bank>> banks; };
+struct Cmd { int kind = 0; uint32_t id = 0, key = 0, a = 0, c = 0; std::vector<std::shared_ptr<Bank>> banks; };   // (kind 7: reverb, a = mode | depth << 7)
 
 uint32_t vlq(const std::vector<uint8_t>& d, uint32_t& p, uint32_t end) {
     uint32_t v = 0;
@@ -434,6 +441,103 @@ struct Music {
     }
 };
 
+// The SPU2's reverb, as both of its cores run it (the driver gives both the same setup,
+// so one unit on the sum of their voices). The PS1-era algorithm: 32 registers (delays in
+// 8-byte units, i.e. 4 samples, and signed coefficients) over a ring buffer, run at half
+// the output rate; same-side and cross reflections through an IIR, four combs, two
+// all-pass filters, then the effect volume (EVOL). The registers and work-area sizes are
+// libsd's presets, read from the disc (see load_builtins).
+struct Reverb {
+    int16_t r[32] = {};             // dAPF1 dAPF2 vIIR vCOMB1-4 vWALL vAPF1 vAPF2 mLSAME mRSAME mLCOMB1 mRCOMB1
+                                    // mLCOMB2 mRCOMB2 dLSAME dRSAME mLDIFF mRDIFF mLCOMB3 mRCOMB3 mLCOMB4 mRCOMB4
+                                    // dLDIFF dRDIFF mLAPF1 mRAPF1 mLAPF2 mRAPF2 vLIN vRIN
+    std::vector<float> buf;         // the work area, in samples
+    uint32_t pos = 0;
+    bool on = false;
+    float evol = 0;                 // current effect volume (-1..1)
+    float in_acc[2] = {};           // half-rate input (two output samples summed)
+    float out_prev[2] = {}, out_cur[2] = {};
+    int phase = 0;
+    float& at(uint32_t off) { return buf[(pos + off) % buf.size()]; }
+    float& at4(int16_t reg, int minus = 0) { return at((uint32_t)(uint16_t)reg * 4 + (uint32_t)buf.size() - (uint32_t)minus); }
+    static float c(int16_t v) { return v / 32768.0f; }
+    static float sat(float x) { return std::clamp(x, -1.0f, 32767.0f / 32768.0f); }
+    void clear() { std::fill(buf.begin(), buf.end(), 0.0f); in_acc[0] = in_acc[1] = 0; out_prev[0] = out_prev[1] = out_cur[0] = out_cur[1] = 0; phase = 0; }
+    void tick(float inl, float inr) {   // one half-rate step
+        if (buf.empty()) { out_cur[0] = out_cur[1] = 0; return; }
+        enum { dAPF1, dAPF2, vIIR, vCOMB1, vCOMB2, vCOMB3, vCOMB4, vWALL, vAPF1, vAPF2, mLSAME, mRSAME, mLCOMB1, mRCOMB1,
+               mLCOMB2, mRCOMB2, dLSAME, dRSAME, mLDIFF, mRDIFF, mLCOMB3, mRCOMB3, mLCOMB4, mRCOMB4, dLDIFF, dRDIFF,
+               mLAPF1, mRAPF1, mLAPF2, mRAPF2, vLIN, vRIN };
+        float lin = c(r[vLIN]) * inl, rin = c(r[vRIN]) * inr;
+        float iir = c(r[vIIR]), wall = c(r[vWALL]);
+        float ls = (lin + at4(r[dLSAME]) * wall - at4(r[mLSAME], 1)) * iir + at4(r[mLSAME], 1);
+        float rs = (rin + at4(r[dRSAME]) * wall - at4(r[mRSAME], 1)) * iir + at4(r[mRSAME], 1);
+        float ld = (lin + at4(r[dRDIFF]) * wall - at4(r[mLDIFF], 1)) * iir + at4(r[mLDIFF], 1);
+        float rd = (rin + at4(r[dLDIFF]) * wall - at4(r[mRDIFF], 1)) * iir + at4(r[mRDIFF], 1);
+        at4(r[mLSAME]) = sat(ls); at4(r[mRSAME]) = sat(rs); at4(r[mLDIFF]) = sat(ld); at4(r[mRDIFF]) = sat(rd);
+        float lo = c(r[vCOMB1]) * at4(r[mLCOMB1]) + c(r[vCOMB2]) * at4(r[mLCOMB2]) + c(r[vCOMB3]) * at4(r[mLCOMB3]) + c(r[vCOMB4]) * at4(r[mLCOMB4]);
+        float ro = c(r[vCOMB1]) * at4(r[mRCOMB1]) + c(r[vCOMB2]) * at4(r[mRCOMB2]) + c(r[vCOMB3]) * at4(r[mRCOMB3]) + c(r[vCOMB4]) * at4(r[mRCOMB4]);
+        auto apf = [&](float x, int16_t m, int16_t d, float v) {
+            uint32_t off = ((uint32_t)(uint16_t)m * 4 + (uint32_t)buf.size() * 2 - (uint32_t)(uint16_t)d * 4) % (uint32_t)buf.size();
+            float old = at(off);
+            float y = x - v * old;
+            at4(m) = sat(y);
+            return y * v + old;
+        };
+        lo = apf(lo, r[mLAPF1], r[dAPF1], c(r[vAPF1])); ro = apf(ro, r[mRAPF1], r[dAPF1], c(r[vAPF1]));
+        lo = apf(lo, r[mLAPF2], r[dAPF2], c(r[vAPF2])); ro = apf(ro, r[mRAPF2], r[dAPF2], c(r[vAPF2]));
+        out_cur[0] = sat(lo); out_cur[1] = sat(ro);
+        pos = (pos + 1) % (uint32_t)buf.size();
+    }
+    // Half-band low-pass (31-tap windowed sinc, cutoff a quarter of the output rate) on the
+    // way to and from the half rate, as the SPU2 band-limits its reverb.
+    static constexpr int NT = 31;
+    float hin[2][NT] = {}, hout[2][NT] = {};
+    int hi = 0, ho = 0;
+    static const float* taps() {
+        static float h[NT];
+        static bool init = false;
+        if (!init) {
+            double sum = 0;
+            for (int k = 0; k < NT; k++) {
+                double n = k - (NT - 1) / 2.0, x = 3.14159265358979 * n / 2.0;
+                double sinc = n == 0 ? 1.0 : std::sin(x) / x;
+                double w = 0.42 - 0.5 * std::cos(2 * 3.14159265358979 * k / (NT - 1)) + 0.08 * std::cos(4 * 3.14159265358979 * k / (NT - 1));
+                h[k] = (float)(sinc * w); sum += h[k];
+            }
+            for (float& x : h) x = (float)(x / sum);
+            init = true;
+        }
+        return h;
+    }
+    // Adds the wet signal for one output sample (input: the reverb sends of that sample).
+    void sample(float il, float ir, float& ol, float& orr) {
+        const float* h = taps();
+        hin[0][hi] = il; hin[1][hi] = ir;
+        hi = (hi + 1) % NT;
+        if (++phase == 2) {   // decimate: filtered input -> one half-rate step
+            phase = 0;
+            float in[2] = {};
+            for (int k = 0; k < NT; k++) { int j = (hi + k) % NT; in[0] += hin[0][j] * h[k]; in[1] += hin[1][j] * h[k]; }
+            tick(in[0], in[1]);
+            hout[0][ho] = out_cur[0]; hout[1][ho] = out_cur[1];
+            ho = (ho + 1) % NT;
+        }
+        // interpolate: the half-rate outputs as a zero-stuffed stream through the same filter (x2)
+        float y[2] = {};
+        for (int k = 0; k < NT; k++) {
+            int lag = NT - 1 - k;              // samples back at the full rate
+            if (lag < phase || ((lag - phase) & 1)) continue;   // (only the non-zero, half-rate samples)
+            int m = (lag - phase) / 2;         // half-rate samples back
+            if (m >= NT) continue;
+            int j = ((ho - 1 - m) % NT + NT) % NT;
+            y[0] += hout[0][j] * h[k]; y[1] += hout[1][j] * h[k];
+        }
+        ol += y[0] * 2.0f * evol;
+        orr += y[1] * 2.0f * evol;
+    }
+};
+
 struct SoundDriver {
     // Shared with the emulation thread.
     std::mutex mtx;
@@ -470,6 +574,33 @@ struct SoundDriver {
     bool builtin_tried = false;
     std::vector<int16_t> mtaf_table;    // the driver's MTAF ADPCM table: 32 x 16 x {delta, next row x 16}
     std::vector<int8_t> mtaf_gain;      // its per-category / mode track gains (16 x 16)
+    std::vector<int8_t> duck_table;     // the driver's ducking levels: [mode * 8 + category] (0-127)
+    std::vector<int16_t> key_pitch;     // its per-key pitch offsets (16, 1/128 semitone; key & 15, class != 0)
+    std::vector<int16_t> rev_presets;   // libsd's reverb presets: 10 modes x 32 registers
+    std::vector<uint32_t> rev_sizes;    // and their work-area sizes (8-byte units)
+    // Reverb state (audio thread). The driver's mode (command 0x06 -> its 0x51: 10 = libsd's
+    // studio C with only CC91 channels sending), the mode sdlib last applied (it reconfigures
+    // and clears the buffer when it changes; libsd rejects modes >= 10 and keeps the old
+    // registers), and the EVOL ramp (to depth << 8, 7/8 of the way left per 10 ms).
+    // Ducking (EE command 0x04 0x0C-0x12 -> the driver's mode; 0x0C / 0x0D also start a
+    // 501 ms crossfade): every effect's volume x table[mode][its category] / 128, the
+    // category being header bits 17-19. Times on the output clock, in ms.
+    int duck_mode = 0;
+    uint32_t rng = 0x2545F491u;   // (the random extra distance)
+    double clock_ms = 0, duck_t0 = 0, duck_t1 = 0;
+    // The global effects fade (command 0x54: level bits 0-6, time bits 7-13 x 100 ms), for
+    // effects without header flag bit 3; 0-0x3FFF.
+    double fade_t0 = 0, fade_t1 = 0;
+    int fade_from = 0x3FFF, fade_to = 0x3FFF;
+    float fade_level() const {
+        if (clock_ms >= fade_t1 || fade_t1 <= fade_t0) return fade_to / 16383.0f;
+        return (float)(fade_from + (fade_to - fade_from) * (clock_ms - fade_t0) / (fade_t1 - fade_t0)) / 16383.0f;
+    }
+    int duck_level(Seq& q);
+    Reverb rev;
+    int rev_drv_mode = 0, rev_sdlib_mode = -1, rev_pend_mode = -1, rev_pend_depth = 0;
+    float rev_target = 0, rev_delta = 0, rev_tick = 0;
+    void reverb_set(int mode, int depth);
     void load_builtins(Iso& iso);
 
     // Output.
@@ -480,6 +611,7 @@ struct SoundDriver {
     std::FILE* wav = nullptr;
     uint64_t wav_frames = 0;
     std::vector<float> scratch;
+    std::vector<float> wet;   // the reverb sends of the buffer being rendered
 
     // VAG streams (their own lock: commands and status come from the emulation thread).
     Stream streams[2];
@@ -511,6 +643,42 @@ static int bank_slot(uint32_t type) {
     if (t >= 0 && t < 4) return t;
     if (t < 0 && t >= -4) return t + 6;
     return 0;
+}
+
+// sdlib's effect setting (export 14) for both cores: a new mode reconfigures (buffer
+// cleared, EVOL ramping up from 0); the same mode only ramps EVOL to the new depth.
+void SoundDriver::reverb_set(int mode, int depth) {
+    if (rev_presets.empty()) { rev_pend_mode = mode; rev_pend_depth = depth; return; }   // (before the first bank: the tables come with it)
+    float target = (float)((int8_t)(depth & 0xFF) * 256) / 32768.0f;
+    if (mode != rev_sdlib_mode) {
+        rev_sdlib_mode = mode;
+        if (mode >= 0 && mode < 10 && !rev_presets.empty()) {
+            std::memcpy(rev.r, &rev_presets[mode * 32], 64);
+            size_t n = (size_t)rev_sizes[mode] * 4;
+            rev.buf.assign(std::max<size_t>(n, 64), 0.0f);
+            rev.pos = 0;
+            rev.on = mode != 0;
+        }
+        rev.clear();
+        rev.evol = 0;
+        rev_target = target;
+        rev_delta = target;
+    } else if (target != rev_target) {
+        rev_delta = target - rev.evol;
+        rev_target = target;
+    }
+}
+
+// The driver's per-sequence ducking level (FUN at 0xA36C): a mode change starts from the
+// level it had; inside the crossfade window it moves linearly to the new mode's level.
+int SoundDriver::duck_level(Seq& q) {
+    if (duck_table.empty()) return 127;
+    int target = duck_table[(duck_mode & 7) * 8 + (q.category & 7)];
+    if (q.duck_mode != duck_mode) { q.duck_mode = duck_mode; q.duck_from = q.duck_cur; }
+    if (clock_ms < duck_t1 && duck_t0 < duck_t1)
+        q.duck_cur = q.duck_from + (int)((target - q.duck_from) * (clock_ms - duck_t0) / (duck_t1 - duck_t0));
+    else q.duck_cur = target;
+    return q.duck_cur;
 }
 
 void SoundDriver::rebuild() {
@@ -546,6 +714,7 @@ void SoundDriver::apply(Cmd& c) {
                 banks.erase(std::remove_if(banks.begin(), banks.end(), [&](const std::shared_ptr<Bank>& b) { return b->type == nb->type; }),
                             banks.end());
                 banks.push_back(nb);
+                if (rev_pend_mode >= 0 && !rev_presets.empty()) { int pm = rev_pend_mode; rev_pend_mode = -1; reverb_set(pm, rev_pend_depth); }
                 int sl = bank_slot(nb->type);
                 slot_bank[sl] = nb;
                 for (uint32_t i = 0; i < nb->insts.size(); i++)
@@ -554,6 +723,36 @@ void SoundDriver::apply(Cmd& c) {
             rebuild();
             break;
         case 1: start_se(c); break;
+        case 10: {  // the global effects fade
+            fade_from = (int)(fade_level() * 16383.0f + 0.5f);
+            int v = (int)(c.a & 0x7F);
+            fade_to = v ? (v << 7 | 0x7F) : 0;
+            fade_t0 = clock_ms;
+            fade_t1 = clock_ms + ((c.a >> 7) & 0x7F) * 100.0 + 1;
+            break;
+        }
+        case 9: {   // (savestate) reverb and ducking modes
+            int drv = (int)(c.a & 0xFF), sd = (int8_t)((c.a >> 8) & 0xFF), depth = (int)((c.a >> 16) & 0xFF);
+            rev_drv_mode = drv;
+            duck_mode = (int)(c.a >> 24) & 7;
+            rev_sdlib_mode = -1;
+            if (sd >= 10) reverb_set(drv == 10 ? 4 : drv, depth);   // (libsd kept the previous mode's registers)
+            if (sd >= 0) reverb_set(sd, depth);
+            break;
+        }
+        case 8: {   // ducking mode (EE command 0x04 0x0C-0x12)
+            static const int modes[7] = {4, 0, 0, 1, 2, 3, 4};
+            uint32_t sub = c.a;
+            if (sub >= 0x0C && sub <= 0x12) duck_mode = modes[sub - 0x0C];
+            if (sub == 0x0C || sub == 0x0D) { duck_t0 = clock_ms; duck_t1 = clock_ms + 501; }
+            break;
+        }
+        case 7: {   // the driver's 0x51 (EE command 0x06): mode (10 -> libsd's 4) and depth
+            int m = (int)(c.a & 0x7F), depth = (int)((c.a >> 7) & 0x7F);
+            rev_drv_mode = m & 15;
+            reverb_set(rev_drv_mode == 10 ? 4 : m, depth);
+            break;
+        }
         case 2:   // (state load: the banks are loaded again after this, from a clean registry)
             for (auto& s : seqs) s = Seq{};
             for (auto& v : voices) v = Voice{};
@@ -576,7 +775,12 @@ void SoundDriver::apply(Cmd& c) {
             break;
         }
         case 5:
-            for (auto& s : seqs) if (matches(s, c)) { s.dist = distance_of(c.a); s.trim = trim_of(c.a); s.angle = angle_of(c.a); }
+            for (auto& s : seqs)
+                if (matches(s, c) && !(s.flags & 2)) {   // (header flag 2: no updates; 8 keeps the distance, 16 the direction)
+                    if (!(s.flags & 8)) s.dist = distance_of(c.a);
+                    if (!(s.flags & 16)) s.angle = angle_of(c.a);
+                    s.trim = trim_of(c.a);
+                }
             break;
     }
 }
@@ -619,11 +823,28 @@ void SoundDriver::start_se(const Cmd& c) {
     s.cls = cls;
     s.prio = prio;
     s.order = ++seq_order;
-    s.dist = distance_of(c.a);
-    s.angle = angle_of(c.a);
+    {   // Header flags: bit 3 = no distance (2D), bit 4 = no direction, bits 12-15 = a random
+        // extra distance at start (the driver: rnd % n * (127 - distance) * 14 / 127).
+        uint32_t fl = u32(h + 12);
+        if (!(fl & 8)) {
+            s.dist = distance_of(c.a);
+            int n = (int)((fl >> 12) & 15);
+            if (n && s.dist < 0x71) {
+                rng = rng * 1103515245u + 12345u;
+                s.extra_dist = (int)(((int)((rng >> 16) % (uint32_t)n) * (0x7F - s.dist) * 14) / 0x7F) & 0x7F;
+            }
+        }
+        if (!(fl & 16)) s.angle = angle_of(c.a);
+    }
     s.trim = trim_of(c.a);
     s.hdr_trim = (int8_t)(h[7] << 1) >> 1;
     s.hdr_prog = (int16_t)(h[4] | h[5] << 8);
+    s.hdr3 = h[3];
+    // An effect of a class other than 0 starts with a pitch offset picked by its key's low
+    // 4 bits (the driver's table: small detunings, so repeated effects vary).
+    if (h[0] != 0 && key_pitch.size() == 16) s.shift = key_pitch[c.key & 15] / 128.0;
+    s.category = (h[14] >> 1) & 7;
+    s.flags = u32(h + 12);
     const auto& d = bank->d;
     uint32_t m = (uint32_t)(h - d.data()) + 16;
     uint16_t ntrk = be16(&d[m + 10]);
@@ -718,6 +939,13 @@ void SoundDriver::seq_event(int si, Seq& s, Track& t) {
             case 0xB0:
                 switch (a) {
                     case 1: c.vib_depth = (int8_t)b; break;
+                    case 91:   // reverb send; a higher value also sets the reverb depth (sdlib, both cores)
+                        if (b == 0) c.rev = 0;
+                        else if (b > c.rev) {
+                            c.rev = (uint8_t)b;
+                            if (!(s.hdr3 & 1)) reverb_set(rev_drv_mode, b);
+                        }
+                        break;
                     case 5: c.porta_time = (int8_t)b; break;
                     case 21: c.vib_rate = (uint8_t)b; break;
                     case 26: c.vib_delay = (uint8_t)b; break;
@@ -823,6 +1051,9 @@ void SoundDriver::note_on(int si, Seq& s, int ch, int key, int vel) {
     v.porta_count = c.porta_time;
     c.last_key = (int8_t)key;
     v.vib_delay = c.vib_delay;
+    // Reverb send (the driver's note-on): effects with header byte 3 bit 0 send all their
+    // voices, except in mode 10; the others only channels with a CC91 value.
+    v.rev = (s.hdr3 & 1) ? rev_drv_mode != 10 : c.rev >= 1;
     // (IWAV bytes 12-15 are 00 7F 7F 00 in some banks and all zero in others: not a volume)
     v.vel = vel;
     adsr = (adsr & c.adsr_keep) | c.adsr_set;
@@ -894,6 +1125,7 @@ void SoundDriver::render(float* out, int frames) {
         for (auto& c : cmds) apply(c);
     }
     std::memset(out, 0, sizeof(float) * 2 * (size_t)frames);
+    wet.assign((size_t)frames * 2, 0.0f);
     for (int done = 0; done < frames;) {
         int n = std::min(64, frames - done);
         // Sequencers: events due by the end of this slice.
@@ -926,14 +1158,17 @@ void SoundDriver::render(float* out, int frames) {
             // (and the patch's), less the distance; then the trim curve and the pan curve.
             int v7 = (int)((int64_t)v.vel * c.vol * c.expr * (int)(sq.vol * 127.0f + 0.5f) >> 21);
             v7 = v7 * v.patch_vol / 127;
-            v7 = v7 * (127 - std::min(127, sq.dist)) / 127;
+            v7 = v7 * (127 - std::min(127, sq.dist + sq.extra_dist)) / 127;
             int t = sq.trim + sq.hdr_trim;
             t = std::clamp(t < 0 ? t * 2 : t * 4, -128, 255);
             float level = (float)(std::max(0.0, trimmed(v7, t)) / 16383.0);
+            level *= duck_level(seqs[v.seq]) / 128.0f;   // (ducking, after the curve as the driver)
+            if (!(sq.flags & 8)) level *= fade_level();
             float pl, pr;
             pan_levels((sq.angle + c.pan + v.pan_offset) * 16, pl, pr);
             float l = level * pl, r = level * pr;
             float* o = out + (size_t)done * 2;
+            float* w = wet.data() + (size_t)done * 2;
             for (int i = 0; i < n; i++) {
                 v.env.step();
                 float s;
@@ -951,12 +1186,24 @@ void SoundDriver::render(float* out, int frames) {
                 }
                 o[i * 2] += s * l;
                 o[i * 2 + 1] += s * r;
+                if (v.rev) { w[i * 2] += s * l; w[i * 2 + 1] += s * r; }
                 if (v.finished || v.env.phase == 4) { v.on = false; v.bank.reset(); break; }
             }
         }
         done += n;
     }
+    clock_ms += frames * 1000.0 / rate;
     render_streams(out, frames);
+    // Reverb: the sends of this buffer through the unit; EVOL ramps every 10 ms (sdlib).
+    for (int i = 0; i < frames; i++) {
+        if (rev_delta != 0 && (rev_tick += 1.0f) >= rate / 100.0f) {
+            rev_tick = 0;
+            rev_delta *= 7.0f / 8.0f;
+            if (std::fabs(rev_delta) < 1.0f / 32768.0f) rev_delta = 0;
+            rev.evol = rev_target - rev_delta;
+        }
+        if (rev.on) rev.sample(wet[i * 2], wet[i * 2 + 1], out[i * 2], out[i * 2 + 1]);
+    }
     {   // the running-effects table the driver reports (status + 0x8C): {ID | key << 13, serial}, 0x1FFF free
         uint32_t t[MAX_SEQS * 2];
         for (int i = 0; i < MAX_SEQS; i++) {
@@ -1195,6 +1442,21 @@ void SoundDriver::load_builtins(Iso& iso) {
         std::vector<uint8_t> m = dec(size);
         if (soff >= m.size()) continue;
         std::string name((const char*)&m[soff], strnlen((const char*)&m[soff], m.size() - soff));
+        if (name.find("libsd") != std::string::npos && m.size() >= 0x60 && rev_presets.empty()) {
+            // libsd's reverb presets: per mode {u32, 32 registers} from image 0x4DE0, the
+            // work-area sizes (u32, 8-byte units) at 0x4DB8 (checked: room = 007D 005B ...).
+            uint32_t ph = u32(&m[0x1C]);
+            if (ph + 64 <= m.size()) {
+                uint32_t sg = u32(&m[ph + 32 + 4]);
+                if ((size_t)sg + 0x4DE0 + 10 * 0x44 <= m.size() && m[sg + 0x4DE0 + 0x44 + 4] == 0x7D && m[sg + 0x4DE0 + 0x44 + 6] == 0x5B) {
+                    rev_presets.resize(10 * 32);
+                    for (int md = 0; md < 10; md++) std::memcpy(&rev_presets[md * 32], &m[sg + 0x4DE0 + md * 0x44 + 4], 64);
+                    rev_sizes.resize(10);
+                    for (int md = 0; md < 10; md++) rev_sizes[md] = u32(&m[sg + 0x4DB8 + md * 4]);
+                }
+            }
+            continue;
+        }
         if (name.find("sddrv_mn") == std::string::npos || m.size() < 0x60) continue;
         uint32_t phoff = u32(&m[0x1C]);
         if (phoff + 64 > m.size()) return;
@@ -1207,6 +1469,15 @@ void SoundDriver::load_builtins(Iso& iso) {
         // The music decoder's tables: 0x800 bytes at 0x12560 (checked: row 0 starts 1/0, 5/0)
         // and the track gains, 0x100 bytes at 0x12460 (mode 0: 127 for every category).
         if ((size_t)seg + 0x12D60 <= m.size()) {
+            // The ducking table: 8 modes x 8 categories at 0x137E8 (checked: mode 0 all 127).
+            bool flat = true;
+            for (int k = 0; k < 8; k++) flat = flat && m[seg + 0x137E8 + k] == 127;
+            if (flat) duck_table.assign(m.begin() + seg + 0x137E8, m.begin() + seg + 0x137E8 + 64);
+            // The per-key pitch offsets: 16 x int16 at 0x28240 (checked: entry 0 = 0, 1 = -64).
+            if ((size_t)seg + 0x28260 <= m.size() && u32(&m[seg + 0x28240]) == 0xFFC00000u) {
+                key_pitch.resize(16);
+                std::memcpy(key_pitch.data(), &m[seg + 0x28240], 32);
+            }
             const uint8_t* t = &m[seg + 0x12560];
             if (u32(t) == 0x00000001u && u32(t + 4) == 0x00000005u) {
                 mtaf_table.resize(0x400);
@@ -1354,14 +1625,29 @@ void snd_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, uint32_t 
             if ((a & 0x7F) != 0) return;   // (per-group: the group of an effect isn't known yet)
             x.kind = 6;
             break;
+        case 0x06: x.kind = 7; break;   // reverb mode / depth (the driver's 0x51; in cmd bits 0-13)
+        case 0x07:                      // music gain mode (forwarded as 0xA1)
+            snd_music_command(s, 0xA1000000u | (cmd & 0x7F), 0, 0, {});
+            return;
         case 0x40: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E:
-        case 0x51: case 0x52: case 0x54:
+        case 0x51: case 0x52:
             return;                     // (driver settings / loads / queries)
+        case 0x54: x.kind = 10; break;  // global effects fade
+        case 0x04:                      // ducking mode (0x0C-0x12; the others: pause / stream modes, not yet)
+            if ((cmd & 0xFFFFFF) < 0x0C || (cmd & 0xFFFFFF) > 0x12) return;
+            x.kind = 8;
+            break;
+        case 0x08:                      // (the camera's yaw, for effects panned relative to it: none on this disc)
+            return;
+        case 0x09:                      // (the driver's 0x53 with mask 0: stop every effect)
+            if ((cmd & 0x7F) != 0) return;
+            x.kind = 6;
+            break;
         default: x.kind = 5; break;     // parameter update of running effects
     }
     x.id = cmd & 0xFFF;
     x.key = (cmd >> 12) & 0xFFF;
-    x.a = a;
+    x.a = x.kind == 7 ? (cmd & 0x3FFF) : x.kind == 8 ? (cmd & 0xFFFFFF) : a;
     x.c = c;
     std::lock_guard<std::mutex> l(s->mtx);
     s->pending.push_back(std::move(x));
@@ -1379,6 +1665,12 @@ void snd_stop_all(SoundDriver* s) {
     Cmd x;
     x.kind = 2;
     s->pending.push_back(std::move(x));
+    // The reverb as the game always sets it (06000A0A: mode 10, depth 20; the only value it
+    // sends); a newer savestate's stream block then restores the saved modes.
+    Cmd r;
+    r.kind = 7;
+    r.a = 0x0A0A;
+    s->pending.push_back(std::move(r));
 }
 
 void snd_stream_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, const std::vector<uint8_t>& data) {
@@ -1530,9 +1822,9 @@ void snd_music_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, con
         }
         case 0x89: m.preset((int)(cmd & 0x7F)); break;     // volume preset
         case 0xA6: m.preset_next = (int)(cmd & 0x3F); break;   // preset for the next start
-        case 0xA1: {   // mode (the lowest set bit of 0-6 + 1; 0 = none): picks the gain column
+        case 0xA1: {   // mode (the highest set bit of 0-6 + 1; 0 = none): picks the gain column
             int md = 0;
-            for (int k = 6; k >= 0; k--) if (cmd & (1u << k)) md = k + 1;
+            for (int k = 0; k <= 6; k++) if (cmd & (1u << k)) md = k + 1;   // (the highest set bit wins)
             m.mode = md;
             break;
         }
@@ -1625,9 +1917,12 @@ std::vector<uint8_t> snd_save_streams(SoundDriver* s) {
     if (!s) return v;
     std::lock_guard<std::mutex> l(s->smtx);
     Out o{v};
-    o.pod((uint32_t)1);   // (layout version)
+    o.pod((uint32_t)2);   // (layout version)
     music_io(o, s->music);
     for (auto& st : s->streams) stream_io(o, st);
+    // (2) reverb and ducking modes: the driver's mode, sdlib's, the depth, the ducking mode
+    o.pod((int32_t)s->rev_drv_mode); o.pod((int32_t)s->rev_sdlib_mode);
+    o.pod((int32_t)std::lround(s->rev_target * 128.0f)); o.pod((int32_t)s->duck_mode);
     return v;
 }
 
@@ -1638,10 +1933,19 @@ bool snd_load_streams(SoundDriver* s, const std::vector<uint8_t>& v) {
     In in{v.data(), v.size()};
     uint32_t ver = 0;
     in.pod(ver);
-    if (ver != 1) return false;
+    if (ver != 1 && ver != 2) return false;
     music_io(in, m);
     for (auto& x : st) stream_io(in, x);
+    int32_t rdrv = 0, rsd = -1, rdepth = 0, duck = 0;
+    if (ver >= 2) { in.pod(rdrv); in.pod(rsd); in.pod(rdepth); in.pod(duck); }
     if (!in.ok) return false;
+    if (ver >= 2) {   // (applied on the audio thread, like the commands)
+        Cmd c;
+        c.kind = 9;
+        c.a = (uint32_t)(rdrv & 0xFF) | (uint32_t)(rsd & 0xFF) << 8 | (uint32_t)(rdepth & 0xFF) << 16 | (uint32_t)(duck & 0xFF) << 24;
+        std::lock_guard<std::mutex> lm(s->mtx);
+        s->pending.push_back(std::move(c));
+    }
     std::lock_guard<std::mutex> l(s->smtx);
     s->music = std::move(m);
     for (int i = 0; i < 2; i++) s->streams[i] = std::move(st[i]);
@@ -1681,6 +1985,7 @@ std::string snd_report(const SoundDriver* s) {
                   (unsigned long long)s->se_missing.load(), (unsigned long long)s->inst_missing,
                   (unsigned long long)s->notes_dropped, s->peak_voices);
     std::string r = b;
+    r += s->rev_presets.empty() ? "; reverb presets not found" : "; reverb mode " + std::to_string(s->rev_sdlib_mode) + (s->rev.on ? " on" : " off");
     if (!s->live && !s->missing_ids.empty()) {
         r += "; missing IDs:";
         int n = 0;
