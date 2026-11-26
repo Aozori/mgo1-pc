@@ -25,8 +25,17 @@ public:
     PadInput input() const;
     // Optional: show frames another way (the Vulkan renderer presents from the GPU);
     // when it returns false the frame is drawn from `frame` as before.
-    using GpuPresent = std::function<bool(void* hwnd, int client_w, int client_h)>;
+    // `overlay` (when not null): the stats overlay, ow x oh pixels 0x00RRGGBB top-down, to be
+    // drawn at (OVERLAY_MARGIN, OVERLAY_MARGIN) of the client area.
+    using GpuPresent = std::function<bool(void* hwnd, int client_w, int client_h, const uint32_t* overlay, int ow, int oh)>;
     void set_gpu_present(GpuPresent p);
+    // Stats overlay (F9 toggles; --overlay starts with it on): the game's frames per
+    // second, emulation speed and the ping. The source is read about once a second.
+    struct Stats { uint64_t game_frames = 0; int ping_ms = -1; };
+    using StatsSource = std::function<Stats()>;
+    void set_stats_source(StatsSource s);
+    void set_overlay(bool on);
+    static constexpr int OVERLAY_MARGIN = 8;
     bool screenshot_requested();   // F12 pressed since the last call
     bool report_requested();       // F11 pressed since the last call (thread report)
     bool capture_requested();      // F10 pressed since the last call (graphics capture)

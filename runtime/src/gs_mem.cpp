@@ -961,7 +961,7 @@ bool write_png(const std::string& path, uint32_t w, uint32_t h, const std::vecto
 
 // The frame the display circuits show: read circuit 1 (or 2) through DISPFB/DISPLAY.
 // The displayed frame (DISPFB/DISPLAY of the enabled read circuit) as 0x00BBGGRR pixels.
-bool Gs::present_gpu(void* hwnd, int cw, int ch) const {
+bool Gs::present_gpu(void* hwnd, int cw, int ch, const uint32_t* overlay, int ow, int oh) const {
     if (gpu_mode != 1) return false;
     bool en1 = priv[0] & 1;   // (the same read circuit and area as display_frame)
     uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];
@@ -971,7 +971,7 @@ bool Gs::present_gpu(void* hwnd, int cw, int ch) const {
                         (uint32_t)(dispfb >> 43) & 0x7FF, std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640)),
                         std::max(1u, std::min(dh, 1024u))};
     gpu_drain();
-    return gs_gpu_present(*gpu, hwnd, disp, cw, ch);
+    return gs_gpu_present(*gpu, hwnd, disp, cw, ch, overlay, ow, oh);
 }
 
 void Gs::display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const {

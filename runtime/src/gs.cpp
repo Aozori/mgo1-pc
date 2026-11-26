@@ -33,6 +33,10 @@ void Gs::vblank() {
     if (gpu_mode == 2) gs_sync();   // (compare the two renderers every frame)
     csr ^= 1ull << 13;   // FIELD
     frames_displayed++;
+    {   // a new frame from the game = the displayed buffer changed (it double-buffers)
+        uint64_t fb = (priv[7] & 0x7FFFFFFFFull) ^ ((priv[9] & 0x7FFFFFFFFull) << 1);
+        if (fb != last_dispfb) { game_frames++; last_dispfb = fb; }
+    }
     if (shot_every && !shot_dir.empty() && frames_displayed % shot_every == 0) {
         char name[64];
         std::snprintf(name, sizeof name, "/frame_%06llu.png", (unsigned long long)frames_displayed);

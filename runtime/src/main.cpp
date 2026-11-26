@@ -9,6 +9,7 @@
 //   --capture-at N PATH  start a graphics capture (8 VBlanks) at VBlank N; replay with --replay PATH [PNG-DIR]
 //   --load-state PATH    start from a savestate (F5 in the window, or --save-state-at N PATH)
 //   --window         live window: frame display, keyboard/controller as pad 1, real-time pacing
+//   --overlay        start the window with the FPS / ping overlay on (F9 toggles it; also MGO_OVERLAY=1)
 //                    (no step limit unless --max-steps is given; closing the window ends the run)
 //   --trace          print every executed pc
 //   --trace-hw       print hardware register accesses
@@ -89,7 +90,7 @@ int main(int argc, char** argv) {
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     uint64_t max_vblanks = 0;   // 0 = no frame limit
-    bool max_steps_given = false, use_window = false, no_sound = false;
+    bool max_steps_given = false, use_window = false, no_sound = false, overlay = false;
     uint64_t capture_at = 0;     // --capture-at VBLANK: start a graphics capture there (headless)
     uint64_t save_state_at = 0;  // --save-state-at VBLANK PATH
     std::string save_state_path, load_state_path;
@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
         if (a == "--entry" && i + 1 < argc) entry = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
         else if (a == "--max-steps" && i + 1 < argc) { max_steps = std::strtoull(argv[++i], nullptr, 10); max_steps_given = true; }
         else if (a == "--window") use_window = true;
+        else if (a == "--overlay") overlay = true;
         else if (a == "--load-state" && i + 1 < argc) load_state_path = argv[++i];
         else if (a == "--save-state-at" && i + 2 < argc) { save_state_at = std::strtoull(argv[++i], nullptr, 10); save_state_path = argv[++i]; }
         else if (a == "--capture-at" && i + 2 < argc) { capture_at = std::strtoull(argv[++i], nullptr, 10); capture_path = argv[++i]; }
@@ -240,10 +242,13 @@ int main(int argc, char** argv) {
     if (use_window) {
         window.reset(new Window);
         if (!window->open("mgo1-run", 960, 720)) { std::fprintf(stderr, "cannot open the window\n"); return 1; }
-        if (gs.gpu_mode == 1) window->set_gpu_present([&gs](void* hwnd, int w, int h) { return gs.present_gpu(hwnd, w, h); });
+        if (gs.gpu_mode == 1) window->set_gpu_present([&gs](void* hwnd, int w, int h, const uint32_t* ov, int ow, int oh) { return gs.present_gpu(hwnd, w, h, ov, ow, oh); });
+        window->set_stats_source([&gs] { return Window::Stats{gs.game_frames, net_ping_ms()}; });
+        if (const char* v = std::getenv("MGO_OVERLAY")) overlay = overlay || (*v && *v != '0');
+        window->set_overlay(overlay);
         if (!max_steps_given) max_steps = UINT64_MAX;   // run until the window is closed
         std::printf("window: arrows = D-pad, I/J/K/L = triangle/square/cross/circle, Enter = START, Backspace = SELECT,\n"
-                    "        Q/E = L1/R1, 1/3 = L2/R2, Z/C = L3/R3, hold Tab = fast, F12 = screenshot (disc/shots/)\n");
+                    "        Q/E = L1/R1, 1/3 = L2/R2, Z/C = L3/R3, hold Tab = fast, F9 = FPS / ping overlay, F12 = screenshot (disc/shots/)\n");
     }
     uint64_t window_vblank = 0, window_shots = 0;
     const char* stop_reason = "step limit reached";
@@ -393,6 +398,7 @@ int main(int argc, char** argv) {
     for (auto& [ch, cnt] : kernel.dmac_delivered) std::printf(" %s:%llu", DMA_CHANNEL_NAME[ch], (unsigned long long)cnt);
     std::printf("\n");
     std::printf("kernel alarms: %llu fired, %zu pending\n", (unsigned long long)kernel.alarms_fired, kernel.alarms.size());
+    std::printf("game frames: %llu (display flips) in %llu VBlanks\n", (unsigned long long)gs.game_frames, (unsigned long long)gs.frames_displayed);
     std::printf("GS: %llu FINISH, %llu SIGNAL, %llu vertex kicks, %llu image qwords; CSR 0x%llX IMR 0x%llX; GIF tags/qwords PATH1 %llu/%llu PATH2 %llu/%llu PATH3 %llu/%llu\n",
                 (unsigned long long)gs.finish_events, (unsigned long long)gs.signal_events, (unsigned long long)gs.vertex_kicks,
                 (unsigned long long)gs.image_qwords, (unsigned long long)gs.csr, (unsigned long long)gs.imr,

@@ -21,8 +21,17 @@
 //
 // The emulation runs on one host thread, so a hook may never block for long:
 // sockets are non-blocking on the host and "blocking" calls wait a bounded time.
+// (Windows 10 1703 headers for SIO_TCP_INFO, the overlay's ping; on older Windows the
+// call just fails and the overlay shows no ping.)
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000003
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 
 #include <chrono>
 #include <cstdarg>
@@ -50,6 +59,7 @@ struct Sock {
     SOCKET s = INVALID_SOCKET;
     int type = 0;           // 1 stream, 2 datagram
     bool nonblocking = false;
+    uint64_t last_rx = 0;   // GetTickCount64 of its last received data (the overlay's ping picks the busiest TCP link)
 };
 
 struct NetState {
@@ -412,6 +422,7 @@ void install_net_hooks(Emu& e, Hle& h) {
             if (Hle::arg(e, 5)) e.mem.write32(Hle::arg(e, 5), 16);
         }
         g.received += (uint64_t)r;
+        if (r > 0) s->last_rx = GetTickCount64();
         Hle::ret(e, (uint32_t)r);
     };
     h.install(0x001BD9D8u, "recv", [do_recv](Emu& e) { do_recv(e, false); });      // (fd, buf, len, flags)
@@ -752,6 +763,21 @@ bool net_state_load(Reader& r) {
         g.socks[fd] = s;
     }
     return r.ok;
+}
+
+// The overlay's ping: Windows' smoothed round-trip time (SIO_TCP_INFO, Windows 10 1703+)
+// of the TCP connection that received data most recently (the lobby / game server),
+// in ms; -1 when none received anything in the last 30 s.
+int net_ping_ms() {
+    uint64_t now = GetTickCount64(), best = 0;
+    SOCKET pick = INVALID_SOCKET;
+    for (auto& [fd, s] : g.socks)
+        if (s.type == 1 && s.s != INVALID_SOCKET && s.last_rx > best && now - s.last_rx < 30000) { best = s.last_rx; pick = s.s; }
+    if (pick == INVALID_SOCKET) return -1;
+    DWORD ver = 0, got = 0;
+    TCP_INFO_v0 info{};
+    if (WSAIoctl(pick, SIO_TCP_INFO, &ver, sizeof ver, &info, sizeof info, &got, nullptr, nullptr) != 0 || got < sizeof info) return -1;
+    return (int)((info.RttUs + 500) / 1000);
 }
 
 void net_report() {

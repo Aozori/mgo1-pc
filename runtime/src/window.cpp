@@ -3,6 +3,7 @@
 //   Enter = START         Backspace or Right Shift = SELECT
 //   Q / E = L1 / R1       1 / 3 = L2 / R2        Z / C = L3 / R3
 //   Tab (hold) = run as fast as possible           F12 = screenshot   F11 = thread report   F10 = graphics capture   F5 = savestate
+//   F9 = FPS / ping overlay
 // Controllers: any connected XInput pad (Xbox layout: A cross, B circle, X square,
 // Y triangle, Back select, Start start, shoulders L1/R1, triggers L2/R2, sticks),
 // or else the first other game controller Windows knows (joystick API: generic
@@ -17,7 +18,9 @@
 // overrides controller entries.
 #include "window.h"
 
+#define NOMINMAX
 #include <windows.h>
+#include <algorithm>
 #include <mmsystem.h>
 
 #include <cctype>
@@ -246,6 +249,18 @@ struct Window::Impl {
     LARGE_INTEGER joy_scan_at{};      // (look for a controller again about once a second)
     Window::GpuPresent gpu_present;
     std::wstring title;
+    // Stats overlay: text drawn with GDI into a DIB section, redrawn when it changes.
+    bool overlay = false, overlay_dirty = true;
+    Window::StatsSource stats;
+    uint64_t game_frames_at_title = 0;
+    double game_fps = 0, speed = 0;
+    int ping_ms = -1, ov_font_h = 0;
+    HDC ov_dc = nullptr;
+    HBITMAP ov_bmp = nullptr;
+    HFONT ov_font = nullptr;
+    uint32_t* ov_bits = nullptr;
+    int ov_w = 0, ov_h = 0;
+    void draw_overlay(int client_h);
     bool read_xinput(PadInput& in);
     bool read_joystick(PadInput& in);
 
@@ -261,6 +276,7 @@ struct Window::Impl {
                     if (w == VK_F11 && !(l & (1 << 30))) self->report = true;
                     if (w == VK_F10 && !(l & (1 << 30))) self->capture = true;
                     if (w == VK_F5 && !(l & (1 << 30))) self->state = true;
+                    if (w == VK_F9 && !(l & (1 << 30))) { self->overlay = !self->overlay; self->overlay_dirty = true; }
                     if (w < 256) self->keys[w] = true;
                     if (w == VK_SHIFT) self->keys[(GetKeyState(VK_RSHIFT) & 0x8000) ? VK_RSHIFT : VK_LSHIFT] = true;
                     if (m == WM_SYSKEYDOWN && w != VK_F4) return 0;   // keep Alt from opening the menu
@@ -303,12 +319,76 @@ struct Window::Impl {
         if (vx > 0) { RECT a{0, 0, vx, ch}, b{vx + vw, 0, cw, ch}; FillRect(dc, &a, (HBRUSH)GetStockObject(BLACK_BRUSH)); FillRect(dc, &b, (HBRUSH)GetStockObject(BLACK_BRUSH)); }
         if (vy > 0) { RECT a{0, 0, cw, vy}, b{0, vy + vh, cw, ch}; FillRect(dc, &a, (HBRUSH)GetStockObject(BLACK_BRUSH)); FillRect(dc, &b, (HBRUSH)GetStockObject(BLACK_BRUSH)); }
         StretchDIBits(dc, vx, vy, vw, vh, 0, 0, (int)w, (int)h, bgr.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        if (overlay) {
+            draw_overlay(ch);
+            if (ov_dc) BitBlt(dc, Window::OVERLAY_MARGIN, Window::OVERLAY_MARGIN, ov_w, ov_h, ov_dc, 0, 0, SRCCOPY);
+        }
         ReleaseDC(hwnd, dc);
     }
 };
 
+// The overlay: two lines ("FPS 30  100%" = the game's frames per second and the emulation
+// speed; "Ping 42 ms") on a dark box, sized with the window (font = 1/44 of its height).
+void Window::Impl::draw_overlay(int client_h) {
+    int fh = std::max(13, client_h / 44);
+    if (fh != ov_font_h || !ov_dc) {
+        if (ov_bmp) DeleteObject(ov_bmp);
+        if (ov_font) DeleteObject(ov_font);
+        if (!ov_dc) ov_dc = CreateCompatibleDC(nullptr);
+        ov_font = CreateFontW(-fh, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              NONANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        SelectObject(ov_dc, ov_font);
+        SIZE sz{};
+        GetTextExtentPoint32W(ov_dc, L"FPS 60  100%", 12, &sz);
+        int pad = std::max(3, fh / 4);
+        ov_w = sz.cx + pad * 2;
+        ov_h = sz.cy * 2 + pad * 2;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = ov_w;
+        bi.bmiHeader.biHeight = -ov_h;   // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        ov_bmp = CreateDIBSection(ov_dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        ov_bits = (uint32_t*)bits;
+        if (!ov_bmp) { ov_w = ov_h = 0; return; }
+        SelectObject(ov_dc, ov_bmp);
+        ov_font_h = fh;
+        overlay_dirty = true;
+    }
+    if (!overlay_dirty) return;
+    overlay_dirty = false;
+    RECT all{0, 0, ov_w, ov_h};
+    HBRUSH bg = CreateSolidBrush(RGB(16, 16, 16));
+    FillRect(ov_dc, &all, bg);
+    DeleteObject(bg);
+    SetBkMode(ov_dc, TRANSPARENT);
+    SIZE sz{};
+    GetTextExtentPoint32W(ov_dc, L"P", 1, &sz);
+    int pad = std::max(3, fh / 4);
+    wchar_t line[64];
+    int n = _snwprintf(line, 64, L"FPS %2.0f", game_fps);
+    SetTextColor(ov_dc, RGB(235, 235, 235));
+    TextOutW(ov_dc, pad, pad, line, n);
+    n = _snwprintf(line, 64, L"%3.0f%%", speed);
+    SetTextColor(ov_dc, speed >= 97 ? RGB(150, 150, 150) : speed >= 85 ? RGB(240, 200, 60) : RGB(240, 80, 70));
+    TextOutW(ov_dc, pad + sz.cx * 8, pad, line, n);
+    if (ping_ms < 0) n = _snwprintf(line, 64, L"Ping  --");
+    else n = _snwprintf(line, 64, L"Ping %d ms", std::min(ping_ms, 9999));
+    SetTextColor(ov_dc, ping_ms < 0 ? RGB(150, 150, 150) : ping_ms < 80 ? RGB(110, 220, 110) : ping_ms < 150 ? RGB(240, 200, 60) : RGB(240, 80, 70));
+    TextOutW(ov_dc, pad, pad + sz.cy, line, n);
+    GdiFlush();   // (the Vulkan path reads the bits directly)
+}
+
 Window::Window() : impl(new Impl) {}
-Window::~Window() { if (impl->hwnd) DestroyWindow(impl->hwnd); }
+Window::~Window() {
+    if (impl->hwnd) DestroyWindow(impl->hwnd);
+    if (impl->ov_dc) DeleteDC(impl->ov_dc);
+    if (impl->ov_bmp) DeleteObject(impl->ov_bmp);
+    if (impl->ov_font) DeleteObject(impl->ov_font);
+}
 
 bool Window::open(const std::string& title, int client_w, int client_h) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -347,7 +427,9 @@ bool Window::vblank(const FrameSource& source) {
     if (since_present >= 1.0 / 62) {
         RECT rc{};
         GetClientRect(d.hwnd, &rc);
-        if (d.gpu_present && d.gpu_present(d.hwnd, rc.right - rc.left, rc.bottom - rc.top)) {
+        if (d.overlay) d.draw_overlay(rc.bottom - rc.top);
+        bool ov = d.overlay && d.ov_bits && d.ov_w > 0;
+        if (d.gpu_present && d.gpu_present(d.hwnd, rc.right - rc.left, rc.bottom - rc.top, ov ? d.ov_bits : nullptr, d.ov_w, d.ov_h)) {
             d.last_present = now;
         } else {
         static std::vector<uint32_t> frame;
@@ -374,6 +456,14 @@ bool Window::vblank(const FrameSource& source) {
         wchar_t buf[256];
         _snwprintf(buf, 256, L"%ls  -  %.0f VBlanks/s (%.0f%%)%ls", d.title.c_str(), fps, fps / 59.94 * 100.0, fast ? L"  [fast]" : L"");
         SetWindowTextW(d.hwnd, buf);
+        if (d.stats) {   // (the overlay's numbers, once a second)
+            Window::Stats st = d.stats();
+            d.game_fps = double(st.game_frames - std::min(st.game_frames, d.game_frames_at_title)) / since_title;
+            d.game_frames_at_title = st.game_frames;
+            d.ping_ms = st.ping_ms;
+        }
+        d.speed = fps / 59.94 * 100.0;
+        d.overlay_dirty = true;
         d.title_at = now;
         d.vblanks_at_title = d.vblanks;
     }
@@ -488,6 +578,8 @@ bool Window::Impl::read_joystick(PadInput& in) {
 }
 
 void Window::set_gpu_present(GpuPresent p) { impl->gpu_present = std::move(p); }
+void Window::set_stats_source(StatsSource s) { impl->stats = std::move(s); }
+void Window::set_overlay(bool on) { impl->overlay = on; impl->overlay_dirty = true; }
 
 PadInput Window::input() const {
     Impl& d = *impl;

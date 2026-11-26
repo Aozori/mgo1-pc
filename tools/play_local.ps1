@@ -6,6 +6,7 @@
 #
 # -Iso can be left out when the MGO_ISO environment variable holds the path.
 # -NoGame starts only the servers; -Extra passes more options to mgo1-run.
+# -Overlay starts the game with the FPS / ping overlay on (F9 toggles it in the window).
 # -Address lan (or an IPv4 address) makes mgops, STUN and the web stand-in listen on
 #   this PC's LAN address instead, so PCSX2 can join too (with the cheat file from
 #   tools\make_pnach.py). That address is reachable from your local network.
@@ -15,6 +16,7 @@
 param(
     [string]$Iso = $env:MGO_ISO,
     [switch]$NoGame,
+    [switch]$Overlay,
     [string]$Address = '127.0.0.1',
     [switch]$Stop,
     [string[]]$Extra = @()
@@ -119,5 +121,5 @@ if (-not (Test-Path -LiteralPath $Iso)) { throw "ISO not found: $Iso" }
 $exe = Join-Path $Root 'runtime\build\mgo1-run.exe'
 Push-Location $Root
 try {
-    & $exe 'disc\MGS3_N.unpacked.bin' --iso $Iso --quiet --window --resolve "*=$Address" --web-base "http://$Address/us/mgs3/" @Extra
+    & $exe 'disc\MGS3_N.unpacked.bin' --iso $Iso --quiet --window --resolve "*=$Address" --web-base "http://$Address/us/mgs3/" @(if ($Overlay) { '--overlay' }) @Extra
 } finally { Pop-Location }

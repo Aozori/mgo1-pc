@@ -45,7 +45,7 @@ namespace {
     X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR)      \
     X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkCreateSemaphore)          \
     X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateImageView)             \
-    X(vkCmdBlitImage) X(vkCmdClearColorImage)
+    X(vkCmdBlitImage) X(vkCmdClearColorImage) X(vkCmdCopyBufferToImage) X(vkDestroyBuffer) X(vkFreeMemory)
 
 #define DECL(f) PFN_##f f = nullptr;
 VK_GLOBAL_FNS(DECL)
@@ -135,10 +135,13 @@ struct GsGpu {
     VkPipeline disp_pipe = VK_NULL_HANDLE;
     VkDescriptorPool disp_pool = VK_NULL_HANDLE;
     VkDescriptorSet disp_set = VK_NULL_HANDLE;
-    struct PresentReq { uint32_t p[7]; uint32_t image; VkSemaphore wait, signal; };   // fbp fbw psm dbx dby w h
+    struct PresentReq { uint32_t p[7]; uint32_t image; VkSemaphore wait, signal; int ow = 0, oh = 0; };   // fbp fbw psm dbx dby w h; overlay size
+    Buffer ov_buf[RINGS];                    // per ring: the window's stats overlay, in the swapchain's pixel format
+    size_t ov_size[RINGS] = {};
+    VkFormat sc_format = VK_FORMAT_UNDEFINED;
     bool init_present(void* hwnd);
     bool make_swapchain(int cw, int ch);
-    bool present(void* hwnd, const uint32_t disp[7], int cw, int ch);
+    bool present(void* hwnd, const uint32_t disp[7], int cw, int ch, const uint32_t* ov, int ow, int oh);
     std::string name;
 
     // ---- work queued since the last submit ----
@@ -866,6 +869,15 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         bl.dstOffsets[0] = {vx, vy, 0};
         bl.dstOffsets[1] = {vx + vw, vy + vh, 1};
         vkCmdBlitImage(cmd, disp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        if (pr->ow > 0) {   // the stats overlay on top, at (8, 8)
+            img_barrier(sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, TR, VK_ACCESS_TRANSFER_WRITE_BIT, TR, VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkBufferImageCopy oc{};
+            oc.bufferRowLength = (uint32_t)pr->ow;
+            oc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            oc.imageOffset = {8, 8, 0};
+            oc.imageExtent = {(uint32_t)pr->ow, (uint32_t)pr->oh, 1};
+            vkCmdCopyBufferToImage(cmd, ov_buf[cur].buf, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &oc);
+        }
         img_barrier(sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, TR, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
     }
@@ -1031,6 +1043,7 @@ bool GsGpu::make_swapchain(int cw, int ch) {
     if (swapchain) vkDestroySwapchainKHR(dev, swapchain, nullptr);
     swapchain = sc;
     sc_extent = ext;
+    sc_format = fmt.format;
     uint32_t ni = 0;
     vkGetSwapchainImagesKHR(dev, swapchain, &ni, nullptr);
     sc_images.resize(ni);
@@ -1040,7 +1053,7 @@ bool GsGpu::make_swapchain(int cw, int ch) {
     return true;
 }
 
-bool GsGpu::present(void* hwnd, const uint32_t disp[7], int cw, int ch) {
+bool GsGpu::present(void* hwnd, const uint32_t disp[7], int cw, int ch, const uint32_t* ov, int ow, int oh) {
     if (present_failed) return false;
     if (!surface && !init_present(hwnd)) { present_failed = true; return false; }
     if (hwnd != sc_hwnd) return false;
@@ -1057,6 +1070,31 @@ bool GsGpu::present(void* hwnd, const uint32_t disp[7], int cw, int ch) {
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { sc_extent = {}; return true; }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return r == VK_TIMEOUT || r == VK_NOT_READY;
     pr.signal = sc_done[pr.image];
+    // The overlay, clipped to the window, into this ring's buffer (the ring is free: the
+    // previous submit waited for it). GDI's 0x00RRGGBB = B, G, R, 0 in memory.
+    const int src_w = ow;   // (the source's row length, before clipping)
+    ow = std::min(ow, (int)sc_extent.width - 8);
+    oh = std::min(oh, (int)sc_extent.height - 8);
+    if (ov && ow > 0 && oh > 0) {
+        size_t need = (size_t)ow * oh * 4;
+        Buffer& b = ov_buf[cur];
+        if (ov_size[cur] < need) {
+            if (b.buf) { vkDestroyBuffer(dev, b.buf, nullptr); vkFreeMemory(dev, b.mem, nullptr); b = Buffer{}; }
+            ov_size[cur] = 0;
+            if (make_buffer(b, need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)) ov_size[cur] = need;
+        }
+        if (ov_size[cur] >= need && b.map) {
+            bool rgba = sc_format == VK_FORMAT_R8G8B8A8_UNORM || sc_format == VK_FORMAT_R8G8B8A8_SRGB;
+            uint32_t* dst = (uint32_t*)b.map;
+            for (int y = 0; y < oh; y++)
+                for (int x = 0; x < ow; x++) {
+                    uint32_t c = ov[(size_t)y * src_w + x];
+                    dst[(size_t)y * ow + x] = 0xFF000000u | (rgba ? ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF) : c);
+                }
+            _mm_sfence();
+            pr.ow = ow; pr.oh = oh;
+        }
+    }
     stats.presents++;
     submit(nullptr, nullptr, 0, 512, &pr);
     return true;
@@ -1105,4 +1143,6 @@ void gs_gpu_take_counts(GsGpu& g, Gs& gs) {
 
 GsGpuStats gs_gpu_stats(const GsGpu& g) { return g.stats; }
 
-bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch) { return g.present(hwnd, disp, cw, ch); }
+bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch, const uint32_t* ov, int ow, int oh) {
+    return g.present(hwnd, disp, cw, ch, ov, ow, oh);
+}

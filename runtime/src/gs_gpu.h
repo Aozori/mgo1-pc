@@ -37,4 +37,5 @@ void gs_gpu_take_counts(GsGpu& g, Gs& gs);   // primitives / transfers counted o
 // Shows the displayed frame (disp: fbp, fbw, psm, dbx, dby, width, height) in the
 // window from GS memory on the GPU, after everything queued. False: not possible
 // (no surface support): draw it with the CPU instead.
-bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch);
+// overlay (optional): ow x oh pixels 0x00RRGGBB, copied onto the window's image at (8, 8).
+bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch, const uint32_t* overlay = nullptr, int ow = 0, int oh = 0);

@@ -199,7 +199,7 @@ struct Gs {
     void trx_data(const uint8_t* q);      // IMAGE qword from the GIF (staged, then queued)
     bool threaded = false;
     bool screenshot(const std::string& path) const;   // the displayed frame as PNG
-    bool present_gpu(void* hwnd, int cw, int ch) const;   // Vulkan mode: show the displayed frame from the GPU (false: use display_frame)
+    bool present_gpu(void* hwnd, int cw, int ch, const uint32_t* overlay = nullptr, int ow = 0, int oh = 0) const;   // Vulkan mode: show the displayed frame from the GPU (false: use display_frame)
     void display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;   // displayed frame, 0x00BBGGRR
     bool vram_png(const std::string& path) const;     // all of VRAM as a 1024x1024 CT32 PNG
     uint64_t local_copies = 0, trx_pixels = 0, pixels_drawn = 0, sprites_drawn = 0, triangles_drawn = 0;
@@ -249,6 +249,7 @@ struct Gs {
     // --- statistics ---
     uint64_t gif_tags[3]{}, gif_qwords[3]{}, image_qwords = 0, vertex_kicks = 0, finish_events = 0, signal_events = 0;
     uint64_t vif_unpack_qwords = 0, vif_mpg_bytes = 0, vif_direct_qwords = 0, vif_mscal = 0, frames_displayed = 0;
+    uint64_t game_frames = 0, last_dispfb = ~0ull;   // frames the game showed (display buffer flips; the overlay's FPS)
     std::array<uint64_t, 0x61> vif_cmds{};      // VIF command -> count (0x60: UNPACK)
     std::array<uint64_t, 0x64> gs_writes{};     // GS register -> count
     std::map<uint32_t, uint64_t> mscal_addrs;   // microprogram start (bytes) -> count
