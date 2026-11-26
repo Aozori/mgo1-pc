@@ -24,5 +24,10 @@ struct Vu0 {
 
 // interp.cpp dispatches these.
 void exec_cop2(Emu& e, uint32_t word, uint32_t pc);
+// The EE recompiler calls a plain macro-mode arithmetic operation (VADD, VMULbc, ...,
+// not the specials) straight through this: exactly what exec_cop2 does for that word.
+// nullptr for every other COP2 word.
+using Cop2Arith = void (*)(Vu0& v, uint32_t word);
+Cop2Arith cop2_arith_fn(uint32_t word);
 void exec_lqc2(Emu& e, uint32_t word, uint32_t pc);
 void exec_sqc2(Emu& e, uint32_t word, uint32_t pc);

@@ -1203,6 +1203,7 @@ uint32_t g_entry_k = 0;   // operation a compiled block is entered at
 uint8_t* g_ram = nullptr;   // EE RAM (inline loads / stores of plain RAM addresses)
 uint8_t* g_spr = nullptr;   // scratchpad (inline loads / stores at 0x70000000-0x70003FEF)
 float* g_vf = nullptr;      // VU0 vf registers (LQC2 / SQC2)
+Vu0* g_vu0 = nullptr;       // VU0 (macro arithmetic called from compiled code)
 
 template <int K>
 int mem_helper(Emu* ep, Cpu* cp, const Block* bp, uint32_t k) {
@@ -1610,6 +1611,30 @@ void* compile(Block& b) {
                 }
                 continue;
             }
+            case OP_COP2: {   // QMFC2 / QMTC2 as plain moves; macro arithmetic called directly
+                const uint32_t w = b.words[k];
+                const uint32_t rs2 = (w >> 21) & 31, rt2 = (w >> 16) & 31, rd2 = (w >> 11) & 31;
+                if (!(w & (1u << 25)) && rs2 == 0x01) {          // QMFC2 rt, vf[rd]
+                    if (rt2) {
+                        as.movri64(R8, (uint64_t)(g_vf + rd2 * 4));
+                        as.mov64(RCX, at(R8, 0)); as.mov64(G(rt2), RCX);
+                        as.mov64(RCX, at(R8, 8)); as.mov64(at(RBX, GPR + rt2 * 16 + 8), RCX);
+                    }
+                } else if (!(w & (1u << 25)) && rs2 == 0x05) {   // QMTC2 rt, vf[rd]
+                    if (rd2) {
+                        as.movri64(R8, (uint64_t)(g_vf + rd2 * 4));
+                        as.mov64(RCX, G(rt2)); as.mov64(at(R8, 0), RCX);
+                        as.mov64(RCX, at(RBX, GPR + rt2 * 16 + 8)); as.mov64(at(R8, 8), RCX);
+                    }
+                } else if (Cop2Arith fn = cop2_arith_fn(w)) {   // (callee-saved registers hold the block's state)
+                    as.movri64(RCX, (uint64_t)g_vu0);
+                    as.movri(RDX, w);
+                    as.call((const void*)fn);
+                } else {
+                    helper = true;
+                }
+                break;
+            }
             default: helper = true; break;
         }
         if (helper) {
@@ -1740,6 +1765,7 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
     g_ram = m.ram.data();
     g_spr = m.spr;
     g_vf = &e.vu0.vf[0][0];
+    g_vu0 = &e.vu0;
     while (!e.halted && e.steps < target) {
         const uint64_t s0 = e.steps;
         const uint64_t ep = e.dev ? e.dev->irq_epoch : 0;

@@ -373,6 +373,12 @@ Gs::DrawCtx Gs::draw_ctx() const {
     d.ofx16 = (int)(of & 0xFFFF); d.ofy16 = (int)((of >> 32) & 0xFFFF);
     d.gouraud = (prim & 0x08) != 0;
     d.twf = (float)d.tw; d.thf = (float)d.th;
+    // An alpha test that never passes (ATST NEVER) writes Z only when AFAIL is ZB_ONLY:
+    // otherwise no pixel writes Z, whatever ZBUF.ZMSK says. Clearing zwrite draws the same
+    // and keeps the hazard tracking from seeing Z writes that never happen (the thermal
+    // goggles' 8-bit pass reads the Z buffer with such sprites: each one seemed to read
+    // what the one before wrote, ~1,800 GPU segments a frame).
+    if (d.ate && d.atst == 0 && d.afail != 2) d.zwrite = false;
     return d;
 }
 

@@ -316,6 +316,43 @@ void Vu0::ctrl_write(int reg, uint32_t value) {
     }
 }
 
+namespace {
+template <Src S, Fn F> void arith_word(Vu0& v, uint32_t w) { Op o{w}; arith<S, F, false>(v, o); }
+}  // namespace
+
+Cop2Arith cop2_arith_fn(uint32_t w) {
+    if (!(w & (1u << 25))) return nullptr;
+    switch (w & 63) {   // (the same table as exec_cop2's)
+        case 0x00: case 0x01: case 0x02: case 0x03: return arith_word<Src::Bc, Fn::Add>;
+        case 0x04: case 0x05: case 0x06: case 0x07: return arith_word<Src::Bc, Fn::Sub>;
+        case 0x08: case 0x09: case 0x0A: case 0x0B: return arith_word<Src::Bc, Fn::Madd>;
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: return arith_word<Src::Bc, Fn::Msub>;
+        case 0x10: case 0x11: case 0x12: case 0x13: return arith_word<Src::Bc, Fn::Max>;
+        case 0x14: case 0x15: case 0x16: case 0x17: return arith_word<Src::Bc, Fn::Min>;
+        case 0x18: case 0x19: case 0x1A: case 0x1B: return arith_word<Src::Bc, Fn::Mul>;
+        case 0x1C: return arith_word<Src::Q, Fn::Mul>;
+        case 0x1D: return arith_word<Src::I, Fn::Max>;
+        case 0x1E: return arith_word<Src::I, Fn::Mul>;
+        case 0x1F: return arith_word<Src::I, Fn::Min>;
+        case 0x20: return arith_word<Src::Q, Fn::Add>;
+        case 0x21: return arith_word<Src::Q, Fn::Madd>;
+        case 0x22: return arith_word<Src::I, Fn::Add>;
+        case 0x23: return arith_word<Src::I, Fn::Madd>;
+        case 0x24: return arith_word<Src::Q, Fn::Sub>;
+        case 0x25: return arith_word<Src::Q, Fn::Msub>;
+        case 0x26: return arith_word<Src::I, Fn::Sub>;
+        case 0x27: return arith_word<Src::I, Fn::Msub>;
+        case 0x28: return arith_word<Src::Ft, Fn::Add>;
+        case 0x29: return arith_word<Src::Ft, Fn::Madd>;
+        case 0x2A: return arith_word<Src::Ft, Fn::Mul>;
+        case 0x2B: return arith_word<Src::Ft, Fn::Max>;
+        case 0x2C: return arith_word<Src::Ft, Fn::Sub>;
+        case 0x2D: return arith_word<Src::Ft, Fn::Msub>;
+        case 0x2F: return arith_word<Src::Ft, Fn::Min>;
+        default: return nullptr;
+    }
+}
+
 void exec_cop2(Emu& e, uint32_t w, uint32_t pc) {
     Cpu& c = e.cpu;
     Vu0& v = e.vu0;
