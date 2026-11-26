@@ -98,32 +98,29 @@ void div_flags(Vu0& v, bool invalid, bool div0) {
 enum class Src { Ft, Bc, Q, I };
 enum class Fn { Add, Sub, Madd, Msub, Mul, Max, Min };
 
-// The common arithmetic shape: result = f(fs, b[, acc]) -> fd or ACC.
-void arith(Vu0& v, const Op& o, Src src, Fn fn, bool to_acc) {
-    float b[4];
-    for (int k = 0; k < 4; k++) {
-        switch (src) {
-            case Src::Ft: b[k] = v.vf[o.ft()][k]; break;
-            case Src::Bc: b[k] = v.vf[o.ft()][o.bc()]; break;
-            case Src::Q: b[k] = v.q; break;
-            case Src::I: b[k] = v.i; break;
-        }
-    }
-    const float* a = v.vf[o.fs()];
-    float r[4];
-    for (int k = 0; k < 4; k++) {
-        switch (fn) {
-            case Fn::Add: r[k] = a[k] + b[k]; break;
-            case Fn::Sub: r[k] = a[k] - b[k]; break;
-            case Fn::Madd: r[k] = v.acc[k] + a[k] * b[k]; break;
-            case Fn::Msub: r[k] = v.acc[k] - a[k] * b[k]; break;
-            case Fn::Mul: r[k] = a[k] * b[k]; break;
-            case Fn::Max: r[k] = a[k] > b[k] ? a[k] : b[k]; break;
-            case Fn::Min: r[k] = a[k] < b[k] ? a[k] : b[k]; break;
-        }
-    }
-    if (fn != Fn::Max && fn != Fn::Min) fmac_flags(v, o, r);   // MAX/MINI leave the flags alone
-    if (to_acc) write_acc(v, o, r);
+// The common arithmetic shape: result = f(fs, b[, acc]) -> fd or ACC. One instance per
+// operand source / operation / destination, four lanes at once (the same IEEE results as
+// lane by lane: separate multiply and add, MAXPS / MINPS are exactly a > b ? a : b and
+// a < b ? a : b).
+template <Src S, Fn F, bool ACC> void arith(Vu0& v, const Op& o) {
+    __m128 b;
+    if constexpr (S == Src::Ft) b = _mm_loadu_ps(v.vf[o.ft()]);
+    else if constexpr (S == Src::Bc) b = _mm_set1_ps(v.vf[o.ft()][o.bc()]);
+    else if constexpr (S == Src::Q) b = _mm_set1_ps(v.q);
+    else b = _mm_set1_ps(v.i);
+    const __m128 a = _mm_loadu_ps(v.vf[o.fs()]);
+    __m128 x;
+    if constexpr (F == Fn::Add) x = _mm_add_ps(a, b);
+    else if constexpr (F == Fn::Sub) x = _mm_sub_ps(a, b);
+    else if constexpr (F == Fn::Madd) x = _mm_add_ps(_mm_loadu_ps(v.acc), _mm_mul_ps(a, b));
+    else if constexpr (F == Fn::Msub) x = _mm_sub_ps(_mm_loadu_ps(v.acc), _mm_mul_ps(a, b));
+    else if constexpr (F == Fn::Mul) x = _mm_mul_ps(a, b);
+    else if constexpr (F == Fn::Max) x = _mm_max_ps(a, b);
+    else x = _mm_min_ps(a, b);
+    alignas(16) float r[4];
+    _mm_store_ps(r, x);
+    if constexpr (F != Fn::Max && F != Fn::Min) fmac_flags(v, o, r);   // MAX/MINI leave the flags alone
+    if constexpr (ACC) write_acc(v, o, r);
     else write_vf(v, o.fd(), o, r);
 }
 
@@ -155,10 +152,10 @@ float safe_div(float a, float b) {
 void exec_special2(Emu& e, Vu0& v, const Op& o, uint32_t pc) {
     uint32_t op2 = (((o.w >> 6) & 0x1F) << 2) | (o.w & 3);
     switch (op2) {
-        case 0x00: case 0x01: case 0x02: case 0x03: arith(v, o, Src::Bc, Fn::Add, true); return;   // VADDAbc
-        case 0x04: case 0x05: case 0x06: case 0x07: arith(v, o, Src::Bc, Fn::Sub, true); return;   // VSUBAbc
-        case 0x08: case 0x09: case 0x0A: case 0x0B: arith(v, o, Src::Bc, Fn::Madd, true); return;  // VMADDAbc
-        case 0x0C: case 0x0D: case 0x0E: case 0x0F: arith(v, o, Src::Bc, Fn::Msub, true); return;  // VMSUBAbc
+        case 0x00: case 0x01: case 0x02: case 0x03: arith<Src::Bc, Fn::Add, true>(v, o); return;   // VADDAbc
+        case 0x04: case 0x05: case 0x06: case 0x07: arith<Src::Bc, Fn::Sub, true>(v, o); return;   // VSUBAbc
+        case 0x08: case 0x09: case 0x0A: case 0x0B: arith<Src::Bc, Fn::Madd, true>(v, o); return;  // VMADDAbc
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: arith<Src::Bc, Fn::Msub, true>(v, o); return;  // VMSUBAbc
         case 0x10: itof(v, o, 0); return;
         case 0x11: itof(v, o, 4); return;
         case 0x12: itof(v, o, 12); return;
@@ -167,15 +164,15 @@ void exec_special2(Emu& e, Vu0& v, const Op& o, uint32_t pc) {
         case 0x15: ftoi(v, o, 4); return;
         case 0x16: ftoi(v, o, 12); return;
         case 0x17: ftoi(v, o, 15); return;
-        case 0x18: case 0x19: case 0x1A: case 0x1B: arith(v, o, Src::Bc, Fn::Mul, true); return;   // VMULAbc
-        case 0x1C: arith(v, o, Src::Q, Fn::Mul, true); return;    // VMULAq
+        case 0x18: case 0x19: case 0x1A: case 0x1B: arith<Src::Bc, Fn::Mul, true>(v, o); return;   // VMULAbc
+        case 0x1C: arith<Src::Q, Fn::Mul, true>(v, o); return;    // VMULAq
         case 0x1D: {  // VABS
             float r[4];
             for (int k = 0; k < 4; k++) r[k] = std::fabs(v.vf[o.fs()][k]);
             write_vf(v, o.ft(), o, r);
             return;
         }
-        case 0x1E: arith(v, o, Src::I, Fn::Mul, true); return;    // VMULAi
+        case 0x1E: arith<Src::I, Fn::Mul, true>(v, o); return;    // VMULAi
         case 0x1F: {  // VCLIPw
             float w = std::fabs(v.vf[o.ft()][3]);
             const float* s = v.vf[o.fs()];
@@ -189,19 +186,19 @@ void exec_special2(Emu& e, Vu0& v, const Op& o, uint32_t pc) {
             v.clip = ((v.clip << 6) | f) & 0xFFFFFF;
             return;
         }
-        case 0x20: arith(v, o, Src::Q, Fn::Add, true); return;    // VADDAq
-        case 0x21: arith(v, o, Src::Q, Fn::Madd, true); return;   // VMADDAq
-        case 0x22: arith(v, o, Src::I, Fn::Add, true); return;    // VADDAi
-        case 0x23: arith(v, o, Src::I, Fn::Madd, true); return;   // VMADDAi
-        case 0x24: arith(v, o, Src::Q, Fn::Sub, true); return;    // VSUBAq
-        case 0x25: arith(v, o, Src::Q, Fn::Msub, true); return;   // VMSUBAq
-        case 0x26: arith(v, o, Src::I, Fn::Sub, true); return;    // VSUBAi
-        case 0x27: arith(v, o, Src::I, Fn::Msub, true); return;   // VMSUBAi
-        case 0x28: arith(v, o, Src::Ft, Fn::Add, true); return;   // VADDA
-        case 0x29: arith(v, o, Src::Ft, Fn::Madd, true); return;  // VMADDA
-        case 0x2A: arith(v, o, Src::Ft, Fn::Mul, true); return;   // VMULA
-        case 0x2C: arith(v, o, Src::Ft, Fn::Sub, true); return;   // VSUBA
-        case 0x2D: arith(v, o, Src::Ft, Fn::Msub, true); return;  // VMSUBA
+        case 0x20: arith<Src::Q, Fn::Add, true>(v, o); return;    // VADDAq
+        case 0x21: arith<Src::Q, Fn::Madd, true>(v, o); return;   // VMADDAq
+        case 0x22: arith<Src::I, Fn::Add, true>(v, o); return;    // VADDAi
+        case 0x23: arith<Src::I, Fn::Madd, true>(v, o); return;   // VMADDAi
+        case 0x24: arith<Src::Q, Fn::Sub, true>(v, o); return;    // VSUBAq
+        case 0x25: arith<Src::Q, Fn::Msub, true>(v, o); return;   // VMSUBAq
+        case 0x26: arith<Src::I, Fn::Sub, true>(v, o); return;    // VSUBAi
+        case 0x27: arith<Src::I, Fn::Msub, true>(v, o); return;   // VMSUBAi
+        case 0x28: arith<Src::Ft, Fn::Add, true>(v, o); return;   // VADDA
+        case 0x29: arith<Src::Ft, Fn::Madd, true>(v, o); return;  // VMADDA
+        case 0x2A: arith<Src::Ft, Fn::Mul, true>(v, o); return;   // VMULA
+        case 0x2C: arith<Src::Ft, Fn::Sub, true>(v, o); return;   // VSUBA
+        case 0x2D: arith<Src::Ft, Fn::Msub, true>(v, o); return;  // VMSUBA
         case 0x2E: {  // VOPMULA: ACC.xyz = fs.yzx * ft.zxy
             const float* s = v.vf[o.fs()];
             const float* t = v.vf[o.ft()];
@@ -360,31 +357,31 @@ void exec_cop2(Emu& e, uint32_t w, uint32_t pc) {
 
     uint32_t fn = w & 63;
     switch (fn) {
-        case 0x00: case 0x01: case 0x02: case 0x03: arith(v, o, Src::Bc, Fn::Add, false); return;   // VADDbc
-        case 0x04: case 0x05: case 0x06: case 0x07: arith(v, o, Src::Bc, Fn::Sub, false); return;   // VSUBbc
-        case 0x08: case 0x09: case 0x0A: case 0x0B: arith(v, o, Src::Bc, Fn::Madd, false); return;  // VMADDbc
-        case 0x0C: case 0x0D: case 0x0E: case 0x0F: arith(v, o, Src::Bc, Fn::Msub, false); return;  // VMSUBbc
-        case 0x10: case 0x11: case 0x12: case 0x13: arith(v, o, Src::Bc, Fn::Max, false); return;   // VMAXbc
-        case 0x14: case 0x15: case 0x16: case 0x17: arith(v, o, Src::Bc, Fn::Min, false); return;   // VMINIbc
-        case 0x18: case 0x19: case 0x1A: case 0x1B: arith(v, o, Src::Bc, Fn::Mul, false); return;   // VMULbc
-        case 0x1C: arith(v, o, Src::Q, Fn::Mul, false); return;    // VMULq
-        case 0x1D: arith(v, o, Src::I, Fn::Max, false); return;    // VMAXi
-        case 0x1E: arith(v, o, Src::I, Fn::Mul, false); return;    // VMULi
-        case 0x1F: arith(v, o, Src::I, Fn::Min, false); return;    // VMINIi
-        case 0x20: arith(v, o, Src::Q, Fn::Add, false); return;    // VADDq
-        case 0x21: arith(v, o, Src::Q, Fn::Madd, false); return;   // VMADDq
-        case 0x22: arith(v, o, Src::I, Fn::Add, false); return;    // VADDi
-        case 0x23: arith(v, o, Src::I, Fn::Madd, false); return;   // VMADDi
-        case 0x24: arith(v, o, Src::Q, Fn::Sub, false); return;    // VSUBq
-        case 0x25: arith(v, o, Src::Q, Fn::Msub, false); return;   // VMSUBq
-        case 0x26: arith(v, o, Src::I, Fn::Sub, false); return;    // VSUBi
-        case 0x27: arith(v, o, Src::I, Fn::Msub, false); return;   // VMSUBi
-        case 0x28: arith(v, o, Src::Ft, Fn::Add, false); return;   // VADD
-        case 0x29: arith(v, o, Src::Ft, Fn::Madd, false); return;  // VMADD
-        case 0x2A: arith(v, o, Src::Ft, Fn::Mul, false); return;   // VMUL
-        case 0x2B: arith(v, o, Src::Ft, Fn::Max, false); return;   // VMAX
-        case 0x2C: arith(v, o, Src::Ft, Fn::Sub, false); return;   // VSUB
-        case 0x2D: arith(v, o, Src::Ft, Fn::Msub, false); return;  // VMSUB
+        case 0x00: case 0x01: case 0x02: case 0x03: arith<Src::Bc, Fn::Add, false>(v, o); return;   // VADDbc
+        case 0x04: case 0x05: case 0x06: case 0x07: arith<Src::Bc, Fn::Sub, false>(v, o); return;   // VSUBbc
+        case 0x08: case 0x09: case 0x0A: case 0x0B: arith<Src::Bc, Fn::Madd, false>(v, o); return;  // VMADDbc
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: arith<Src::Bc, Fn::Msub, false>(v, o); return;  // VMSUBbc
+        case 0x10: case 0x11: case 0x12: case 0x13: arith<Src::Bc, Fn::Max, false>(v, o); return;   // VMAXbc
+        case 0x14: case 0x15: case 0x16: case 0x17: arith<Src::Bc, Fn::Min, false>(v, o); return;   // VMINIbc
+        case 0x18: case 0x19: case 0x1A: case 0x1B: arith<Src::Bc, Fn::Mul, false>(v, o); return;   // VMULbc
+        case 0x1C: arith<Src::Q, Fn::Mul, false>(v, o); return;    // VMULq
+        case 0x1D: arith<Src::I, Fn::Max, false>(v, o); return;    // VMAXi
+        case 0x1E: arith<Src::I, Fn::Mul, false>(v, o); return;    // VMULi
+        case 0x1F: arith<Src::I, Fn::Min, false>(v, o); return;    // VMINIi
+        case 0x20: arith<Src::Q, Fn::Add, false>(v, o); return;    // VADDq
+        case 0x21: arith<Src::Q, Fn::Madd, false>(v, o); return;   // VMADDq
+        case 0x22: arith<Src::I, Fn::Add, false>(v, o); return;    // VADDi
+        case 0x23: arith<Src::I, Fn::Madd, false>(v, o); return;   // VMADDi
+        case 0x24: arith<Src::Q, Fn::Sub, false>(v, o); return;    // VSUBq
+        case 0x25: arith<Src::Q, Fn::Msub, false>(v, o); return;   // VMSUBq
+        case 0x26: arith<Src::I, Fn::Sub, false>(v, o); return;    // VSUBi
+        case 0x27: arith<Src::I, Fn::Msub, false>(v, o); return;   // VMSUBi
+        case 0x28: arith<Src::Ft, Fn::Add, false>(v, o); return;   // VADD
+        case 0x29: arith<Src::Ft, Fn::Madd, false>(v, o); return;  // VMADD
+        case 0x2A: arith<Src::Ft, Fn::Mul, false>(v, o); return;   // VMUL
+        case 0x2B: arith<Src::Ft, Fn::Max, false>(v, o); return;   // VMAX
+        case 0x2C: arith<Src::Ft, Fn::Sub, false>(v, o); return;   // VSUB
+        case 0x2D: arith<Src::Ft, Fn::Msub, false>(v, o); return;  // VMSUB
         case 0x2E: {  // VOPMSUB: fd.xyz = ACC.xyz - fs.yzx * ft.zxy
             const float* s = v.vf[o.fs()];
             const float* t = v.vf[o.ft()];
@@ -393,7 +390,7 @@ void exec_cop2(Emu& e, uint32_t w, uint32_t pc) {
             write_vf(v, o.fd(), o, r);
             return;
         }
-        case 0x2F: arith(v, o, Src::Ft, Fn::Min, false); return;   // VMINI
+        case 0x2F: arith<Src::Ft, Fn::Min, false>(v, o); return;   // VMINI
         case 0x30: if (o.id()) v.vi[o.id()] = (uint16_t)(v.vi[o.is()] + v.vi[o.it()]); return;   // VIADD
         case 0x31: if (o.id()) v.vi[o.id()] = (uint16_t)(v.vi[o.is()] - v.vi[o.it()]); return;   // VISUB
         case 0x32: {  // VIADDI it = is + imm5
