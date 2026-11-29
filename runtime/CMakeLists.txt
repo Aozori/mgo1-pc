@@ -55,4 +55,4 @@ endforeach()
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Static runtime so the exe runs without the toolchain's DLLs on PATH.
 target_link_options(mgo1-run PRIVATE -static)
-target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm ole32 hid setupapi shell32 uuid msimg32)
+target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm ole32 hid setupapi shell32 uuid msimg32 iphlpapi)

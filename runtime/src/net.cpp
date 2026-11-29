@@ -32,8 +32,13 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mstcpip.h>
+#include <iphlpapi.h>
+#include <icmpapi.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <thread>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -68,7 +73,49 @@ struct NetState {
     int next_fd = 3;
     std::map<std::string, std::string> resolve;   // --resolve HOST=IP ("*" = everything)
     uint64_t sent = 0, received = 0;
+    // UDP peers of the game socket (address << 16 | port -> datagrams since the overlay last
+    // looked): in a match the busiest one is the host, whose round trip the overlay shows.
+    std::map<uint64_t, uint32_t> peers;
 } g;
+
+// The overlay's host ping: a thread sends one ICMP echo a second to the current host (the
+// busiest UDP peer; 0 = none) and keeps the median of the last three replies (-1: none).
+std::atomic<uint32_t> g_ping_target{0};
+std::atomic<int> g_ping_ms{-1};
+
+void note_peer(const sockaddr_in& a) {
+    uint16_t port = ntohs(a.sin_port);
+    if (port == 3478 || port == 3479 || port == 1900 || a.sin_addr.s_addr == 0) return;   // (STUN, UPnP)
+    g.peers[(uint64_t)a.sin_addr.s_addr << 16 | port]++;
+}
+
+void ping_thread() {
+    HANDLE h = IcmpCreateFile();
+    if (h == INVALID_HANDLE_VALUE) return;
+    uint32_t last_target = 0;
+    int samples[3] = {-1, -1, -1}, misses = 0, k = 0;
+    for (;;) {
+        uint32_t ip = g_ping_target.load();
+        if (ip != last_target) { last_target = ip; samples[0] = samples[1] = samples[2] = -1; misses = 0; g_ping_ms = -1; }
+        if (ip) {
+            char payload[32] = "mgo1-run";
+            alignas(8) unsigned char reply[sizeof(ICMP_ECHO_REPLY) + sizeof payload + 64];
+            DWORD n = IcmpSendEcho(h, ip, payload, sizeof payload, nullptr, reply, sizeof reply, 1000);
+            auto* r = (ICMP_ECHO_REPLY*)reply;
+            if (n > 0 && r->Status == IP_SUCCESS) {
+                samples[k++ % 3] = (int)r->RoundTripTime;
+                misses = 0;
+                int v[3], m = 0;
+                for (int s : samples) if (s >= 0) v[m++] = s;
+                std::sort(v, v + m);
+                g_ping_ms = m ? v[m / 2] : -1;
+            } else if (++misses >= 3) {   // (the host doesn't answer pings: nothing to show)
+                g_ping_ms = -1;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    }
+}
 
 void set_errno(Emu& e, int v) { e.mem.write32(ERRNO_ADDR, (uint32_t)v); }
 
@@ -429,6 +476,7 @@ void install_net_hooks(Emu& e, Hle& h) {
                 return;
             }
             r = ::sendto(s->s, data.data(), (int)len, 0, (sockaddr*)&a, sizeof a);
+            if (r > 0 && s->type == 2) note_peer(a);
         } else {
             r = ::send(s->s, data.data(), (int)len, 0);
             if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK && !s->nonblocking && wait_ready(s->s, true, 5000))
@@ -486,6 +534,7 @@ void install_net_hooks(Emu& e, Hle& h) {
         }
         g.received += (uint64_t)r;
         if (r > 0) s->last_rx = GetTickCount64();
+        if (r > 0 && from && s->type == 2) note_peer(a);
         Hle::ret(e, (uint32_t)r);
     };
     h.install(0x001BD9D8u, "recv", [do_recv](Emu& e) { do_recv(e, false); });      // (fd, buf, len, flags)
@@ -843,19 +892,20 @@ bool net_state_load(Reader& r) {
     return r.ok;
 }
 
-// The overlay's ping: Windows' smoothed round-trip time (SIO_TCP_INFO, Windows 10 1703+)
-// of the TCP connection that received data most recently (the lobby / game server),
-// in ms; -1 when none received anything in the last 30 s.
+// The overlay's ping: the round trip to the host of the current match. Called about once a
+// second: the busiest UDP peer since the last call (at least 5 datagrams: a match sends many
+// a second; the lobby and STUN don't count) becomes the ping thread's target. When you host,
+// that is one of your players. -1 outside a match, or while the host doesn't answer pings.
 int net_ping_ms() {
-    uint64_t now = GetTickCount64(), best = 0;
-    SOCKET pick = INVALID_SOCKET;
-    for (auto& [fd, s] : g.socks)
-        if (s.type == 1 && s.s != INVALID_SOCKET && s.last_rx > best && now - s.last_rx < 30000) { best = s.last_rx; pick = s.s; }
-    if (pick == INVALID_SOCKET) return -1;
-    DWORD ver = 0, got = 0;
-    TCP_INFO_v0 info{};
-    if (WSAIoctl(pick, SIO_TCP_INFO, &ver, sizeof ver, &info, sizeof info, &got, nullptr, nullptr) != 0 || got < sizeof info) return -1;
-    return (int)((info.RttUs + 500) / 1000);
+    uint64_t best = 0;
+    uint32_t most = 0;
+    for (auto& [key, n] : g.peers) if (n > most) { most = n; best = key; }
+    g.peers.clear();
+    uint32_t ip = most >= 5 ? (uint32_t)(best >> 16) : 0;
+    g_ping_target = ip;
+    static bool started = false;
+    if (ip && !started) { started = true; std::thread(ping_thread).detach(); }
+    return ip ? g_ping_ms.load() : -1;
 }
 
 void net_report() {

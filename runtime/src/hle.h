@@ -40,7 +40,7 @@ struct Hle {
 void install_net_hooks(Emu& e, Hle& h);           // net.cpp
 void net_add_resolve(const std::string& spec);    // --resolve HOST=IP
 void net_report();
-int net_ping_ms();                                // round trip to the server in ms (-1: no live TCP link)
+int net_ping_ms();                                // round trip to the match's host in ms (-1: none)
 struct Writer;
 struct Reader;
 void net_state_save(Writer& w);                // savestates (sockets come back as placeholders)
