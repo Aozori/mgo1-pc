@@ -24,6 +24,7 @@
 //   13 reset/auth after a new card -> 1      1 read pages -> rbuf2
 //   17 bulk read -> P[10]                    2 write pages from P[10]
 //   11 erase                                 6, 9, 10, 12, 16: see below
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -211,6 +212,15 @@ bool Iop::parse_pad_script(const std::string& spec) {
             std::string b = rest.substr(p, plus == std::string::npos ? std::string::npos : plus - p);
             int press = -1;   // "square@64": a pressure (0-255) instead of a full press
             if (size_t at = b.find('@'); at != std::string::npos) { press = std::atoi(b.c_str() + at + 1); b = b.substr(0, at); }
+            static const char* const sticks[4] = {"rx", "ry", "lx", "ly"};   // "lx@0": a stick position (0-255)
+            int st = -1;
+            for (int k = 0; k < 4; k++) if (b == sticks[k]) st = k;
+            if (st >= 0) {
+                ev.stick[st] = (int16_t)std::clamp(press < 0 ? 0x80 : press, 0, 255);
+                if (plus == std::string::npos) break;
+                p = plus + 1;
+                continue;
+            }
             uint32_t bit = pad_button_bit(b);
             if (!bit) { std::fprintf(stderr, "unknown pad button \"%s\"\n", b.c_str()); return false; }
             ev.buttons |= bit;
@@ -245,7 +255,11 @@ void Iop::pad_vblank(uint64_t vblank) {
         uint8_t data[18];
         uint16_t digital = (uint16_t)~held;                 // active-low
         data[0] = (uint8_t)digital; data[1] = (uint8_t)(digital >> 8);
-        for (int k = 0; k < 4; k++) data[2 + k] = live_sticks[k];   // centred (0x80) unless a controller moves them
+        for (int k = 0; k < 4; k++) {
+            data[2 + k] = live_sticks[k];
+            for (auto& ev : pad_script)   // (scripted stick positions)
+                if (vblank >= ev.vblank && vblank < ev.vblank + ev.frames && ev.stick[k] >= 0) data[2 + k] = (uint8_t)ev.stick[k];
+        }
         static const uint32_t press_bit[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};   // ids 0x14..0x1F
         for (int k = 0; k < 12; k++) data[6 + k] = press[press_bit[k]];
         const uint8_t profile[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0x00};

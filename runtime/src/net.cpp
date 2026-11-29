@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
 #include <cstdarg>
 #include <cstdio>
@@ -194,6 +195,45 @@ bool wait_ready(SOCKET s, bool write, int ms) {
     if (!ok) note_timeout(write ? "blocking send/connect" : "blocking recv/accept", ms);
     return ok;
 }
+
+// A socket ready right now (no wait); `write` also reports a failed connect (except set).
+bool ready_now(SOCKET s, bool write) {
+    fd_set f, x;
+    FD_ZERO(&f); FD_ZERO(&x);
+    FD_SET(s, &f); FD_SET(s, &x);
+    timeval tv{0, 0};
+    return select(0, write ? nullptr : &f, write ? &f : nullptr, write ? &x : nullptr, &tv) > 0;
+}
+
+// Blocking calls without blocking the emulator. When a call on a blocking socket can't
+// finish yet, only the calling EE thread waits: it is parked for ~1 ms of emulated time and
+// then runs the call again (its state is kept here), while the other threads, drawing,
+// sound and the window go on. (Before, the host thread waited: every connection step to a
+// distant server froze the whole game for a round trip or more.) Real-time limits as
+// before. Inside an interrupt handler, or without kernel threads, the old blocking wait.
+constexpr uint64_t PARK_CYCLES = 294912;   // 1 ms of EE time
+enum { W_CONNECT = 1, W_RECV, W_ACCEPT, W_SELECT, W_RESOLVE };
+struct Pending { int kind = 0; uint32_t key = 0; uint64_t deadline = 0; };
+std::map<int, Pending> g_pending;   // by EE thread
+
+bool can_park(Emu& e) { return e.kernel && e.hle && !e.kernel->in_irq() && e.kernel->syscall_frames.empty(); }
+bool waiting(Emu& e, int kind, uint32_t key) {
+    auto it = e.kernel ? g_pending.find(e.kernel->current) : g_pending.end();
+    return it != g_pending.end() && it->second.kind == kind && it->second.key == key;
+}
+// True: parked (the hook returns at once and runs again later); false: the time is up.
+bool park(Emu& e, int kind, uint32_t key, int ms) {
+    uint64_t now = GetTickCount64();
+    int tid = e.kernel->current;
+    auto it = g_pending.find(tid);
+    if (it == g_pending.end() || it->second.kind != kind || it->second.key != key)
+        it = g_pending.insert_or_assign(tid, Pending{kind, key, now + (uint64_t)ms}).first;
+    if (now >= it->second.deadline) { g_pending.erase(it); return false; }
+    e.hle->retry = true;
+    e.kernel->hle_park(PARK_CYCLES);
+    return true;
+}
+void done_waiting(Emu& e) { if (e.kernel) g_pending.erase(e.kernel->current); }
 
 void log(Emu& e, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void log(Emu& e, const char* fmt, ...) {
@@ -438,11 +478,16 @@ void install_net_hooks(Emu& e, Hle& h) {
         if (!s) { Hle::ret(e, (uint32_t)-1); return; }
         if (s->s == INVALID_SOCKET) { set_errno(e, E_INVAL); Hle::ret(e, (uint32_t)-1); return; }
         sockaddr_in a = read_sa(e, Hle::arg(e, 1));
-        int r = ::connect(s->s, (sockaddr*)&a, sizeof a);
-        int err = r == 0 ? 0 : WSAGetLastError();
+        const uint32_t fd = Hle::arg(e, 0);
+        const bool again = waiting(e, W_CONNECT, fd);   // (a parked connect: it is under way already)
+        int r = again ? -1 : ::connect(s->s, (sockaddr*)&a, sizeof a);
+        int err = again ? WSAEWOULDBLOCK : r == 0 ? 0 : WSAGetLastError();
         if (r != 0 && err == WSAEWOULDBLOCK) {
             if (s->nonblocking) { set_errno(e, E_INPROGRESS); Hle::ret(e, (uint32_t)-1); return; }
-            if (wait_ready(s->s, true, 10000)) {
+            bool ready = can_park(e) ? ready_now(s->s, true) : wait_ready(s->s, true, 10000);
+            if (!ready && can_park(e) && park(e, W_CONNECT, fd, 10000)) return;
+            done_waiting(e);
+            if (ready) {
                 int so = 0, len = sizeof so;
                 getsockopt(s->s, SOL_SOCKET, SO_ERROR, (char*)&so, &len);
                 err = so;
@@ -511,7 +556,11 @@ void install_net_hooks(Emu& e, Hle& h) {
             return from ? ::recvfrom(s->s, data.data(), (int)len, 0, (sockaddr*)&a, &alen) : ::recv(s->s, data.data(), (int)len, 0);
         };
         int r = attempt();
-        if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK && !dontwait && wait_ready(s->s, false, 2000)) r = attempt();
+        if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK && !dontwait) {
+            if (can_park(e)) { if (park(e, W_RECV, Hle::arg(e, 0), 2000)) return; }   // (nothing yet: wait in the game, not here)
+            else if (wait_ready(s->s, false, 2000)) r = attempt();
+        }
+        if (can_park(e)) done_waiting(e);
         if (r < 0) {
             int w = WSAGetLastError();
             static int recv_errors = 0;
@@ -569,8 +618,15 @@ void install_net_hooks(Emu& e, Hle& h) {
         }
         long ms = tv ? (long)e.mem.read32(tv) * 1000 + (long)e.mem.read32(tv + 4) / 1000 : 2000;
         if (ms > 2000) ms = 2000;                                // never stall the emulation for long
-        timeval t{ms / 1000, (ms % 1000) * 1000};
+        const bool parkable = ms > 0 && any && can_park(e);      // (then: poll, and the thread waits in the game)
+        timeval t{parkable ? 0 : ms / 1000, parkable ? 0 : (ms % 1000) * 1000};
+        fd_set saved[3] = {hs[0], hs[1], hs[2]};
         int r = any ? ::select(0, sets[0] ? &hs[0] : nullptr, sets[1] ? &hs[1] : nullptr, sets[2] ? &hs[2] : nullptr, &t) : 0;
+        if (parkable) {
+            if (r == 0 && park(e, W_SELECT, sets[0] ^ sets[1] ^ sets[2], (int)ms)) return;
+            done_waiting(e);
+            if (r == 0) { for (int k = 0; k < 3; k++) hs[k] = saved[k]; FD_ZERO(&hs[0]); FD_ZERO(&hs[1]); FD_ZERO(&hs[2]); }
+        }
         if (r == 0 && ms > 0 && any) note_timeout("select", (int)ms);
         static int selects_logged = 0;
         if (++selects_logged <= 30)
@@ -670,8 +726,11 @@ void install_net_hooks(Emu& e, Hle& h) {
         sockaddr_in a{};
         int alen = sizeof a;
         SOCKET c = ::accept(s->s, (sockaddr*)&a, &alen);
-        if (c == INVALID_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK && !s->nonblocking && wait_ready(s->s, false, 2000))
-            c = ::accept(s->s, (sockaddr*)&a, &alen);
+        if (c == INVALID_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK && !s->nonblocking) {
+            if (can_park(e)) { if (park(e, W_ACCEPT, Hle::arg(e, 0), 2000)) return; }
+            else if (wait_ready(s->s, false, 2000)) c = ::accept(s->s, (sockaddr*)&a, &alen);
+        }
+        if (can_park(e)) done_waiting(e);
         if (c == INVALID_SOCKET) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
         u_long nb = 1;
         ioctlsocket(c, FIONBIO, &nb);   // host sockets are always non-blocking (see socket)
@@ -744,21 +803,39 @@ void install_net_hooks(Emu& e, Hle& h) {
         bool ok = false;
         if (!ip.empty()) {
             ok = inet_pton(AF_INET, ip.c_str(), &addr) == 1;
-        } else if (start()) {
-            addrinfo hints{}, *res = nullptr;
-            hints.ai_family = AF_INET;
-            if (getaddrinfo(name.c_str(), nullptr, &hints, &res) == 0 && res) {
-                addr = ((sockaddr_in*)res->ai_addr)->sin_addr.s_addr;
-                ok = true;
-                freeaddrinfo(res);
-            }
         }
         bool via_dns = false;
-        if (!ok && ip.empty() && !net_options.dns.empty()) {   // --dns: the names this PC doesn't know
-            static std::map<std::string, uint32_t> cache;
-            auto it = cache.find(name);
-            if (it != cache.end()) { addr = it->second; ok = via_dns = true; }
-            else if (dns_query_a(net_options.dns, name, addr)) { cache[name] = addr; ok = via_dns = true; }
+        if (ip.empty() && start()) {
+            // The lookup (this PC's resolver, then the --dns server) runs on its own thread;
+            // meanwhile the calling EE thread is parked (a lookup to a distant DNS server took
+            // the whole emulator with it). Answers are kept.
+            struct Answer { bool ok = false, via_dns = false; uint32_t addr = 0; };
+            static std::map<std::string, std::shared_future<Answer>> lookups;
+            auto it = lookups.find(name);
+            if (it == lookups.end()) {
+                std::string dns = net_options.dns;
+                it = lookups.emplace(name, std::async(std::launch::async, [name, dns] {
+                    Answer an;
+                    addrinfo hints{}, *res = nullptr;
+                    hints.ai_family = AF_INET;
+                    if (getaddrinfo(name.c_str(), nullptr, &hints, &res) == 0 && res) {
+                        an.addr = ((sockaddr_in*)res->ai_addr)->sin_addr.s_addr;
+                        an.ok = true;
+                        freeaddrinfo(res);
+                    }
+                    if (!an.ok && !dns.empty() && dns_query_a(dns, name, an.addr)) an.ok = an.via_dns = true;
+                    return an;
+                }).share()).first;
+            }
+            const uint32_t key = (uint32_t)std::hash<std::string>{}(name);
+            if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                if (can_park(e) && park(e, W_RESOLVE, key, 15000)) return;
+                it->second.wait();   // (no kernel threads, or 15 s passed: as before)
+            }
+            if (can_park(e)) done_waiting(e);
+            Answer an = it->second.get();
+            ok = an.ok; addr = an.addr; via_dns = an.via_dns;
+            if (!ok) lookups.erase(it);   // (asked again next time)
         }
         log(e, "%s(\"%s\") -> %s%s", which, name.c_str(), ok ? "resolved" : "not found",
             !ip.empty() ? " (--resolve)" : via_dns ? " (--dns)" : "");

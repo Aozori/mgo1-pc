@@ -999,6 +999,25 @@ bool Gs::present_gpu(void* hwnd, int cw, int ch, const uint32_t* overlay, int ow
     return gs_gpu_present(*gpu, hwnd, disp, cw, ch, overlay, ow, oh, ox, oy);
 }
 
+bool Gs::snapshot_gpu(void* hwnd, int slot) const {
+    if (gpu_mode != 1) return false;
+    bool en1 = priv[0] & 1;   // (as present_gpu)
+    uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];
+    uint32_t fbw = (dispfb >> 9) & 0x3F;
+    uint32_t magh = ((display >> 23) & 0xF) + 1, dw = ((display >> 32) & 0xFFF) + 1, dh = ((display >> 44) & 0x7FF) + 1;
+    uint32_t disp[7] = {(uint32_t)(dispfb & 0x1FF) * 32, fbw, (uint32_t)(dispfb >> 15) & 0x1F, (uint32_t)(dispfb >> 32) & 0x7FF,
+                        (uint32_t)(dispfb >> 43) & 0x7FF, std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640)),
+                        std::max(1u, std::min(dh, 1024u))};
+    gpu_drain();
+    return gs_gpu_snapshot(*gpu, hwnd, disp, slot);
+}
+
+bool Gs::show_gpu(void* hwnd, int cw, int ch, int slot, const uint32_t* overlay, int ow, int oh, int ox, int oy) const {
+    if (gpu_mode != 1) return false;
+    gpu_drain();
+    return gs_gpu_show(*gpu, hwnd, cw, ch, slot, overlay, ow, oh, ox, oy);
+}
+
 void Gs::display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const {
     bool en1 = priv[0] & 1;
     uint64_t dispfb = en1 ? priv[7] : priv[9], display = en1 ? priv[8] : priv[10];

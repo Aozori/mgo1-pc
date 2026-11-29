@@ -108,7 +108,8 @@ struct Iop {
     // Pads: scripted input (--pad "VBLANK:button[+button][/frames],...").
     // press: pressure per button (pad_button_bit order) while held; 0xFF unless the script
     // gives one ("square@64").
-    struct PadEvent { uint64_t vblank = 0; uint32_t frames = 10, buttons = 0; uint8_t press[16]; PadEvent() { for (auto& p : press) p = 0xFF; } };
+    // stick: RX RY LX LY positions while held ("lx@0"; -1 = not set).
+    struct PadEvent { uint64_t vblank = 0; uint32_t frames = 10, buttons = 0; uint8_t press[16]; int16_t stick[4] = {-1, -1, -1, -1}; PadEvent() { for (auto& p : press) p = 0xFF; } };
     std::vector<PadEvent> pad_script;
     uint64_t vblanks_seen = 0;
     uint32_t pad_seq = 0, pad_last_held = 0;

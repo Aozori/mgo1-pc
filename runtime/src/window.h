@@ -28,8 +28,13 @@ public:
     // when it returns false the frame is drawn from `frame` as before.
     // `overlay` (when not null): the stats overlay, ow x oh pixels, premultiplied 0xAARRGGBB,
     // top-down, to be blended over the client area at (ox, oy).
-    using GpuPresent = std::function<bool(void* hwnd, int client_w, int client_h, const uint32_t* overlay, int ow, int oh, int ox, int oy)>;
-    void set_gpu_present(GpuPresent p);
+    // The frame queue on the GPU: snapshot(slot) takes the displayed frame at a VBlank;
+    // show(slot) puts it on screen later (false: not possible, the frame goes through GDI).
+    using GpuSnapshot = std::function<bool(void* hwnd, int slot)>;
+    using GpuShow = std::function<bool(void* hwnd, int client_w, int client_h, int slot, const uint32_t* overlay, int ow, int oh, int ox, int oy)>;
+    void set_gpu(GpuSnapshot snapshot, GpuShow show);
+    // Between instruction batches: shows a queued frame whose time has come (cheap otherwise).
+    void poll();
     // Stats overlay (F9 toggles; --overlay starts with it on): the game's frames per
     // second, emulation speed and the ping. The source is read about once a second.
     struct Stats { uint64_t game_frames = 0; int ping_ms = -1; };

@@ -26,7 +26,9 @@ bool Hle::call(Emu& e, uint32_t pc) {
     if (h.guard && !h.guard(e)) { h.declined++; return false; }
     h.calls++;
     uint32_t ra = e.cpu.r32(31);
+    retry = false;
     h.fn(e);
+    if (retry) { retry = false; return true; }   // (parked: the thread re-runs the call when it wakes)
     if (e.cpu.pc == pc) e.cpu.pc = ra;   // a hook may redirect pc itself (e.g. to block); otherwise return
     return true;
 }

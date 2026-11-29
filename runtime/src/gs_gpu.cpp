@@ -128,7 +128,12 @@ struct GsGpu {
     std::vector<VkSemaphore> sc_done;        // per swapchain image: drawn, ready to present
     VkSemaphore acquired[RINGS] = {};        // per ring: image acquired
     void* sc_hwnd = nullptr;
-    VkImage disp_img = VK_NULL_HANDLE;       // the displayed frame, linear RGBA (up to 2048x1024)
+    // The displayed frame, RGBA, in snapshot slots of 2048x1024 stacked vertically (taken at
+    // each VBlank, shown later by the window's frame queue). Kept in GENERAL layout.
+    static constexpr int SLOTS = 3;
+    VkImage disp_img = VK_NULL_HANDLE;
+    bool disp_general = false;
+    uint32_t slot_w[SLOTS] = {}, slot_h[SLOTS] = {};
     VkDeviceMemory disp_mem = VK_NULL_HANDLE;
     VkImageView disp_view = VK_NULL_HANDLE;
     VkDescriptorSetLayout disp_dsl = VK_NULL_HANDLE;
@@ -136,7 +141,9 @@ struct GsGpu {
     VkPipeline disp_pipe = VK_NULL_HANDLE;
     VkDescriptorPool disp_pool = VK_NULL_HANDLE;
     VkDescriptorSet disp_set = VK_NULL_HANDLE;
-    struct PresentReq { uint32_t p[7]; uint32_t image; VkSemaphore wait, signal; int ow = 0, oh = 0, ox = 0, oy = 0; };   // fbp fbw psm dbx dby w h; overlay rect
+    // p: fbp fbw psm dbx dby w h, slot row offset; mode 1 snapshot (display pass into a slot), 2 show (a slot
+    // to the swapchain, overlay, present), 3 both; overlay rect.
+    struct PresentReq { uint32_t p[8]; int mode = 3; uint32_t image; VkSemaphore wait, signal; int ow = 0, oh = 0, ox = 0, oy = 0; };
     // The window's stats overlay, blended over the presented image (gs_overlay.comp): per
     // ring one buffer = the overlay (premultiplied 0xAARRGGBB) + the image pixels under it.
     Buffer ov_buf[RINGS];
@@ -153,6 +160,9 @@ struct GsGpu {
     bool init_present(void* hwnd);
     bool make_swapchain(int cw, int ch);
     bool present(void* hwnd, const uint32_t disp[7], int cw, int ch, const uint32_t* ov, int ow, int oh, int ox, int oy);
+    bool snapshot(void* hwnd, const uint32_t disp[7], int slot);
+    bool show(void* hwnd, int cw, int ch, int slot, const uint32_t* ov, int ow, int oh, int ox, int oy);
+    int show_slot = 0;
     std::string name;
 
     // ---- work queued since the last submit ----
@@ -859,12 +869,19 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
             ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdPipelineBarrier(cmd, fs, ts, 0, 0, nullptr, 0, nullptr, 1, &ib);
         };
-        img_barrier(disp_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, TR, 0, CS, VK_ACCESS_SHADER_WRITE_BIT);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, disp_pipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, disp_layout, 0, 1, &disp_set, 0, nullptr);
-        vkCmdPushConstants(cmd, disp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pr->p, pr->p);
-        vkCmdDispatch(cmd, (pr->p[5] + 7) / 8, (pr->p[6] + 7) / 8, 1);
-        img_barrier(disp_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, CS, VK_ACCESS_SHADER_WRITE_BIT, TR, VK_ACCESS_TRANSFER_READ_BIT);
+        if (!disp_general) {   // (once: the slots then keep their contents between submits)
+            img_barrier(disp_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, TR, 0, CS, VK_ACCESS_SHADER_WRITE_BIT);
+            disp_general = true;
+        }
+        if (pr->mode & 1) {   // snapshot: the displayed frame into its slot
+            img_barrier(disp_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, TR, VK_ACCESS_TRANSFER_READ_BIT, CS, VK_ACCESS_SHADER_WRITE_BIT);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, disp_pipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, disp_layout, 0, 1, &disp_set, 0, nullptr);
+            vkCmdPushConstants(cmd, disp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pr->p, pr->p);
+            vkCmdDispatch(cmd, (pr->p[5] + 7) / 8, (pr->p[6] + 7) / 8, 1);
+            img_barrier(disp_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_SHADER_WRITE_BIT, TR, VK_ACCESS_TRANSFER_READ_BIT);
+        }
+        if (pr->mode & 2) {   // show: a slot -> the swapchain image
         VkImage sc = sc_images[pr->image];
         img_barrier(sc, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, TR, 0, TR, VK_ACCESS_TRANSFER_WRITE_BIT);
         VkClearColorValue black{};
@@ -877,11 +894,12 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         int vx = (cw - vw) / 2, vy = (ch - vh) / 2;
         VkImageBlit bl{};
         bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        bl.srcOffsets[1] = {(int32_t)pr->p[5], (int32_t)pr->p[6], 1};
+        bl.srcOffsets[0] = {0, (int32_t)pr->p[7], 0};
+        bl.srcOffsets[1] = {(int32_t)pr->p[5], (int32_t)(pr->p[7] + pr->p[6]), 1};
         bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bl.dstOffsets[0] = {vx, vy, 0};
         bl.dstOffsets[1] = {vx + vw, vy + vh, 1};
-        vkCmdBlitImage(cmd, disp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        vkCmdBlitImage(cmd, disp_img, VK_IMAGE_LAYOUT_GENERAL, sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
         if (pr->ow > 0) {   // the stats overlay: the pixels under it out, blended, back in
             const uint32_t n = (uint32_t)pr->ow * (uint32_t)pr->oh;
             VkBufferImageCopy oc{};
@@ -905,6 +923,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         }
         img_barrier(sc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, TR, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+        }
     }
     if (queries) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, (uint32_t)cur * 2 + 1);
     vkEndCommandBuffer(cmd);
@@ -912,13 +931,13 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    if (pr) {
+    if (pr && (pr->mode & 2)) {
         si.waitSemaphoreCount = 1; si.pWaitSemaphores = &pr->wait; si.pWaitDstStageMask = &wait_stage;
         si.signalSemaphoreCount = 1; si.pSignalSemaphores = &pr->signal;
     }
     vkResetFences(dev, 1, &fence);
     if (VkResult sr = vkQueueSubmit(queue, 1, &si, fence); sr != VK_SUCCESS) vk_error("vkQueueSubmit", sr);
-    if (pr) {
+    if (pr && (pr->mode & 2)) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &pr->signal;
         pi.swapchainCount = 1; pi.pSwapchains = &swapchain; pi.pImageIndices = &pr->image;
@@ -956,7 +975,7 @@ bool GsGpu::init_present(void* hwnd) {
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ii.extent = {2048, 1024, 1};
+    ii.extent = {2048, 1024 * SLOTS, 1};
     ii.mipLevels = 1; ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -981,7 +1000,7 @@ bool GsGpu::init_present(void* hwnd) {
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dli.bindingCount = 2; dli.pBindings = b;
     vkCreateDescriptorSetLayout(dev, &dli, nullptr, &disp_dsl);
-    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 28};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1; pli.pSetLayouts = &disp_dsl;
     pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
@@ -1124,9 +1143,18 @@ bool GsGpu::present(void* hwnd, const uint32_t disp[7], int cw, int ch, const ui
     }
     close_segment();
     PresentReq pr{};
-    std::memcpy(pr.p, disp, sizeof pr.p);
-    pr.p[5] = std::min(pr.p[5], 2048u);
-    pr.p[6] = std::min(pr.p[6], 1024u);
+    if (show_slot < 0) {   // (show(): a slot taken earlier)
+        int s = -show_slot - 1;
+        pr.mode = 2;
+        pr.p[5] = slot_w[s]; pr.p[6] = slot_h[s]; pr.p[7] = (uint32_t)s * 1024;
+        if (!pr.p[5] || !pr.p[6]) return true;   // (nothing taken there yet)
+    } else {
+        std::memcpy(pr.p, disp, 7 * sizeof(uint32_t));
+        pr.p[5] = std::min(pr.p[5], 2048u);
+        pr.p[6] = std::min(pr.p[6], 1024u);
+        pr.p[7] = 0;
+        slot_w[0] = pr.p[5]; slot_h[0] = pr.p[6];
+    }
     pr.wait = acquired[cur];
     VkResult r = vkAcquireNextImageKHR(dev, swapchain, 100000000ull, pr.wait, VK_NULL_HANDLE, &pr.image);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { sc_extent = {}; return true; }
@@ -1165,6 +1193,33 @@ bool GsGpu::present(void* hwnd, const uint32_t disp[7], int cw, int ch, const ui
     stats.presents++;
     submit(nullptr, nullptr, 0, 512, &pr);
     return true;
+}
+
+// The window's frame queue: a snapshot of the displayed frame at each VBlank into a slot,
+// shown later at its time.
+bool GsGpu::snapshot(void* hwnd, const uint32_t disp[7], int slot) {
+    if (present_failed) return false;
+    if (!surface && !init_present(hwnd)) { present_failed = true; return false; }
+    if (hwnd != sc_hwnd || slot < 0 || slot >= SLOTS) return false;
+    close_segment();
+    PresentReq pr{};
+    pr.mode = 1;
+    std::memcpy(pr.p, disp, 7 * sizeof(uint32_t));
+    pr.p[5] = std::min(pr.p[5], 2048u);
+    pr.p[6] = std::min(pr.p[6], 1024u);
+    pr.p[7] = (uint32_t)slot * 1024;
+    slot_w[slot] = pr.p[5]; slot_h[slot] = pr.p[6];
+    submit(nullptr, nullptr, 0, 512, &pr);
+    return true;
+}
+
+bool GsGpu::show(void* hwnd, int cw, int ch, int slot, const uint32_t* ov, int ow, int oh, int ox, int oy) {
+    if (slot < 0 || slot >= SLOTS) return false;
+    show_slot = -slot - 1;
+    const uint32_t none[7] = {};
+    bool r = present(hwnd, none, cw, ch, ov, ow, oh, ox, oy);
+    show_slot = 0;
+    return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,4 +1267,8 @@ GsGpuStats gs_gpu_stats(const GsGpu& g) { return g.stats; }
 
 bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch, const uint32_t* ov, int ow, int oh, int ox, int oy) {
     return g.present(hwnd, disp, cw, ch, ov, ow, oh, ox, oy);
+}
+bool gs_gpu_snapshot(GsGpu& g, void* hwnd, const uint32_t disp[7], int slot) { return g.snapshot(hwnd, disp, slot); }
+bool gs_gpu_show(GsGpu& g, void* hwnd, int cw, int ch, int slot, const uint32_t* ov, int ow, int oh, int ox, int oy) {
+    return g.show(hwnd, cw, ch, slot, ov, ow, oh, ox, oy);
 }

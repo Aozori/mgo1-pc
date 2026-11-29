@@ -20,6 +20,7 @@ struct Hle {
     std::map<uint32_t, Hook> hooks;               // by physical address
     std::vector<uint64_t> mark = std::vector<uint64_t>(32 * 1024 * 1024 / 4 / 64, 0);   // one bit per word of RAM
     bool trace = true;
+    bool retry = false;   // set by a hook that parked its thread: the call runs again when it wakes (pc stays)
     std::vector<Fn> frame_tasks;                  // run at every VBlank (memory patches that wait for data to load)
     void vblank(Emu& e) { for (auto& f : frame_tasks) f(e); }
 

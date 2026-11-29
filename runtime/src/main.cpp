@@ -270,7 +270,11 @@ int main(int argc, char** argv) {
     if (use_window) {
         window.reset(new Window);
         if (!window->open("mgo1-run", 960, 720)) { std::fprintf(stderr, "cannot open the window\n"); return 1; }
-        if (gs.gpu_mode == 1) window->set_gpu_present([&gs](void* hwnd, int w, int h, const uint32_t* ov, int ow, int oh, int ox, int oy) { return gs.present_gpu(hwnd, w, h, ov, ow, oh, ox, oy); });
+        if (gs.gpu_mode == 1)
+            window->set_gpu([&gs](void* hwnd, int slot) { return gs.snapshot_gpu(hwnd, slot); },
+                            [&gs](void* hwnd, int w, int h, int slot, const uint32_t* ov, int ow, int oh, int ox, int oy) {
+                                return gs.show_gpu(hwnd, w, h, slot, ov, ow, oh, ox, oy);
+                            });
         window->set_stats_source([&gs] { return Window::Stats{gs.game_frames, net_ping_ms()}; });
         if (const char* v = std::getenv("MGO_OVERLAY")) overlay = overlay || (*v && *v != '0');
         window->set_overlay(overlay);
@@ -392,6 +396,7 @@ int main(int argc, char** argv) {
                     watch_val = v;
                 }
             }
+            if (window) window->poll();   // (a queued frame due now is shown, even mid-VBlank)
             if (tick) break;
         } while (!emu.halted && emu.steps < max_steps && dev.vblanks == batch_vblanks);
     }

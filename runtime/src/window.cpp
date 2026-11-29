@@ -24,6 +24,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
+#include <deque>
+#include <thread>
 #include <cmath>
 #include <mmsystem.h>
 
@@ -275,8 +278,12 @@ PadConfig load_pad_config() {
 
 struct Window::Impl {
     HWND hwnd = nullptr;
-    bool closed = false, focused = true, shot = false, report = false, capture = false, state = false;
-    bool keys[256] = {};
+    // The window lives on its own thread (its message loop keeps running while the window
+    // is dragged or resized, which blocks the thread that pumps it): what the window
+    // procedure sets and the emulation thread reads is atomic.
+    std::thread ui;
+    std::atomic<bool> closed{false}, focused{true}, shot{false}, report{false}, capture{false}, state{false};
+    std::atomic<bool> keys[256] = {};
     BITMAPINFO bmi{};
     LARGE_INTEGER freq{}, base{}, last_present{}, title_at{};
     uint64_t vblanks = 0, vblanks_at_title = 0;
@@ -289,7 +296,18 @@ struct Window::Impl {
     DWORD shown_buttons = 0, shown_pov = JOY_POVCENTERED;   // (show_input: last state printed)
     int shown_axes[6] = {};
     LARGE_INTEGER joy_scan_at{};      // (look for a controller again about once a second)
-    Window::GpuPresent gpu_present;
+    Window::GpuSnapshot gpu_snapshot;
+    Window::GpuShow gpu_show;
+    // The frame queue: a snapshot of the displayed frame at each VBlank, shown one VBlank
+    // later at an exact time (from the emulation loop as that time comes), so the uneven
+    // cost of VBlanks (a 30 fps game does a whole frame's work in one of two) doesn't make
+    // frames reach the screen unevenly. GPU snapshots live in the renderer; GDI ones here.
+    struct Shot { bool gpu = false; LONGLONG deadline = 0; std::vector<uint32_t> px; uint32_t w = 0, h = 0; };
+    Shot shots[3];
+    std::deque<int> queue;            // slots waiting to be shown, oldest first
+    void show_shot(int slot);
+    void wait_until(LONGLONG target);   // (showing queued frames as their time comes)
+    void precise_wait(LONGLONG target);
     std::wstring title;
     Ds3Reader ds3;                    // DualShock 3 with pressure (DsHidMini SXS)
     PadMapping map;                   // canonical controls -> PS2 (standard, or PCSX2's [Pad1])
@@ -297,7 +315,7 @@ struct Window::Impl {
     bool ds3_seen = false;
     bool read_xinput_canon(CanonState& c);
     // Stats overlay: text drawn with GDI into a DIB section, redrawn when it changes.
-    bool overlay = false, overlay_dirty = true;
+    std::atomic<bool> overlay{false}, overlay_dirty{true};
     Window::StatsSource stats;
     uint64_t game_frames_at_title = 0;
     double game_fps = 0, speed = 0;
@@ -319,13 +337,14 @@ struct Window::Impl {
             switch (m) {
                 case WM_CLOSE: self->closed = true; return 0;
                 case WM_SETFOCUS: self->focused = true; break;
-                case WM_KILLFOCUS: self->focused = false; std::memset(self->keys, 0, sizeof self->keys); break;
+                case WM_KILLFOCUS: self->focused = false; for (auto& k : self->keys) k = false; break;
                 case WM_KEYDOWN: case WM_SYSKEYDOWN:
                     if (w == VK_F12 && !(l & (1 << 30))) self->shot = true;
                     if (w == VK_F11 && !(l & (1 << 30))) self->report = true;
                     if (w == VK_F10 && !(l & (1 << 30))) self->capture = true;
                     if (w == VK_F5 && !(l & (1 << 30))) self->state = true;
                     if (w == VK_F9 && !(l & (1 << 30))) { self->overlay = !self->overlay; self->overlay_dirty = true; }
+
                     if (w < 256) self->keys[w] = true;
                     if (w == VK_SHIFT) self->keys[(GetKeyState(VK_RSHIFT) & 0x8000) ? VK_RSHIFT : VK_LSHIFT] = true;
                     if (m == WM_SYSKEYDOWN && w != VK_F4) return 0;   // keep Alt from opening the menu
@@ -387,7 +406,7 @@ struct Window::Impl {
 void Window::Impl::draw_overlay(int cw, int ch) {
     int vw = cw, vh = cw * 3 / 4;   // (the 4:3 picture, letterboxed: as present)
     if (vh > ch) { vh = ch; vw = ch * 4 / 3; }
-    if (vw <= 0 || vh <= 0) { ov_w = ov_h = 0; return; }
+    if (vw <= 0 || vh <= 0) return;   // (minimised: keep the bitmap; nothing is presented now)
     int vx = (cw - vw) / 2, vy = (ch - vh) / 2;
     int fh = std::max(11, (int)std::lround(vh * 0.019));   // (Consolas: its height; Terminal: picks the scale)
     int scale = std::max(1, (int)std::lround(vh / 600.0));
@@ -531,7 +550,8 @@ void Window::Impl::draw_overlay(int cw, int ch) {
 
 Window::Window() : impl(new Impl) {}
 Window::~Window() {
-    if (impl->hwnd) DestroyWindow(impl->hwnd);
+    if (impl->hwnd) PostMessageW(impl->hwnd, WM_APP + 1, 0, 0);   // (the window thread destroys it and ends)
+    if (impl->ui.joinable()) impl->ui.join();
     if (impl->ov_dc) DeleteDC(impl->ov_dc);
     if (impl->ov_bmp) DeleteObject(impl->ov_bmp);
     if (impl->mask_dc) DeleteDC(impl->mask_dc);
@@ -550,11 +570,26 @@ bool Window::open(const std::string& title, int client_w, int client_h) {
     RECT r{0, 0, client_w, client_h};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     impl->title = std::wstring(title.begin(), title.end());
-    impl->hwnd = CreateWindowExW(0, CLASS_NAME, impl->title.c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                                 r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
-    if (!impl->hwnd) return false;
-    SetWindowLongPtrW(impl->hwnd, GWLP_USERDATA, (LONG_PTR)impl.get());
-    ShowWindow(impl->hwnd, SW_SHOW);
+    // The window and its message loop on their own thread: a drag or resize (Windows' modal
+    // move loop) then never stops emulation, presenting, sound or the network.
+    std::atomic<int> made{0};   // 1 ok, -1 failed
+    impl->ui = std::thread([this, inst, r, &made] {
+        Impl* d = impl.get();
+        d->hwnd = CreateWindowExW(0, CLASS_NAME, d->title.c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                                  r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
+        if (!d->hwnd) { made = -1; return; }
+        SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d);
+        ShowWindow(d->hwnd, SW_SHOW);
+        made = 1;
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_APP + 1) { DestroyWindow(d->hwnd); PostQuitMessage(0); continue; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    while (!made) Sleep(1);
+    if (made < 0) { impl->ui.join(); impl->hwnd = nullptr; return false; }
     QueryPerformanceFrequency(&impl->freq);
     QueryPerformanceCounter(&impl->base);
     impl->title_at = impl->base;
@@ -576,41 +611,121 @@ bool Window::open(const std::string& title, int client_w, int client_h) {
     return true;
 }
 
+// Waits until `target` (QPC ticks): a high-resolution timer to ~1.2 ms before, then a spin.
+void Window::Impl::precise_wait(LONGLONG target) {
+    static HANDLE timer = [] {
+        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (!h) { timeBeginPeriod(1); h = CreateWaitableTimerW(nullptr, TRUE, nullptr); }   // (older Windows)
+        return h;
+    }();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    double coarse = double(target - now.QuadPart) / double(freq.QuadPart) - 0.0012;
+    if (coarse > 0 && timer) {
+        LARGE_INTEGER rel;
+        rel.QuadPart = -(LONGLONG)(coarse * 1e7);   // (100 ns units, relative)
+        if (SetWaitableTimer(timer, &rel, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, 100);
+    }
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= target) return;
+        YieldProcessor();
+    }
+}
+
+void Window::Impl::show_shot(int slot) {
+    Shot& s = shots[slot];
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
+    if (overlay) draw_overlay(cw, ch);
+    bool ov = overlay && ov_bits && ov_w > 0;
+    if (!(s.gpu && gpu_show && gpu_show(hwnd, cw, ch, slot, ov ? ov_bits : nullptr, ov_w, ov_h, ov_x, ov_y)))
+        if (!s.px.empty()) present(s.px, s.w, s.h);
+    {   // MGO_PACE_STATS=1: how evenly frames were shown (per 600)
+        static const bool on = std::getenv("MGO_PACE_STATS") != nullptr;
+        static LARGE_INTEGER prev{};
+        static double sum = 0, sum2 = 0, worst = 0;
+        static int count = 0;
+        if (on) {
+            if (prev.QuadPart) {
+                double dt = double(now.QuadPart - prev.QuadPart) / double(freq.QuadPart) * 1000.0;
+                sum += dt; sum2 += dt * dt; worst = std::max(worst, std::fabs(dt - 1000.0 / 59.94)); count++;
+                if (count == 600) {
+                    double mean = sum / count;
+                    std::printf("[pace] present interval: mean %.3f ms, spread (sd) %.3f ms, worst off %.2f ms\n", mean, std::sqrt(std::max(0.0, sum2 / count - mean * mean)), worst);
+                    std::fflush(stdout);
+                    sum = sum2 = worst = 0; count = 0;
+                }
+            }
+            prev = now;
+        }
+    }
+    last_present = now;
+}
+
+void Window::Impl::wait_until(LONGLONG target) {
+    for (;;) {
+        LONGLONG next = target;
+        bool shot = !queue.empty() && shots[queue.front()].deadline < target;
+        if (shot) next = shots[queue.front()].deadline;
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart < next) precise_wait(next);
+        if (!shot) return;
+        int slot = queue.front();
+        queue.pop_front();
+        show_shot(slot);
+    }
+}
+
+void Window::poll() {
+    Impl& d = *impl;
+    if (d.queue.empty()) return;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (now.QuadPart < d.shots[d.queue.front()].deadline) return;
+    int slot = d.queue.front();   // (several due: only the newest is worth showing)
+    d.queue.pop_front();
+    while (!d.queue.empty() && now.QuadPart >= d.shots[d.queue.front()].deadline) { slot = d.queue.front(); d.queue.pop_front(); }
+    d.show_shot(slot);
+}
+
 bool Window::vblank(const FrameSource& source) {
     Impl& d = *impl;
-    MSG msg;
-    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    if (d.closed) return false;
+    if (d.closed) return false;   // (messages are handled on the window's own thread)
     d.vblanks++;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    double since_present = double(now.QuadPart - d.last_present.QuadPart) / double(d.freq.QuadPart);
-    if (since_present >= 1.0 / 62) {
-        RECT rc{};
-        GetClientRect(d.hwnd, &rc);
-        if (d.overlay) d.draw_overlay(rc.right - rc.left, rc.bottom - rc.top);
-        bool ov = d.overlay && d.ov_bits && d.ov_w > 0;
-        if (d.gpu_present && d.gpu_present(d.hwnd, rc.right - rc.left, rc.bottom - rc.top, ov ? d.ov_bits : nullptr, d.ov_w, d.ov_h, d.ov_x, d.ov_y)) {
-            d.last_present = now;
-        } else {
-        static std::vector<uint32_t> frame;
-        uint32_t w = 0, h = 0;
-        source(frame, w, h);
-        d.present(frame, w, h);
-        d.last_present = now;
-        }
-    }
-    // Pace: VBlank n is due at base + n / 59.94 s. Running behind by more than
-    // 0.1 s resets the schedule instead of bursting to catch up.
+    // VBlank n is due at base + n / 59.94 s; running behind by more than 0.1 s resets the
+    // schedule (and drops the queue) instead of bursting to catch up.
+    const double period = double(d.freq.QuadPart) / 59.94;
     bool fast = d.keys[VK_TAB];   // (keys are cleared when the window loses focus)
-    double due = double(d.vblanks) / 59.94;
-    double t = double(now.QuadPart - d.base.QuadPart) / double(d.freq.QuadPart);
-    if (fast || t - due > 0.1) {
-        d.base.QuadPart = now.QuadPart - (LONGLONG)(due * double(d.freq.QuadPart));
-    } else if (due > t) {
-        DWORD ms = (DWORD)((due - t) * 1000.0);
-        if (ms > 0) Sleep(ms);
+    LONGLONG due = d.base.QuadPart + (LONGLONG)(double(d.vblanks) * period);
+    if (fast || double(now.QuadPart - due) > 0.1 * double(d.freq.QuadPart)) {
+        d.base.QuadPart = now.QuadPart - (LONGLONG)(double(d.vblanks) * period);
+        due = now.QuadPart;
+        d.queue.clear();
     }
+    // This VBlank's picture into the queue, to be shown one VBlank from now (fast-forward:
+    // now, at most ~60 a second).
+    double since_present = double(now.QuadPart - d.last_present.QuadPart) / double(d.freq.QuadPart);
+    if (!fast || since_present >= 1.0 / 62) {
+        int slot = (int)(d.vblanks % 3);
+        for (auto it = d.queue.begin(); it != d.queue.end(); ++it) if (*it == slot) { d.queue.erase(it); break; }   // (overrun)
+        Impl::Shot& s = d.shots[slot];
+        s.gpu = d.gpu_snapshot && d.gpu_snapshot(d.hwnd, slot);
+        if (!s.gpu) source(s.px, s.w, s.h);
+        s.deadline = fast ? now.QuadPart : due + (LONGLONG)period;
+        d.queue.push_back(slot);
+        if (fast) poll();
+    }
+    // Pace: emulation of the next VBlank starts at this one's due time; queued frames are
+    // shown at theirs meanwhile (and from poll() during emulation).
+    d.wait_until(due);
+    QueryPerformanceCounter(&now);
     double since_title = double(now.QuadPart - d.title_at.QuadPart) / double(d.freq.QuadPart);
     if (since_title >= 1.0) {
         double fps = double(d.vblanks - d.vblanks_at_title) / since_title;
@@ -741,7 +856,7 @@ bool Window::Impl::read_joystick(PadInput& in) {
     return true;
 }
 
-void Window::set_gpu_present(GpuPresent p) { impl->gpu_present = std::move(p); }
+void Window::set_gpu(GpuSnapshot snapshot, GpuShow show) { impl->gpu_snapshot = std::move(snapshot); impl->gpu_show = std::move(show); }
 void Window::set_stats_source(StatsSource s) { impl->stats = std::move(s); }
 void Window::set_overlay(bool on) { impl->overlay = on; impl->overlay_dirty = true; }
 
@@ -798,25 +913,17 @@ PadInput Window::input() const {
 }
 
 bool Window::screenshot_requested() {
-    bool s = impl->shot;
-    impl->shot = false;
-    return s;
+    return impl->shot.exchange(false);
 }
 
 bool Window::report_requested() {
-    bool r = impl->report;
-    impl->report = false;
-    return r;
+    return impl->report.exchange(false);
 }
 
 bool Window::capture_requested() {
-    bool c = impl->capture;
-    impl->capture = false;
-    return c;
+    return impl->capture.exchange(false);
 }
 
 bool Window::state_requested() {
-    bool r = impl->state;
-    impl->state = false;
-    return r;
+    return impl->state.exchange(false);
 }

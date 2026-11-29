@@ -36,6 +36,10 @@ template <class IO> void emu_io(IO& io, Emu& e) {
 
 template <class IO> void kernel_io(IO& io, Kernel& k) {
     io.vec(k.threads);                       // Thread is plain data (state, counters, saved Cpu)
+    if constexpr (!IO::writing) {            // (parked HLE calls aren't kept: they run again)
+        for (auto& t : k.threads) if (t.state == ThreadState::HleWait) t.state = ThreadState::Ready;
+        k.hle_wake.clear();
+    }
     io_map_pod(io, k.semas);
     io.pod(k.current); io.pod(k.next_sema); io.pod(k.osd_config2);
     io.pod(k.heap_start); io.pod(k.heap_end);

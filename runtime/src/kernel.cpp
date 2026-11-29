@@ -380,7 +380,7 @@ void Kernel::syscall() {
             switch (t.state) {
                 case ThreadState::Running: st = 0x01; break;
                 case ThreadState::Ready: st = 0x02; break;
-                case ThreadState::Sleeping: st = 0x04; wait_type = 1; break;
+                case ThreadState::Sleeping: case ThreadState::HleWait: st = 0x04; wait_type = 1; break;
                 case ThreadState::WaitSema: st = 0x04; wait_type = 2; wait_id = (uint32_t)t.wait_sema; break;
                 case ThreadState::Dormant: st = 0x10; break;
                 case ThreadState::Dead: st = 0; break;   // deleted: a free slot (mrdUPnP waits for this)
@@ -628,7 +628,21 @@ bool Kernel::irq_pending_cached() const {
     return irq_cache;
 }
 
+void Kernel::hle_park(uint64_t cycles) {
+    threads[current].state = ThreadState::HleWait;
+    hle_wake[current] = (emu.dev ? emu.dev->cycles : 0) + cycles;
+    if (emu.dev) emu.dev->irq_epoch++;
+    reschedule();
+}
+
+bool Kernel::hle_due() const {
+    if (!emu.dev) return false;
+    for (auto& [tid, at] : hle_wake) if (at <= emu.dev->cycles) return true;
+    return false;
+}
+
 bool Kernel::irq_pending() const {
+    if (!hle_wake.empty() && hle_due()) return true;
     if (emu.dev && deliverable_intc(*this, *emu.dev)) return true;
     if (emu.dev && deliverable_dmac(*this, *emu.dev)) return true;
     if (due_alarm()) return true;
@@ -637,6 +651,17 @@ bool Kernel::irq_pending() const {
 }
 
 void Kernel::deliver_irq() {
+    // Parked threads whose time came: ready again (they re-run their hooked call).
+    if (!hle_wake.empty() && hle_due()) {
+        for (auto it = hle_wake.begin(); it != hle_wake.end();) {
+            if (it->second <= emu.dev->cycles) {
+                if (it->first < (int)threads.size() && threads[it->first].state == ThreadState::HleWait) threads[it->first].state = ThreadState::Ready;
+                it = hle_wake.erase(it);
+            } else ++it;
+        }
+        reschedule();
+        return;
+    }
     // INTC causes first (lowest cause number), then IOP packets (SIF0 DMA).
     if (uint32_t pend = emu.dev ? deliverable_intc(*this, *emu.dev) : 0) {
         int cause = __builtin_ctz(pend);
@@ -709,6 +734,7 @@ const Alarm* Kernel::due_alarm() const {
 uint64_t Kernel::cycles_to_next_alarm() const {
     uint64_t best = UINT64_MAX;
     for (auto& [id, a] : alarms) best = std::min(best, a.due > emu.dev->cycles ? a.due - emu.dev->cycles : 0);
+    for (auto& [tid, at] : hle_wake) best = std::min(best, at > emu.dev->cycles ? at - emu.dev->cycles : 0);
     return best;
 }
 
@@ -721,7 +747,7 @@ void Kernel::irq_return() {
 }
 
 std::string Kernel::describe_threads() const {
-    static const char* st[] = {"dormant", "ready", "running", "sleeping", "wait-sema", "dead"};
+    static const char* st[] = {"dormant", "ready", "running", "sleeping", "wait-sema", "dead", "waiting (network)"};
     std::ostringstream o;
     for (auto& t : threads) {
         if (t.id == 0) continue;

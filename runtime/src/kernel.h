@@ -10,7 +10,9 @@
 
 #include "emu.h"
 
-enum class ThreadState { Dormant, Ready, Running, Sleeping, WaitSema, Dead };
+// HleWait (last: savestates keep the others' values): parked by an HLE call (a socket call
+// that can't finish yet); woken at Kernel::hle_wake, it runs the hooked call again.
+enum class ThreadState { Dormant, Ready, Running, Sleeping, WaitSema, Dead, HleWait };
 
 struct Thread {
     int id = 0;
@@ -61,6 +63,9 @@ struct Kernel {
     mutable bool alarm_min_ok = false;       // earliest alarm due time is cached (checked every instruction)
     mutable uint64_t alarm_min = 0;
     uint64_t cycles_to_next_alarm() const;
+    std::map<int, uint64_t> hle_wake;        // parked threads (HleWait) -> EE cycle to wake them
+    void hle_park(uint64_t cycles);          // park the current thread for `cycles`, then it re-runs the hooked call
+    bool hle_due() const;
     void enter_handler(uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2);
 
     // Idle: no thread can run and nothing is pending. Fast-forward devices to the
