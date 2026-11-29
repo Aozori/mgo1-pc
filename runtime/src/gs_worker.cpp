@@ -153,7 +153,14 @@ void Gs::worker_loop(int k) {
         }
         GsCmd& c = ring[t % RING_SIZE];
         if (gpu_mode == 1) {
-            gs_gpu_push(*gpu, c);
+            if (c.kind == 6) {   // window snapshot (Gs::snapshot_gpu)
+                const uint32_t disp[7] = {(uint32_t)c.bb, (uint32_t)(c.bb >> 32), (uint32_t)c.pos, (uint32_t)(c.pos >> 32),
+                                          (uint32_t)c.rr, (uint32_t)(c.rr >> 32), c.dir & 0xFFFF};
+                if (!gs_gpu_snapshot(*gpu, snap_hwnd, disp, (int)(c.dir >> 16))) snap_failed.store(true);
+                snaps_done.fetch_add(1, std::memory_order_release);
+            } else {
+                gs_gpu_push(*gpu, c);
+            }
         } else if (c.kind == 5) {
             // Barrier: wait until every worker has reached it (so all finished what came before).
             uint64_t target = (++barriers_passed) * (uint64_t)nworkers;

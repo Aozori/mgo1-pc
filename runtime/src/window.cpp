@@ -302,7 +302,7 @@ struct Window::Impl {
     // later at an exact time (from the emulation loop as that time comes), so the uneven
     // cost of VBlanks (a 30 fps game does a whole frame's work in one of two) doesn't make
     // frames reach the screen unevenly. GPU snapshots live in the renderer; GDI ones here.
-    struct Shot { bool gpu = false; LONGLONG deadline = 0; std::vector<uint32_t> px; uint32_t w = 0, h = 0; };
+    struct Shot { bool gpu = false; LONGLONG deadline = 0, taken = 0; std::vector<uint32_t> px; uint32_t w = 0, h = 0; };
     Shot shots[3];
     std::deque<int> queue;            // slots waiting to be shown, oldest first
     void show_shot(int slot);
@@ -647,17 +647,20 @@ void Window::Impl::show_shot(int slot) {
     {   // MGO_PACE_STATS=1: how evenly frames were shown (per 600)
         static const bool on = std::getenv("MGO_PACE_STATS") != nullptr;
         static LARGE_INTEGER prev{};
-        static double sum = 0, sum2 = 0, worst = 0;
+        static double sum = 0, sum2 = 0, worst = 0, held = 0, held_max = 0;
         static int count = 0;
         if (on) {
+            double hd = double(now.QuadPart - s.taken) / double(freq.QuadPart) * 1000.0;   // (how long the queue held it)
+            held += hd; held_max = std::max(held_max, hd);
             if (prev.QuadPart) {
                 double dt = double(now.QuadPart - prev.QuadPart) / double(freq.QuadPart) * 1000.0;
                 sum += dt; sum2 += dt * dt; worst = std::max(worst, std::fabs(dt - 1000.0 / 59.94)); count++;
                 if (count == 600) {
                     double mean = sum / count;
-                    std::printf("[pace] present interval: mean %.3f ms, spread (sd) %.3f ms, worst off %.2f ms\n", mean, std::sqrt(std::max(0.0, sum2 / count - mean * mean)), worst);
+                    std::printf("[pace] present interval: mean %.3f ms, spread (sd) %.3f ms, worst off %.2f ms; queue delay mean %.1f ms, max %.1f ms\n",
+                                mean, std::sqrt(std::max(0.0, sum2 / count - mean * mean)), worst, held / count, held_max);
                     std::fflush(stdout);
-                    sum = sum2 = worst = 0; count = 0;
+                    sum = sum2 = worst = held = held_max = 0; count = 0;
                 }
             }
             prev = now;
@@ -718,7 +721,10 @@ bool Window::vblank(const FrameSource& source) {
         Impl::Shot& s = d.shots[slot];
         s.gpu = d.gpu_snapshot && d.gpu_snapshot(d.hwnd, slot);
         if (!s.gpu) source(s.px, s.w, s.h);
-        s.deadline = fast ? now.QuadPart : due + (LONGLONG)period;
+        // (MGO_FRAME_QUEUE=0: shown at this VBlank's own due time: lower latency, uneven on heavy scenes.)
+        static const bool queue_on = [] { const char* v = std::getenv("MGO_FRAME_QUEUE"); return !(v && v[0] == '0'); }();
+        s.deadline = fast ? now.QuadPart : due + (queue_on ? (LONGLONG)period : 0);
+        s.taken = now.QuadPart;
         d.queue.push_back(slot);
         if (fast) poll();
     }

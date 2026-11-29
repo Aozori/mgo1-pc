@@ -1008,13 +1008,32 @@ bool Gs::snapshot_gpu(void* hwnd, int slot) const {
     uint32_t disp[7] = {(uint32_t)(dispfb & 0x1FF) * 32, fbw, (uint32_t)(dispfb >> 15) & 0x1F, (uint32_t)(dispfb >> 32) & 0x7FF,
                         (uint32_t)(dispfb >> 43) & 0x7FF, std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640)),
                         std::max(1u, std::min(dh, 1024u))};
+    if (threaded) {   // a command in the worker's stream: it runs at this point of the drawing
+        flush_stage();
+        snap_hwnd = hwnd;
+        GsCmd& c = ring_slot();
+        c.kind = 6; c.excl = false;
+        c.bb = (uint64_t)disp[0] | (uint64_t)disp[1] << 32;
+        c.pos = (uint64_t)disp[2] | (uint64_t)disp[3] << 32;
+        c.rr = (uint64_t)disp[4] | (uint64_t)disp[5] << 32;
+        c.dir = disp[6] | (uint32_t)slot << 16;
+        ring_commit();
+        gs_publish();
+        slot_seq[slot % 3] = ++snaps_queued;
+        return !snap_failed.load();
+    }
     gpu_drain();
     return gs_gpu_snapshot(*gpu, hwnd, disp, slot);
 }
 
 bool Gs::show_gpu(void* hwnd, int cw, int ch, int slot, const uint32_t* overlay, int ow, int oh, int ox, int oy) const {
     if (gpu_mode != 1) return false;
-    gpu_drain();
+    if (threaded) {   // only until the worker ran this slot's snapshot (normally long done)
+        gs_publish();
+        while (snaps_done.load(std::memory_order_acquire) < slot_seq[slot % 3]) std::this_thread::yield();
+    } else {
+        gpu_drain();
+    }
     return gs_gpu_show(*gpu, hwnd, cw, ch, slot, overlay, ow, oh, ox, oy);
 }
 

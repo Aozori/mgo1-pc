@@ -159,7 +159,8 @@ struct Gs {
 
     // --- drawing thread (gs_worker.cpp) ---
     struct GsCmd {
-        uint8_t kind = 0;                 // 0 point, 1 sprite, 2 triangle, 3 transfer start, 4 transfer data, 5 barrier
+        uint8_t kind = 0;                 // 0 point, 1 sprite, 2 triangle, 3 transfer start, 4 transfer data, 5 barrier,
+                                          // 6 window snapshot (Vulkan: the displayed frame into a slot, in drawing order)
         bool excl = false;                // run by worker 0 alone (whole primitive), not split into bands
         DrawCtx d{};
         Vertex v[3];
@@ -204,6 +205,12 @@ struct Gs {
     bool screenshot(const std::string& path) const;   // the displayed frame as PNG
     bool present_gpu(void* hwnd, int cw, int ch, const uint32_t* overlay = nullptr, int ow = 0, int oh = 0, int ox = 0, int oy = 0) const;
     bool snapshot_gpu(void* hwnd, int slot) const;   // the window's frame queue: the displayed frame into slot 0-2
+    // (With the GPU worker the snapshot is a command it runs in order: no wait here; a show
+    // waits only until that command ran.)
+    mutable std::atomic<uint64_t> snaps_done{0};
+    mutable std::atomic<bool> snap_failed{false};
+    mutable uint64_t snaps_queued = 0, slot_seq[3] = {};
+    mutable void* snap_hwnd = nullptr;
     bool show_gpu(void* hwnd, int cw, int ch, int slot, const uint32_t* overlay, int ow, int oh, int ox, int oy) const;   // Vulkan mode: show the displayed frame from the GPU (false: use display_frame)
     void display_frame(std::vector<uint32_t>& out, uint32_t& w, uint32_t& h) const;   // displayed frame, 0x00BBGGRR
     bool vram_png(const std::string& path) const;     // all of VRAM as a 1024x1024 CT32 PNG

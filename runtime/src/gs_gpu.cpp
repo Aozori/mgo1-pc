@@ -164,6 +164,7 @@ struct GsGpu {
     bool show(void* hwnd, int cw, int ch, int slot, const uint32_t* ov, int ow, int oh, int ox, int oy);
     int show_slot = 0;
     std::string name;
+    std::mutex api;   // the entry points (gs_gpu_*): the GPU worker and the window's show can meet
 
     // ---- work queued since the last submit ----
     struct Region { uint32_t first, count; };   // 64-byte columns
@@ -1237,22 +1238,25 @@ void gs_gpu_free(GsGpu* g) {
     delete g;   // (the process is ending: Vulkan objects go with it)
 }
 
-void gs_gpu_push(GsGpu& g, const Gs::GsCmd& c) { g.push(c); }
+void gs_gpu_push(GsGpu& g, const Gs::GsCmd& c) { std::lock_guard<std::mutex> l(g.api); g.push(c); }
 void gs_gpu_quiet(GsGpu& g) { g.count_stats = false; }
 
 void gs_gpu_flush(GsGpu& g, uint32_t* vram_out) {
+    std::lock_guard<std::mutex> l(g.api);
     g.stats.flushes++;
     g.close_segment();
     g.submit(vram_out, nullptr);
 }
 
 void gs_gpu_flush_pages(GsGpu& g, uint32_t* vram_out, uint32_t first_page, uint32_t pages) {
+    std::lock_guard<std::mutex> l(g.api);
     g.stats.flushes++;
     g.close_segment();
     g.submit(vram_out, nullptr, first_page & 511, std::min<uint32_t>(pages, 512));
 }
 
 void gs_gpu_upload(GsGpu& g, const uint32_t* vram) {
+    std::lock_guard<std::mutex> l(g.api);
     g.close_segment();
     g.submit(nullptr, vram);
 }
@@ -1266,9 +1270,14 @@ void gs_gpu_take_counts(GsGpu& g, Gs& gs) {
 GsGpuStats gs_gpu_stats(const GsGpu& g) { return g.stats; }
 
 bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch, const uint32_t* ov, int ow, int oh, int ox, int oy) {
+    std::lock_guard<std::mutex> l(g.api);
     return g.present(hwnd, disp, cw, ch, ov, ow, oh, ox, oy);
 }
-bool gs_gpu_snapshot(GsGpu& g, void* hwnd, const uint32_t disp[7], int slot) { return g.snapshot(hwnd, disp, slot); }
+bool gs_gpu_snapshot(GsGpu& g, void* hwnd, const uint32_t disp[7], int slot) {
+    std::lock_guard<std::mutex> l(g.api);
+    return g.snapshot(hwnd, disp, slot);
+}
 bool gs_gpu_show(GsGpu& g, void* hwnd, int cw, int ch, int slot, const uint32_t* ov, int ow, int oh, int ox, int oy) {
+    std::lock_guard<std::mutex> l(g.api);
     return g.show(hwnd, cw, ch, slot, ov, ow, oh, ox, oy);
 }
