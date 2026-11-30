@@ -67,18 +67,23 @@ void dev_local_install(Emu& e, Hle& h);
 #include "kernel.h"
 
 int main(int argc, char** argv) {
-    if (std::getenv("MGO_FPU_CHOP")) {
-        // Experiment: PS2 rounding. The EE FPU and the VUs round toward zero and
-        // treat denormals as zero; SSE: RC = toward zero, FTZ, DAZ.
-        _mm_setcsr((_mm_getcsr() & ~0x6000u) | 0x6000u | 0x8000u | 0x0040u);
-        std::printf("FPU: round toward zero, flush denormals\n");
-    } else if (!std::getenv("MGO_FPU_DENORMALS")) {
-        // The EE FPU and the VUs have no denormals (they read and produce zero). On
-        // x86 an SSE operation that meets one takes a microcode assist (~100+ cycles):
-        // in grass-heavy scenes one multiply in VU1's vertex loop took ~40% of that
-        // loop. FTZ + DAZ on the emulation thread (the drawing threads keep their own
-        // state); MGO_FPU_DENORMALS=1 keeps x86 denormals (the old behaviour).
-        _mm_setcsr(_mm_getcsr() | 0x8000u | 0x0040u);
+    // PS2 float behaviour on the emulation thread (the EE FPU, VU0 and VU1 all run here;
+    // the drawing threads keep their own state):
+    // - Rounding toward zero (MXCSR RC = 11), as the EE FPU and the VUs do. Games rely on
+    //   it: MGS3 draws its snow-capped hills twice (rock, then snow blended over it with
+    //   a GEQUAL depth test) and the snow pass computes its Z separately with a small
+    //   bias; with x86 round-to-nearest some snow vertices came out 1 below the rock
+    //   and the snow vanished in triangle-shaped patches, frame to frame.
+    //   MGO_FPU_NEAREST=1 keeps x86 rounding (the old behaviour).
+    // - No denormals (FTZ + DAZ): the PS2 units read and produce zero, and on x86 an SSE
+    //   operation that meets one takes a microcode assist (~100+ cycles; in grass-heavy
+    //   scenes one multiply in VU1's vertex loop took ~40% of that loop).
+    //   MGO_FPU_DENORMALS=1 keeps x86 denormals.
+    {
+        uint32_t csr = _mm_getcsr();
+        if (!std::getenv("MGO_FPU_NEAREST")) csr = (csr & ~0x6000u) | 0x6000u;
+        if (!std::getenv("MGO_FPU_DENORMALS")) csr |= 0x8000u | 0x0040u;
+        _mm_setcsr(csr);
     }
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <image at 0x00100000> [--entry HEX] [--max-steps N] [--trace] [--trace-hw] [--quiet]\n", argv[0]);

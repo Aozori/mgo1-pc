@@ -277,27 +277,27 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         float X0 = uf(up[o + 2]), X1 = uf(up[o + 3]), X2 = uf(up[o + 4]);
         float Y0 = uf(up[o + 5]), Y1 = uf(up[o + 6]), Y2 = uf(up[o + 7]);
         float inv_area = uf(up[o + 8]);
-        float qx = float(x) + 0.5 + float(g_i) / float(g_S), qy = float(y) + 0.5 + float(g_j) / float(g_S);   // (this plane's sample)
+        float qx = float(x) + float(g_i) / float(g_S), qy = float(y) + float(g_j) / float(g_S);   // (this plane's sample; the GS samples at integer pixel positions)
         // Edge functions relative to a vertex of the edge (small terms near the triangle).
         float w0 = ((Y1 - Y2) * (qx - X1) + (X2 - X1) * (qy - Y1)) * inv_area;
         float w1 = ((Y2 - Y0) * (qx - X2) + (X0 - X2) * (qy - Y2)) * inv_area;
         float w2 = 1.0 - w0 - w1;
-        // Texture coordinates of a rendered texture: at the pixel centre without the offset.
+        // Texture coordinates of a rendered texture: at the pixel's own position without the offset.
         float t0 = w0, t1 = w1, t2 = w2;
         if ((up[o] & 0x200u) != 0u && (g_i | g_j) != 0u) {
-            float cx = float(x) + 0.5, cy = float(y) + 0.5;
+            float cx = float(x), cy = float(y);
             t0 = ((Y1 - Y2) * (cx - X1) + (X2 - X1) * (cy - Y1)) * inv_area;
             t1 = ((Y2 - Y0) * (cx - X2) + (X0 - X2) * (cy - Y2)) * inv_area;
             t2 = 1.0 - t0 - t1;
         }
-        // Coverage on exact edge values in 1/16 pixel (as Gs::draw_triangle): pixel
-        // centres on an edge belong to the triangle for which it is a left/top edge.
+        // Coverage on exact edge values in 1/16 pixel (as Gs::draw_triangle): sample
+        // points on an edge belong to the triangle for which it is a left/top edge.
         {
             // (in 1/(16 S) pixel: the plane's sample offset is exact too)
             int64_t S = int64_t(g_S);
             int64_t x0 = int64_t(round(X0 * 16.0)) * S, x1 = int64_t(round(X1 * 16.0)) * S, x2 = int64_t(round(X2 * 16.0)) * S;
             int64_t y0 = int64_t(round(Y0 * 16.0)) * S, y1 = int64_t(round(Y1 * 16.0)) * S, y2 = int64_t(round(Y2 * 16.0)) * S;
-            int64_t px = (int64_t(x) * 16 + 8) * S + int64_t(g_i) * 16, py = (int64_t(y) * 16 + 8) * S + int64_t(g_j) * 16;
+            int64_t px = int64_t(x) * 16 * S + int64_t(g_i) * 16, py = int64_t(y) * 16 * S + int64_t(g_j) * 16;
             int64_t a0 = y1 - y2, b0 = x2 - x1, a1 = y2 - y0, b1 = x0 - x2, a2 = y0 - y1, b2 = x1 - x0;
             int64_t e0 = a0 * (px - x1) + b0 * (py - y1);
             int64_t e1 = a1 * (px - x2) + b1 * (py - y2);

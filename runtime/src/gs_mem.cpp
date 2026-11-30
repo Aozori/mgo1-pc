@@ -299,13 +299,16 @@ void Gs::vertex_kick(bool draw) {
     else { verts[0] = verts[1]; verts[1] = verts[2]; verts[2] = v; }   // strips keep the last two
     auto need = [&](uint32_t n) { return nverts >= n; };
     // A line is drawn as a one-pixel-wide quad (two triangles) offset by one pixel
-    // across its major axis: with pixel centres and the top-left rule that covers
-    // the pixels a line walk rounds to, end pixel excluded, so the corners of a
-    // line strip are drawn once. Flat lines take the second vertex's colour.
-    auto line = [&](const Vertex& a, const Vertex& b) {
+    // across its major axis and moved half a pixel up-left: triangles are sampled at
+    // integer pixel positions, so that covers the pixels a line walk rounds to, end
+    // pixel excluded, and the corners of a line strip are drawn once. Flat lines take
+    // the second vertex's colour.
+    auto line = [&](const Vertex& a0, const Vertex& b0) {
         if (!draw) return;
-        int dx = b.x - a.x, dy = b.y - a.y;
+        int dx = b0.x - a0.x, dy = b0.y - a0.y;
         if (!dx && !dy) return;
+        Vertex a = a0, b = b0;
+        a.x -= 8; a.y -= 8; b.x -= 8; b.y -= 8;
         Vertex a1 = a, a2 = a, b2 = b;
         if (std::abs(dx) >= std::abs(dy)) { a2.y += 16; b2.y += 16; } else { a2.x += 16; b2.x += 16; }
         if (!(prim & 0x08)) { a1.r = a2.r = b.r; a1.g = a2.g = b.g; a1.b = a2.b = b.b; a1.a = a2.a = b.a; }
@@ -870,9 +873,13 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
     double A0 = (double)Y[1] - Y[2], B0 = (double)X[2] - X[1], C0 = (double)X[1] * Y[2] - (double)X[2] * Y[1];
     double A1 = (double)Y[2] - Y[0], B1 = (double)X[0] - X[2], C1 = (double)X[2] * Y[0] - (double)X[0] * Y[2];
     double A2 = (double)Y[0] - Y[1], B2 = (double)X[1] - X[0], C2 = (double)X[0] * Y[1] - (double)X[1] * Y[0];
-    // Coverage is decided on the exact edge values (12.4 coordinates and pixel centres
-    // make every term an exact multiple of 1/256 in double) with a top-left rule: a
-    // pixel centre exactly on an edge belongs to the triangle for which that edge is a
+    // Pixels are sampled at their integer coordinates (x, y), not at (x + 0.5, y + 0.5):
+    // the GS covers rows ceil(top) .. ceil(bottom) - 1, as for sprites. (Sampling at the
+    // centre shifted triangles half a pixel up-left of sprites: MGS3's timer box, a band
+    // of sprites between gradient triangles, had a one-row gap under its top gradient.)
+    // Coverage is decided on the exact edge values (12.4 coordinates and integer pixel
+    // positions make every term an exact multiple of 1/256 in double) with a top-left
+    // rule: a sample point exactly on an edge belongs to the triangle for which that edge is a
     // left or top edge, so two triangles sharing an edge draw each pixel on it exactly
     // once (testing rounded float weights could drop it from both, or draw it twice).
     // The edges are oriented so the interior is positive; the rule becomes a bias of
@@ -899,8 +906,8 @@ void Gs::draw_triangle(const DrawCtx& d, Raster& rs, const Vertex& a, const Vert
     dispatch_shade(d, rs, pick_shade(d, rs), [&](auto sh) {
     for (int y = ys; y <= ye; y++) {
         if (!owns_row(rs, y)) { y |= 7; continue; }   // skip the rest of another worker's band
-        double py = y + 0.5;
-        double e0 = A0 * (minx + 0.5) + B0 * py + C0 + k0, e1 = A1 * (minx + 0.5) + B1 * py + C1 + k1, e2 = A2 * (minx + 0.5) + B2 * py + C2 + k2;
+        double py = y;   // (the GS samples at the pixel's integer coordinates, as for sprites)
+        double e0 = A0 * minx + B0 * py + C0 + k0, e1 = A1 * minx + B1 * py + C1 + k1, e2 = A2 * minx + B2 * py + C2 + k2;
         for (int x = minx; x < xs; x++) { e0 += A0; e1 += A1; e2 += A2; }
         for (int x = xs; x <= xe; x++, e0 += A0, e1 += A1, e2 += A2) {
             if (!(e0 > 0) || !(e1 > 0) || !(e2 > 0)) continue;

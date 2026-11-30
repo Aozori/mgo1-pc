@@ -3,7 +3,8 @@
 // fd = 10..6, funct = 5..0. funct 0x3C..0x3F selects the second table, indexed
 // by ((w >> 6) & 0x1F) << 2 | (w & 3).
 // FMAC results set MAC/status flags (overflow clamps to +-max, denormals flush);
-// not modeled: PS2 float rounding (truncation) and NaN/Inf inputs,
+// rounding toward zero comes from the emulation thread's MXCSR (main.cpp); not modeled:
+// NaN/Inf inputs,
 // VCALLMS/VCALLMSR run VU0 microprograms through Gs::vu0_run (gs_vif0.cpp).
 #include "vu0.h"
 
