@@ -147,7 +147,12 @@ uint sample_texture(Ctx d, float u, float v) {   // (as Gs::sample_texture)
     uint fx = uint(iu) & 15u, fy = uint(iv) & 15u;
     uint xa = wrap_coord(x0, d.tw, d.wms, d.minu, d.maxu), xb = wrap_coord(x0 + 1, d.tw, d.wms, d.minu, d.maxu);
     uint ya = wrap_coord(y0, d.th, d.wmt, d.minv, d.maxv), yb = wrap_coord(y0 + 1, d.th, d.wmt, d.minv, d.maxv);
-    uint c00 = texel(d, xa, ya), c10 = texel(d, xb, ya), c01 = texel(d, xa, yb), c11 = texel(d, xb, yb);
+    // A texel with weight 0 doesn't change the result (fx = 0: the right column, fy = 0:
+    // the bottom row), so it isn't fetched: 2D passes sample at texel centres.
+    uint c00 = texel(d, xa, ya);
+    uint c10 = fx != 0u ? texel(d, xb, ya) : 0u;
+    uint c01 = fy != 0u ? texel(d, xa, yb) : 0u;
+    uint c11 = fx != 0u && fy != 0u ? texel(d, xb, yb) : 0u;
     uint outc = 0u;
     for (int sh = 0; sh < 32; sh += 8) {
         uint top = ((c00 >> sh) & 0xFFu) * (16u - fx) + ((c10 >> sh) & 0xFFu) * fx;
@@ -270,13 +275,15 @@ bool covers(int64_t e, int64_t a, int64_t b) { return e > 0 || (e == 0 && (a > 0
 uint run_prim(uint o, int x, int y, int phase, uint texel) {
     uint kind = up[o] & 0xFFu;
     g_snap = (up[o] & 0x100u) != 0u;
+    // (Coverage is decided before the context and the rest are loaded: most pixels of a
+    // tile list's large primitives are outside them.)
     if (kind == 1u) {
-        Ctx d = load_ctx(up[o + 1]);
         int x0 = int(up[o + 2]), y0 = int(up[o + 3]), x1 = int(up[o + 4]), y1 = int(up[o + 5]);
         float u0 = uf(up[o + 6]), v0 = uf(up[o + 7]), u1 = uf(up[o + 8]), v1 = uf(up[o + 9]);
         // Covered: the pixel's (plane-offset) corner within [x0, x1) x [y0, y1), in 1/(16 S).
         int S = int(g_S), sx = x * 16 * S + 16 * int(g_i), sy = y * 16 * S + 16 * int(g_j);
         if (sx < x0 * S || sx >= x1 * S || sy < y0 * S || sy >= y1 * S) return 0u;
+        Ctx d = load_ctx(up[o + 1]);
         bool rt = (up[o] & 0x200u) != 0u;   // (a rendered texture: no offset on its coordinates)
         float jx = rt ? 0.0 : float(g_i) / float(g_S), jy = rt ? 0.0 : float(g_j) / float(g_S);
         float dx = float(x1 - x0) / 16.0, dy = float(y1 - y0) / 16.0;
@@ -286,23 +293,8 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
                      u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy, up[o + 11], phase, texel, float(up[o + 12]));
     } else if (kind == 2u) {
-        Ctx d = load_ctx(up[o + 1]);
         float X0 = uf(up[o + 2]), X1 = uf(up[o + 3]), X2 = uf(up[o + 4]);
         float Y0 = uf(up[o + 5]), Y1 = uf(up[o + 6]), Y2 = uf(up[o + 7]);
-        float inv_area = uf(up[o + 8]);
-        float qx = float(x) + float(g_i) / float(g_S), qy = float(y) + float(g_j) / float(g_S);   // (this plane's sample; the GS samples at integer pixel positions)
-        // Edge functions relative to a vertex of the edge (small terms near the triangle).
-        float w0 = ((Y1 - Y2) * (qx - X1) + (X2 - X1) * (qy - Y1)) * inv_area;
-        float w1 = ((Y2 - Y0) * (qx - X2) + (X0 - X2) * (qy - Y2)) * inv_area;
-        float w2 = 1.0 - w0 - w1;
-        // Texture coordinates of a rendered texture: at the pixel's own position without the offset.
-        float t0 = w0, t1 = w1, t2 = w2;
-        if ((up[o] & 0x200u) != 0u && (g_i | g_j) != 0u) {
-            float cx = float(x), cy = float(y);
-            t0 = ((Y1 - Y2) * (cx - X1) + (X2 - X1) * (cy - Y1)) * inv_area;
-            t1 = ((Y2 - Y0) * (cx - X2) + (X0 - X2) * (cy - Y2)) * inv_area;
-            t2 = 1.0 - t0 - t1;
-        }
         // Coverage on exact edge values in 1/16 pixel (as Gs::draw_triangle): sample
         // points on an edge belong to the triangle for which it is a left/top edge.
         {
@@ -317,6 +309,21 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
             int64_t e2 = a2 * (px - x0) + b2 * (py - y0);
             int64_t s = (b2 * a1 - a2 * b1) > 0 ? int64_t(1) : int64_t(-1);   // orientation (sign of e0+e1+e2)
             if (!covers(e0 * s, a0 * s, b0 * s) || !covers(e1 * s, a1 * s, b1 * s) || !covers(e2 * s, a2 * s, b2 * s)) return 0u;
+        }
+        Ctx d = load_ctx(up[o + 1]);
+        float inv_area = uf(up[o + 8]);
+        float qx = float(x) + float(g_i) / float(g_S), qy = float(y) + float(g_j) / float(g_S);   // (this plane's sample; the GS samples at integer pixel positions)
+        // Edge functions relative to a vertex of the edge (small terms near the triangle).
+        float w0 = ((Y1 - Y2) * (qx - X1) + (X2 - X1) * (qy - Y1)) * inv_area;
+        float w1 = ((Y2 - Y0) * (qx - X2) + (X0 - X2) * (qy - Y2)) * inv_area;
+        float w2 = 1.0 - w0 - w1;
+        // Texture coordinates of a rendered texture: at the pixel's own position without the offset.
+        float t0 = w0, t1 = w1, t2 = w2;
+        if ((up[o] & 0x200u) != 0u && (g_i | g_j) != 0u) {
+            float cx = float(x), cy = float(y);
+            t0 = ((Y1 - Y2) * (cx - X1) + (X2 - X1) * (cy - Y1)) * inv_area;
+            t1 = ((Y2 - Y0) * (cx - X2) + (X0 - X2) * (cy - Y2)) * inv_area;
+            t2 = 1.0 - t0 - t1;
         }
         uint ca = up[o + 15], cb = up[o + 16], cc = up[o + 17];
         float r, g, bb, al;
