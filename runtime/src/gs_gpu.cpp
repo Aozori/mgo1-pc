@@ -62,13 +62,15 @@ constexpr size_t UP_BYTES = 16u << 20;  // upload buffer per ring
 // Segments queued before a submit (MGO_GPU_SEGS; 8 cost ~10% on effect-heavy frames: thermal
 // goggles make ~1,500 segments a frame, and each submit has driver and fence costs).
 const size_t SEGS_PER_SUBMIT = [] { const char* v = std::getenv("MGO_GPU_SEGS"); return v ? (size_t)std::max(1, std::atoi(v)) : (size_t)32; }();
-constexpr int RINGS = 3;                // submits in flight (the GPU works while emulation goes on)
+constexpr int RINGS = 6;                // submits in flight (the GPU works while emulation goes on; 3 left heavy 3x
+                                        // frames waiting: a game frame of thermal goggles is ~8 submits)
 constexpr size_t VRAM_BYTES = 4u << 20;
 constexpr uint32_t TILES = 256 * 256;  // 8x8 tiles over 2048x2048
 
 struct Buffer { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void* map = nullptr; };
 
 inline uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+inline float uintBitsToFloat(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 
 }  // namespace
 
@@ -98,7 +100,8 @@ struct GsGpu {
     // per kind of segment in the report (seg_report).
     static constexpr uint32_t SEGQ = 64;
     VkQueryPool seg_q = VK_NULL_HANDLE;
-    struct SegInfo { uint32_t prims, tiles; bool snap; };
+    struct SegInfo { uint32_t prims, tiles; bool snap; uint32_t desc[4]; };
+    std::FILE* seg_log = nullptr;   // MGO_GPU_SEGLOG=file (with MGO_GPU_SEGTIME): one line per timed segment
     std::vector<SegInfo> seg_info[RINGS];
     struct SegBucket { uint64_t n = 0, ns = 0, prims = 0, tiles = 0; };
     SegBucket seg_b[7];   // by primitive count: 1, 2-8, 9-64, 65-512, 513+; snapshot segments; untimed (past SEGQ)
@@ -113,7 +116,11 @@ struct GsGpu {
                 int b = v[k].snap ? 5 : p <= 1 ? 0 : p <= 8 ? 1 : p <= 64 ? 2 : p <= 512 ? 3 : 4;
                 SegBucket& sb = seg_b[b];
                 sb.n++; sb.prims += p; sb.tiles += v[k].tiles;
-                if (t[k] > prev) sb.ns += (uint64_t)((double)(t[k] - prev) * ts_period_ns);
+                uint64_t ns = t[k] > prev ? (uint64_t)((double)(t[k] - prev) * ts_period_ns) : 0;
+                sb.ns += ns;
+                if (seg_log)
+                    std::fprintf(seg_log, "%llu ns %u prims %u tiles%s kind %X fbp %X/%X tbp %X/%X\n", (unsigned long long)ns, p, v[k].tiles,
+                                 v[k].snap ? " snap" : "", v[k].desc[0], v[k].desc[1] & 0xFFFF, v[k].desc[1] >> 16, v[k].desc[2], v[k].desc[3]);
                 prev = std::max(prev, t[k]);
             }
         }
@@ -230,6 +237,7 @@ struct GsGpu {
         std::memcpy(tex_key, k, sizeof k); tex_gen = rendered_gen;
         return tex_hit;
     }
+
     struct Rect;
     void scale_rect(const Gs::DrawCtx& d, Rect& r);
     // (scaled) the pages a draw writes now hold rendered, per-plane data
@@ -243,12 +251,14 @@ struct GsGpu {
         if (z) mark_pages(Gs::page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
         tgt_gen = rendered_gen;
     }
+    struct TriCull { double a[3] = {}, b[3] = {}, c[3] = {}; bool on = false; };   // close_segment: a triangle's edges (inside >= 0)
+    std::vector<TriCull> cull;
     std::vector<uint32_t> bin_tmp;   // close_segment: tile records and indices before they're copied up
     std::mutex api;   // the entry points (gs_gpu_*): the GPU worker and the window's show can meet
 
     // ---- work queued since the last submit ----
     struct Region { uint32_t first, count; };   // 64-byte columns
-    struct Seg { uint32_t tiles_off = 0, ntiles = 0, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; };
+    struct Seg { uint32_t tiles_off = 0, ntiles = 0, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; uint32_t desc[4] = {}; };
     std::vector<Seg> segs;
     size_t up_used = 0;
 
@@ -542,6 +552,7 @@ bool GsGpu::init(std::string& info) {
         if (queries && st && st[0] == '1') {
             qpi.queryCount = SEGQ * RINGS;
             if (vkCreateQueryPool(dev, &qpi, nullptr, &seg_q) != VK_SUCCESS) seg_q = VK_NULL_HANDLE;
+            if (const char* lp = std::getenv("MGO_GPU_SEGLOG")) seg_log = std::fopen(lp, "w");
         }
     }
     info = name + (upload_local ? "" : " (uploads from host memory)");
@@ -598,16 +609,49 @@ void GsGpu::close_segment() {
     for (uint32_t w : read_list) batch_read[w] = 0;
     read_list.clear();
     if (rects.empty()) { seg_ctx.clear(); seg_data.clear(); return; }
+    // Triangles over more than a few tiles go only to the tiles they can touch (bounding
+    // boxes of big or thin triangles hold many tiles they miss, and every pixel of those
+    // would test the triangle): a tile is skipped when it lies wholly outside one edge.
+    // Conservative: the tile is grown by a pixel and the edges are evaluated in double.
+    cull.assign(rects.size(), TriCull{});
+    for (size_t p = 0; p < rects.size(); p++) {
+        const Rect& r = rects[p];
+        const uint32_t* w = &prims[p * PRIM_WORDS];
+        if ((w[0] & 0xFF) != 2 || (uint32_t)(r.tx1 - r.tx0 + 1) * (uint32_t)(r.ty1 - r.ty0 + 1) <= 2) continue;
+        double X[3], Y[3];
+        for (int i = 0; i < 3; i++) { X[i] = uintBitsToFloat(w[2 + i]); Y[i] = uintBitsToFloat(w[5 + i]); }
+        double area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+        if (area == 0) continue;
+        double sg = area > 0 ? 1.0 : -1.0;
+        TriCull& c = cull[p];
+        for (int k = 0; k < 3; k++) {   // edge k: from vertex k+1 to k+2 (as the shader's e0..e2)
+            int i = (k + 1) % 3, j = (k + 2) % 3;
+            c.a[k] = sg * (Y[i] - Y[j]); c.b[k] = sg * (X[j] - X[i]);
+            c.c[k] = -(c.a[k] * X[i] + c.b[k] * Y[i]);
+        }
+        c.on = true;
+    }
+    auto hits = [&](size_t p, uint32_t tx, uint32_t ty) {
+        const TriCull& c = cull[p];
+        if (!c.on) return true;
+        double x0 = tx * 8.0 - 1.0, x1 = tx * 8.0 + 9.0, y0 = ty * 8.0 - 1.0, y1 = ty * 8.0 + 9.0;
+        for (int k = 0; k < 3; k++)
+            if (c.a[k] * (c.a[k] > 0 ? x1 : x0) + c.b[k] * (c.b[k] > 0 ? y1 : y0) + c.c[k] < 0) return false;
+        return true;
+    };
     // Bin into tiles: count, offsets for the touched tiles, then fill in order.
     touched.clear();
     size_t entries = 0;
-    for (const Rect& r : rects)
+    for (size_t p = 0; p < rects.size(); p++) {
+        const Rect& r = rects[p];
         for (uint32_t ty = r.ty0; ty <= r.ty1; ty++)
             for (uint32_t tx = r.tx0; tx <= r.tx1; tx++) {
+                if (!hits(p, tx, ty)) continue;
                 uint32_t t = ty * 256 + tx;
                 if (tile_count[t]++ == 0) touched.push_back(t);
                 entries++;
             }
+    }
     size_t words = prims.size() + seg_ctx.size() + seg_data.size() / 4 + 4 + touched.size() * 3 + entries + 64;
     if (((up_used + 15) & ~(size_t)15) + words * 4 > UP_BYTES) submit(nullptr, nullptr);   // ring full: run what is queued
     Seg s;
@@ -615,6 +659,13 @@ void GsGpu::close_segment() {
     s.regions = std::move(regions);
     s.ntiles = (uint32_t)touched.size();
     s.nprims = (uint32_t)rects.size();
+    if (seg_log && !prims.empty()) {   // (first primitive: kind word, frame base / format, texture base, format)
+        s.desc[0] = prims[0];
+        if ((prims[0] & 0xFF) <= 2 && !seg_ctx.empty()) {
+            const uint32_t* c = &seg_ctx[(size_t)prims[1] * CTX_WORDS];
+            s.desc[1] = c[10] | c[12] << 16; s.desc[2] = c[25] ? c[26] : 0; s.desc[3] = c[28];
+        }
+    }
     uint32_t ctx_off = alloc(seg_ctx.size()), data_off = alloc(seg_data.size() / 4 + 4);
     s.prims_off = alloc(prims.size());
     s.tiles_off = alloc((size_t)s.ntiles * 3);
@@ -651,7 +702,8 @@ void GsGpu::close_segment() {
     for (uint32_t p = 0; p < (uint32_t)rects.size(); p++) {
         const Rect& r = rects[p];
         for (uint32_t ty = r.ty0; ty <= r.ty1; ty++)
-            for (uint32_t tx = r.tx0; tx <= r.tx1; tx++) ix[tile_count[ty * 256 + tx]++] = p;
+            for (uint32_t tx = r.tx0; tx <= r.tx1; tx++)
+                if (hits(p, tx, ty)) ix[tile_count[ty * 256 + tx]++] = p;
     }
     for (uint32_t t : touched) tile_count[t] = 0;
     std::memcpy(u + s.tiles_off, tr, (size_t)s.ntiles * 3 * 4);
@@ -971,7 +1023,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         if (seg_q) {
             if (seg_info[cur].size() < SEGQ) {
                 vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, seg_q, (uint32_t)(cur * SEGQ + seg_info[cur].size()));
-                seg_info[cur].push_back({s.nprims, s.ntiles, s.snap});
+                seg_info[cur].push_back({s.nprims, s.ntiles, s.snap, {s.desc[0], s.desc[1], s.desc[2], s.desc[3]}});
             } else {
                 seg_b[6].n++; seg_b[6].prims += s.nprims; seg_b[6].tiles += s.ntiles;
             }
