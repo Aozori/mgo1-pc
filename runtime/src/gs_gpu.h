@@ -44,4 +44,6 @@ bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch
 // The window's frame queue: the displayed frame into snapshot slot 0-2 (at a VBlank), and a
 // slot shown later (the overlay as gs_gpu_present's). False: not possible (use GDI).
 bool gs_gpu_snapshot(GsGpu& g, void* hwnd, const uint32_t disp[7], int slot);
+uint32_t gs_gpu_scale(const GsGpu& g);                               // resolution scale (MGO_SCALE)
+void gs_gpu_read_plane(GsGpu& g, uint32_t plane, uint32_t* out);    // one plane of GS memory (4 MB) back
 bool gs_gpu_show(GsGpu& g, void* hwnd, int cw, int ch, int slot, const uint32_t* overlay, int ow, int oh, int ox, int oy);

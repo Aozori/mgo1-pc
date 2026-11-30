@@ -2,6 +2,7 @@
 #include "gs_gpu.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -143,7 +144,7 @@ struct GsGpu {
     VkDescriptorSet disp_set = VK_NULL_HANDLE;
     // p: fbp fbw psm dbx dby w h, slot row offset; mode 1 snapshot (display pass into a slot), 2 show (a slot
     // to the swapchain, overlay, present), 3 both; overlay rect.
-    struct PresentReq { uint32_t p[8]; int mode = 3; uint32_t image; VkSemaphore wait, signal; int ow = 0, oh = 0, ox = 0, oy = 0; };
+    struct PresentReq { uint32_t p[9]; int mode = 3; uint32_t image; VkSemaphore wait, signal; int ow = 0, oh = 0, ox = 0, oy = 0; };
     // The window's stats overlay, blended over the presented image (gs_overlay.comp): per
     // ring one buffer = the overlay (premultiplied 0xAARRGGBB) + the image pixels under it.
     Buffer ov_buf[RINGS];
@@ -164,6 +165,22 @@ struct GsGpu {
     bool show(void* hwnd, int cw, int ch, int slot, const uint32_t* ov, int ow, int oh, int ox, int oy);
     int show_slot = 0;
     std::string name;
+    // Resolution scaling (MGO_SCALE = S, 1-4): GS memory and the snapshot are S*S planes of
+    // 4 MB (gs_raster.comp); plane 0 is the native rendering (read back as before).
+    uint32_t scale = 1, planes = 1;
+    uint32_t read_plane = 0;                   // the plane a readback copies (screenshots at scale)
+    uint32_t slot_W = 2048, slot_H = 1024;     // a display snapshot slot (scaled pixels)
+    std::bitset<512> rendered;                 // pages last written by drawing (their planes differ): kind bit 9
+    void mark_pages(Gs::PageSpan s, bool v) { for (uint32_t i = 0; i < s.count; i++) rendered[(s.first + i) & 511] = v; }
+    bool any_page(Gs::PageSpan s) const { for (uint32_t i = 0; i < s.count; i++) if (rendered[(s.first + i) & 511]) return true; return false; }
+    struct Rect;
+    void scale_rect(const Gs::DrawCtx& d, Rect& r);
+    // (scaled) the pages a draw writes now hold rendered, per-plane data
+    void mark_target(const Gs::DrawCtx& d) {
+        if (scale <= 1) return;
+        mark_pages(Gs::page_span(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
+        if (d.zte && d.zwrite) mark_pages(Gs::page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
+    }
     std::mutex api;   // the entry points (gs_gpu_*): the GPU worker and the window's show can meet
 
     // ---- work queued since the last submit ----
@@ -371,7 +388,10 @@ bool GsGpu::init(std::string& info) {
     vkGetDeviceQueue(dev, qfam, 0, &queue);
 
     const VkBufferUsageFlags ssbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, src = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, dst = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    bool ok = make_buffer(vram, VRAM_BYTES, ssbo | src | dst, false) && make_buffer(snap, VRAM_BYTES, ssbo | dst, false) &&
+    if (const char* v = std::getenv("MGO_SCALE")) scale = (uint32_t)std::clamp(std::atoi(v), 1, 4);
+    planes = scale * scale;
+    if (scale > 1) { slot_W = 768 * scale; slot_H = 640 * scale; }   // (a 768 x 640 picture at most, scaled)
+    bool ok = make_buffer(vram, VRAM_BYTES * planes, ssbo | src | dst, false) && make_buffer(snap, VRAM_BYTES * planes, ssbo | dst, false) &&
               make_buffer(readback, VRAM_BYTES, src | dst, true, false, true);
     for (int i = 0; i < RINGS && ok; i++) ok = make_buffer(rings[i].up, UP_BYTES, ssbo, true, true);
     if (!ok) {
@@ -395,7 +415,7 @@ bool GsGpu::init(std::string& info) {
     dli.bindingCount = 3;
     dli.pBindings = b;
     vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl);
-    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &dsl;
@@ -457,6 +477,7 @@ bool GsGpu::init(std::string& info) {
         if (vkCreateQueryPool(dev, &qpi, nullptr, &queries) != VK_SUCCESS) queries = VK_NULL_HANDLE;
     }
     info = name + (upload_local ? "" : " (uploads from host memory)");
+    if (scale > 1) info += ", " + std::to_string(scale) + "x resolution";
     return true;
 }
 
@@ -602,6 +623,15 @@ GsGpu::Rect rect_of(int x0, int y0, int x1, int y1) {   // inclusive pixel bound
 uint32_t rgba(const Gs::Vertex& v) { return (v.r & 0xFF) | (v.g & 0xFF) << 8 | (v.b & 0xFF) << 16 | (v.a & 0xFF) << 24; }
 }  // namespace
 
+// Scaled: a plane's sample sits up to (S-1)/S pixel right / below the pixel's own, so a
+// primitive can cover the pixel left of / above its native box: one more pixel there
+// (within the scissor), for the tiles and the hazard tracking.
+void GsGpu::scale_rect(const Gs::DrawCtx& d, Rect& r) {
+    if (scale <= 1) return;
+    int x0 = std::max({(int)r.x0 - 1, 0, d.scax0}), y0 = std::max({(int)r.y0 - 1, 0, d.scay0});
+    r = rect_of(x0, y0, r.x1, r.y1);
+}
+
 bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
     const Gs::DrawCtx& d = c.d;
     std::memset(w, 0, PRIM_WORDS * 4);
@@ -623,6 +653,8 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[6] = fbits(u0); w[7] = fbits(v0); w[8] = fbits(u1); w[9] = fbits(v1);
         w[10] = rgba(b); w[11] = b.z; w[12] = b.f;
         out = rect_of(px0, py0, px1 - 1, py1 - 1);
+        scale_rect(d, out);
+        if (scale > 1 && d.tme && any_page(Gs::page_span(d.tbp, d.tbw, d.tpsm, d.tw, d.th))) w[0] |= 0x200; mark_target(d);
         return true;
     } else if (c.kind == 2) {   // triangle (as Gs::draw_triangle)
         if (count_stats) n_triangles++;
@@ -649,6 +681,8 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[21] = (d.gouraud ? 1u : 0u) | (persp ? 2u : 0u);
         w[25] = (v[0]->f & 0xFF) | (v[1]->f & 0xFF) << 8 | (v[2]->f & 0xFF) << 16;
         out = rect_of(xs, ys, xe, ye);
+        scale_rect(d, out);
+        if (scale > 1 && d.tme && any_page(Gs::page_span(d.tbp, d.tbw, d.tpsm, d.tw, d.th))) w[0] |= 0x200; mark_target(d);
         return true;
     } else if (c.kind == 0) {   // point
         const Gs::Vertex& p = c.v[0];
@@ -657,7 +691,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         float u, t;
         gs.tex_coords(d, p, u, t);
         w[0] = 0; w[1] = ctx_index(d);
-        w[2] = (uint32_t)x; w[3] = (uint32_t)y; w[4] = rgba(p); w[5] = p.z; w[6] = fbits(u); w[7] = fbits(t); w[8] = p.f;
+        w[2] = (uint32_t)x; w[3] = (uint32_t)y; w[4] = rgba(p); w[5] = p.z; w[6] = fbits(u); w[7] = fbits(t); w[8] = p.f; mark_target(d);
         out = rect_of(x, y, x, y);
         return true;
     }
@@ -716,6 +750,12 @@ void GsGpu::push(const Gs::GsCmd& c) {
             uint32_t dbp = (bb >> 32) & 0x3FFF, dbw = (bb >> 48) & 0x3F, dpsm = (bb >> 56) & 0x3F;
             uint32_t dsax = (pos >> 32) & 0x7FF, dsay = (pos >> 48) & 0x7FF;
             uint32_t w = rr & 0xFFF, h = (rr >> 32) & 0xFFF;
+            if (scale > 1 && w && h && (c.dir == 0 || c.dir == 2)) {
+                Gs::PageSpan ds = Gs::page_span(dbp, dbw, dpsm, dsax + w, dsay + h);
+                bool src_rendered = false;
+                if (c.dir == 2) src_rendered = any_page(Gs::page_span(bb & 0x3FFF, (bb >> 16) & 0x3F, (bb >> 24) & 0x3F, (pos & 0x7FF) + w, ((pos >> 16) & 0x7FF) + h));
+                mark_pages(ds, src_rendered);
+            }
             if (c.dir == 0) {
                 trx = Trx{};
                 trx.active = w && h;
@@ -826,8 +866,9 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
     const VkAccessFlags RW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, TRW = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (vram_in) {   // GS memory replaced: readback buffer -> vram
         std::memcpy(readback.map, vram_in, VRAM_BYTES);
-        VkBufferCopy cp{0, 0, VRAM_BYTES};
-        vkCmdCopyBuffer(cmd, readback.buf, vram.buf, 1, &cp);
+        std::vector<VkBufferCopy> cp;   // (into every plane)
+        for (uint32_t p = 0; p < planes; p++) cp.push_back({0, (VkDeviceSize)p * VRAM_BYTES, VRAM_BYTES});
+        vkCmdCopyBuffer(cmd, readback.buf, vram.buf, (uint32_t)cp.size(), cp.data());
         barrier(TR, TRW, CS | TR, RW | TRW);
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -835,15 +876,19 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
     for (const Seg& s : segs) {
         if (s.snap && !s.regions.empty()) {
             std::vector<VkBufferCopy> cps;
-            for (const Region& r : s.regions) cps.push_back({(VkDeviceSize)r.first * 64, (VkDeviceSize)r.first * 64, (VkDeviceSize)r.count * 64});
+            for (uint32_t p = 0; p < planes; p++)
+                for (const Region& r : s.regions) {
+                    VkDeviceSize at = (VkDeviceSize)p * VRAM_BYTES + (VkDeviceSize)r.first * 64;
+                    cps.push_back({at, at, (VkDeviceSize)r.count * 64});
+                }
             vkCmdCopyBuffer(cmd, vram.buf, snap.buf, (uint32_t)cps.size(), cps.data());
             barrier(TR, TRW, CS, RW);
         }
         for (uint32_t done = 0; done < s.ntiles;) {
             uint32_t n = std::min<uint32_t>(s.ntiles - done, 65535);
-            uint32_t pcv[4] = {s.tiles_off + done * 3, s.prims_off, s.idx_off, s.snap ? 1u : 0u};
+            uint32_t pcv[5] = {s.tiles_off + done * 3, s.prims_off, s.idx_off, s.snap ? 1u : 0u, scale};
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, pcv);
-            vkCmdDispatch(cmd, n, 1, 1);
+            vkCmdDispatch(cmd, n, planes, 1);   // (y: the plane)
             done += n;
         }
         barrier(CS, RW, CS | TR, RW | TRW);
@@ -857,6 +902,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         if (pages > n1) rb[nrb++] = {0, 0, (VkDeviceSize)(pages - n1) * 8192};
     }
     if (vram_out) {
+        for (uint32_t i = 0; i < nrb; i++) rb[i].srcOffset += (VkDeviceSize)read_plane * VRAM_BYTES;
         vkCmdCopyBuffer(cmd, vram.buf, readback.buf, nrb, rb);
         barrier(TR, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     }
@@ -879,7 +925,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, disp_pipe);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, disp_layout, 0, 1, &disp_set, 0, nullptr);
             vkCmdPushConstants(cmd, disp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pr->p, pr->p);
-            vkCmdDispatch(cmd, (pr->p[5] + 7) / 8, (pr->p[6] + 7) / 8, 1);
+            vkCmdDispatch(cmd, (pr->p[5] * scale + 7) / 8, (pr->p[6] * scale + 7) / 8, 1);
             img_barrier(disp_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, CS, VK_ACCESS_SHADER_WRITE_BIT, TR, VK_ACCESS_TRANSFER_READ_BIT);
         }
         if (pr->mode & 2) {   // show: a slot -> the swapchain image
@@ -896,7 +942,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         VkImageBlit bl{};
         bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bl.srcOffsets[0] = {0, (int32_t)pr->p[7], 0};
-        bl.srcOffsets[1] = {(int32_t)pr->p[5], (int32_t)(pr->p[7] + pr->p[6]), 1};
+        bl.srcOffsets[1] = {(int32_t)(pr->p[5] * scale), (int32_t)(pr->p[7] + pr->p[6] * scale), 1};
         bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         bl.dstOffsets[0] = {vx, vy, 0};
         bl.dstOffsets[1] = {vx + vw, vy + vh, 1};
@@ -976,7 +1022,7 @@ bool GsGpu::init_present(void* hwnd) {
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ii.extent = {2048, 1024 * SLOTS, 1};
+    ii.extent = {slot_W, slot_H * SLOTS, 1};
     ii.mipLevels = 1; ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1001,7 +1047,7 @@ bool GsGpu::init_present(void* hwnd) {
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dli.bindingCount = 2; dli.pBindings = b;
     vkCreateDescriptorSetLayout(dev, &dli, nullptr, &disp_dsl);
-    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 36};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1; pli.pSetLayouts = &disp_dsl;
     pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
@@ -1147,13 +1193,13 @@ bool GsGpu::present(void* hwnd, const uint32_t disp[7], int cw, int ch, const ui
     if (show_slot < 0) {   // (show(): a slot taken earlier)
         int s = -show_slot - 1;
         pr.mode = 2;
-        pr.p[5] = slot_w[s]; pr.p[6] = slot_h[s]; pr.p[7] = (uint32_t)s * 1024;
+        pr.p[5] = slot_w[s]; pr.p[6] = slot_h[s]; pr.p[7] = (uint32_t)s * slot_H; pr.p[8] = scale;
         if (!pr.p[5] || !pr.p[6]) return true;   // (nothing taken there yet)
     } else {
         std::memcpy(pr.p, disp, 7 * sizeof(uint32_t));
-        pr.p[5] = std::min(pr.p[5], 2048u);
-        pr.p[6] = std::min(pr.p[6], 1024u);
-        pr.p[7] = 0;
+        pr.p[5] = std::min(pr.p[5], slot_W / scale);
+        pr.p[6] = std::min(pr.p[6], slot_H / scale);
+        pr.p[7] = 0; pr.p[8] = scale;
         slot_w[0] = pr.p[5]; slot_h[0] = pr.p[6];
     }
     pr.wait = acquired[cur];
@@ -1206,9 +1252,9 @@ bool GsGpu::snapshot(void* hwnd, const uint32_t disp[7], int slot) {
     PresentReq pr{};
     pr.mode = 1;
     std::memcpy(pr.p, disp, 7 * sizeof(uint32_t));
-    pr.p[5] = std::min(pr.p[5], 2048u);
-    pr.p[6] = std::min(pr.p[6], 1024u);
-    pr.p[7] = (uint32_t)slot * 1024;
+    pr.p[5] = std::min(pr.p[5], slot_W / scale);
+    pr.p[6] = std::min(pr.p[6], slot_H / scale);
+    pr.p[7] = (uint32_t)slot * slot_H; pr.p[8] = scale;
     slot_w[slot] = pr.p[5]; slot_h[slot] = pr.p[6];
     submit(nullptr, nullptr, 0, 512, &pr);
     return true;
@@ -1268,6 +1314,14 @@ void gs_gpu_take_counts(GsGpu& g, Gs& gs) {
 }
 
 GsGpuStats gs_gpu_stats(const GsGpu& g) { return g.stats; }
+uint32_t gs_gpu_scale(const GsGpu& g) { return g.scale; }
+void gs_gpu_read_plane(GsGpu& g, uint32_t plane, uint32_t* out) {
+    std::lock_guard<std::mutex> l(g.api);
+    g.close_segment();
+    g.read_plane = std::min(plane, g.planes - 1);
+    g.submit(out, nullptr);
+    g.read_plane = 0;
+}
 
 bool gs_gpu_present(GsGpu& g, void* hwnd, const uint32_t disp[7], int cw, int ch, const uint32_t* ov, int ow, int oh, int ox, int oy) {
     std::lock_guard<std::mutex> l(g.api);

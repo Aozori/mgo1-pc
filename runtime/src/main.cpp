@@ -55,6 +55,9 @@
 #include "vu_jit.h"
 #include "gs_gpu.h"
 #include "hle.h"
+#ifdef MGO_DEV_LOCAL
+void dev_local_install(Emu& e, Hle& h);
+#endif
 #include "profiler.h"
 #include "savestate.h"
 #include "window.h"
@@ -214,6 +217,9 @@ int main(int argc, char** argv) {
     Hle hle;
     emu.hle = &hle;
     install_net_hooks(emu, hle);
+#ifdef MGO_DEV_LOCAL
+    dev_local_install(emu, hle);   // (src/dev_local.cpp: local, git-ignored experiments)
+#endif
     gs.trace = emu.trace_syscalls;
     if (!pad_spec.empty() && !iop.parse_pad_script(pad_spec)) { std::fprintf(stderr, "bad --pad script\n"); return 1; }
     if (!shots_spec.empty()) {

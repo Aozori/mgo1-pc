@@ -55,4 +55,9 @@ endforeach()
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Static runtime so the exe runs without the toolchain's DLLs on PATH.
 target_link_options(mgo1-run PRIVATE -static)
+# Local experiments (git-ignored): src/dev_local.cpp, built in when present.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/dev_local.cpp)
+  target_sources(mgo1-run PRIVATE src/dev_local.cpp)
+  target_compile_definitions(mgo1-run PRIVATE MGO_DEV_LOCAL)
+endif()
 target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm ole32 hid setupapi shell32 uuid msimg32 iphlpapi)

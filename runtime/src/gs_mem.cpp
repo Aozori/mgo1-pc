@@ -1068,6 +1068,33 @@ bool Gs::screenshot(const std::string& path) const {
     std::vector<uint32_t> px;
     uint32_t w = 0, h = 0;
     display_frame(px, w, h);
+    if (gpu_mode == 1 && gs_gpu_scale(*gpu) > 1) {   // scaled: every plane, interleaved (as gs_display.comp)
+        const uint32_t S = gs_gpu_scale(*gpu);
+        std::vector<uint32_t> big((size_t)w * S * h * S), plane(vram.size());
+        std::vector<uint32_t>& mem = const_cast<std::vector<uint32_t>&>(vram);
+        for (uint32_t p = 0; p < S * S; p++) {
+            gs_gpu_read_plane(*gpu, p, plane.data());
+            mem.swap(plane);   // (read_pixel reads `vram`; plane 0 = the native memory, put back below)
+            std::vector<uint32_t> one;
+            uint32_t w2 = 0, h2 = 0;
+            bool en1 = priv[0] & 1;
+            uint64_t dispfb = en1 ? priv[7] : priv[9];
+            uint32_t fbp = (dispfb & 0x1FF) * 32, fbw = (dispfb >> 9) & 0x3F, psm = (dispfb >> 15) & 0x1F;
+            uint32_t dbx = (dispfb >> 32) & 0x7FF, dby = (dispfb >> 43) & 0x7FF;
+            bool c16 = psm == 0x02 || psm == 0x0A;
+            uint32_t rpsm = c16 ? psm : (psm == 1 ? 1 : 0);
+            (void)w2; (void)h2; (void)one;
+            for (uint32_t y = 0; y < h; y++)
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t c = read_pixel(fbp, fbw, rpsm, dbx + x, dby + y);
+                    if (c16) c = c16to32(c);
+                    big[(size_t)(y * S + p / S) * (w * S) + x * S + p % S] = c & 0xFFFFFF;
+                }
+            mem.swap(plane);
+        }
+        px.swap(big);
+        w *= S; h *= S;
+    }
     std::vector<uint8_t> rgb((size_t)w * h * 3);
     for (size_t k = 0; k < px.size(); k++) {
         rgb[k * 3] = px[k] & 0xFF; rgb[k * 3 + 1] = (px[k] >> 8) & 0xFF; rgb[k * 3 + 2] = (px[k] >> 16) & 0xFF;

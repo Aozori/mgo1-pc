@@ -4,6 +4,13 @@
 // sees the primitives in order. GS local memory is one 4 MB buffer with the same
 // swizzled layout as the software renderer (gs_mem.cpp), whose pixel pipeline this
 // mirrors: texture sampling, alpha test, depth test, blending, FBMSK.
+//
+// Resolution scaling (scale S > 1): GS memory is S*S planes of 4 MB, each a complete GS
+// memory sampling the scene at a sub-pixel offset (i/S, j/S) for plane j*S + i (the
+// dispatch's y). Plane 0 has no offset: it is exactly the native rendering. Uploads and
+// copies happen in every plane; each plane runs the game's own effects on its own data.
+// Texture coordinates get the offset only for textures that weren't rendered (kind bit 9
+// clear): a rendered texture's planes already hold the shifted scene.
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_GOOGLE_include_directive : require
@@ -19,14 +26,18 @@ layout(push_constant) uniform PC {
     uint prims;     // word offset of the primitive records
     uint idx;       // word offset of the primitive index lists
     uint mode;      // 1: texture/CLUT/copy-source reads come from the snapshot
+    uint scale;     // S (resolution scale): planes = S * S
 } pc;
+
+uint g_base = 0u;            // this plane's first word (plane * 1M)
+uint g_S = 1u, g_i = 0u, g_j = 0u;   // scale, this plane's sub-pixel offset in 1/S pixels
 
 const uint PRIM_WORDS = 32;
 const uint CTX_WORDS = 48;
 
 #include "gs_swizzle.glsl"
 
-uint mem_word(uint a, bool from_snap) { return from_snap ? snap[a] : vram[a]; }
+uint mem_word(uint a, bool from_snap) { return from_snap ? snap[g_base + a] : vram[g_base + a]; }
 
 uint read_pixel(uint bp, uint bw, uint psm, uint x, uint y, bool from_snap) {
     switch (psm) {
@@ -46,14 +57,14 @@ uint read_pixel(uint bp, uint bw, uint psm, uint x, uint y, bool from_snap) {
 // Bits shared with other pixels of the word (16/8/4-bit layouts, the 8H/4H index
 // bits) are written with atomics: other invocations write other bits of the word.
 void write_bits(uint w, uint shift, uint mask, uint v) {
-    atomicAnd(vram[w], ~(mask << shift));
-    atomicOr(vram[w], (v & mask) << shift);
+    atomicAnd(vram[g_base + w], ~(mask << shift));
+    atomicOr(vram[g_base + w], (v & mask) << shift);
 }
 
 void write_pixel(uint bp, uint bw, uint psm, uint x, uint y, uint v) {
     switch (psm) {
-        case PSMCT32: case PSMZ32: vram[addr32(bp, bw, x, y)] = v; break;
-        case PSMCT24: case PSMZ24: { uint a = addr32(bp, bw, x, y); vram[a] = (vram[a] & 0xFF000000u) | (v & 0xFFFFFFu); break; }
+        case PSMCT32: case PSMZ32: vram[g_base + addr32(bp, bw, x, y)] = v; break;
+        case PSMCT24: case PSMZ24: { uint a = g_base + addr32(bp, bw, x, y); vram[a] = (vram[a] & 0xFF000000u) | (v & 0xFFFFFFu); break; }
         case PSMCT16: case PSMZ16: { uint a = addr16(bp, bw, x, y, false); write_bits(a >> 1, (a & 1u) * 16u, 0xFFFFu, v); break; }
         case PSMCT16S: case PSMZ16S: { uint a = addr16(bp, bw, x, y, true); write_bits(a >> 1, (a & 1u) * 16u, 0xFFFFu, v); break; }
         case PSMT8: { uint a = addr8(bp, bw, x, y); write_bits(a >> 2, (a & 3u) * 8u, 0xFFu, v); break; }
@@ -61,7 +72,7 @@ void write_pixel(uint bp, uint bw, uint psm, uint x, uint y, uint v) {
         case PSMT8H: write_bits(addr32(bp, bw, x, y), 24u, 0xFFu, v); break;
         case PSMT4HL: write_bits(addr32(bp, bw, x, y), 24u, 0xFu, v); break;
         case PSMT4HH: write_bits(addr32(bp, bw, x, y), 28u, 0xFu, v); break;
-        default: vram[addr32(bp, bw, x, y)] = v; break;
+        default: vram[g_base + addr32(bp, bw, x, y)] = v; break;
     }
 }
 
@@ -250,11 +261,14 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         Ctx d = load_ctx(up[o + 1]);
         int x0 = int(up[o + 2]), y0 = int(up[o + 3]), x1 = int(up[o + 4]), y1 = int(up[o + 5]);
         float u0 = uf(up[o + 6]), v0 = uf(up[o + 7]), u1 = uf(up[o + 8]), v1 = uf(up[o + 9]);
-        int px0 = (x0 + 15) >> 4, px1 = (x1 + 15) >> 4, py0 = (y0 + 15) >> 4, py1 = (y1 + 15) >> 4;
-        if (x < px0 || x >= px1 || y < py0 || y >= py1) return 0u;
+        // Covered: the pixel's (plane-offset) corner within [x0, x1) x [y0, y1), in 1/(16 S).
+        int S = int(g_S), sx = x * 16 * S + 16 * int(g_i), sy = y * 16 * S + 16 * int(g_j);
+        if (sx < x0 * S || sx >= x1 * S || sy < y0 * S || sy >= y1 * S) return 0u;
+        bool rt = (up[o] & 0x200u) != 0u;   // (a rendered texture: no offset on its coordinates)
+        float jx = rt ? 0.0 : float(g_i) / float(g_S), jy = rt ? 0.0 : float(g_j) / float(g_S);
         float dx = float(x1 - x0) / 16.0, dy = float(y1 - y0) / 16.0;
-        float fy = dy > 0.0 ? (float(y) - float(y0) / 16.0) / dy : 0.0;
-        float fx = dx > 0.0 ? (float(x) - float(x0) / 16.0) / dx : 0.0;
+        float fy = dy > 0.0 ? (float(y) + jy - float(y0) / 16.0) / dy : 0.0;
+        float fx = dx > 0.0 ? (float(x) + jx - float(x0) / 16.0) / dx : 0.0;
         uint c = up[o + 10];
         return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
                      u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy, up[o + 11], phase, texel, float(up[o + 12]));
@@ -263,17 +277,27 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         float X0 = uf(up[o + 2]), X1 = uf(up[o + 3]), X2 = uf(up[o + 4]);
         float Y0 = uf(up[o + 5]), Y1 = uf(up[o + 6]), Y2 = uf(up[o + 7]);
         float inv_area = uf(up[o + 8]);
-        float qx = float(x) + 0.5, qy = float(y) + 0.5;
+        float qx = float(x) + 0.5 + float(g_i) / float(g_S), qy = float(y) + 0.5 + float(g_j) / float(g_S);   // (this plane's sample)
         // Edge functions relative to a vertex of the edge (small terms near the triangle).
         float w0 = ((Y1 - Y2) * (qx - X1) + (X2 - X1) * (qy - Y1)) * inv_area;
         float w1 = ((Y2 - Y0) * (qx - X2) + (X0 - X2) * (qy - Y2)) * inv_area;
         float w2 = 1.0 - w0 - w1;
+        // Texture coordinates of a rendered texture: at the pixel centre without the offset.
+        float t0 = w0, t1 = w1, t2 = w2;
+        if ((up[o] & 0x200u) != 0u && (g_i | g_j) != 0u) {
+            float cx = float(x) + 0.5, cy = float(y) + 0.5;
+            t0 = ((Y1 - Y2) * (cx - X1) + (X2 - X1) * (cy - Y1)) * inv_area;
+            t1 = ((Y2 - Y0) * (cx - X2) + (X0 - X2) * (cy - Y2)) * inv_area;
+            t2 = 1.0 - t0 - t1;
+        }
         // Coverage on exact edge values in 1/16 pixel (as Gs::draw_triangle): pixel
         // centres on an edge belong to the triangle for which it is a left/top edge.
         {
-            int64_t x0 = int64_t(round(X0 * 16.0)), x1 = int64_t(round(X1 * 16.0)), x2 = int64_t(round(X2 * 16.0));
-            int64_t y0 = int64_t(round(Y0 * 16.0)), y1 = int64_t(round(Y1 * 16.0)), y2 = int64_t(round(Y2 * 16.0));
-            int64_t px = int64_t(x) * 16 + 8, py = int64_t(y) * 16 + 8;
+            // (in 1/(16 S) pixel: the plane's sample offset is exact too)
+            int64_t S = int64_t(g_S);
+            int64_t x0 = int64_t(round(X0 * 16.0)) * S, x1 = int64_t(round(X1 * 16.0)) * S, x2 = int64_t(round(X2 * 16.0)) * S;
+            int64_t y0 = int64_t(round(Y0 * 16.0)) * S, y1 = int64_t(round(Y1 * 16.0)) * S, y2 = int64_t(round(Y2 * 16.0)) * S;
+            int64_t px = (int64_t(x) * 16 + 8) * S + int64_t(g_i) * 16, py = (int64_t(y) * 16 + 8) * S + int64_t(g_j) * 16;
             int64_t a0 = y1 - y2, b0 = x2 - x1, a1 = y2 - y0, b1 = x0 - x2, a2 = y0 - y1, b2 = x1 - x0;
             int64_t e0 = a0 * (px - x1) + b0 * (py - y1);
             int64_t e1 = a1 * (px - x2) + b1 * (py - y2);
@@ -296,10 +320,10 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         int64_t za = int64_t(up[o + 18]), zb = int64_t(up[o + 19]), zc = int64_t(up[o + 20]);
         float zf = w0 * float(za - zc) + w1 * float(zb - zc);
         int64_t z = clamp(zc + int64_t(floor(zf)), int64_t(0), int64_t(4294967295L));
-        float uu = w0 * uf(up[o + 9]) + w1 * uf(up[o + 10]) + w2 * uf(up[o + 11]);
-        float tt = w0 * uf(up[o + 12]) + w1 * uf(up[o + 13]) + w2 * uf(up[o + 14]);
+        float uu = t0 * uf(up[o + 9]) + t1 * uf(up[o + 10]) + t2 * uf(up[o + 11]);
+        float tt = t0 * uf(up[o + 12]) + t1 * uf(up[o + 13]) + t2 * uf(up[o + 14]);
         if ((flags & 2u) != 0u) {   // perspective: S, T, Q interpolated, divided per pixel
-            float iq = 1.0 / (w0 * uf(up[o + 22]) + w1 * uf(up[o + 23]) + w2 * uf(up[o + 24]));
+            float iq = 1.0 / (t0 * uf(up[o + 22]) + t1 * uf(up[o + 23]) + t2 * uf(up[o + 24]));
             uu *= iq; tt *= iq;
         }
         uint fw = up[o + 25];   // fog, interpolated whatever the shading mode
@@ -336,6 +360,10 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
 }
 
 void main() {
+    g_S = max(pc.scale, 1u);
+    uint plane = gl_WorkGroupID.y;
+    g_i = plane % g_S; g_j = plane / g_S;
+    g_base = plane << 20;   // (1M words = 4 MB per plane)
     uint t = pc.tiles + gl_WorkGroupID.x * 3u;
     uint tile = up[t], first = up[t + 1], count = up[t + 2];
     int x = int((tile & 255u) * 8u + gl_LocalInvocationID.x), y = int((tile >> 8) * 8u + gl_LocalInvocationID.y);

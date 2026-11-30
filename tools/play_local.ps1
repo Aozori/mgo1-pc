@@ -12,6 +12,7 @@
 #   -Dns <server> (or MGO_DNS) is the DNS server that answers Konami's old host names for
 #   the live service (the one in your PS2 / PCSX2 network settings).
 # -Overlay starts the game with the FPS / ping overlay on (F9 toggles it in the window).
+# -Scale N renders at N times the PS2 resolution (2-4, Vulkan; the GPU work grows N*N).
 # -Address lan (or an IPv4 address) makes mgops, STUN and the web stand-in listen on
 #   this PC's LAN address instead, so PCSX2 can join too (with the cheat file from
 #   tools\make_pnach.py). That address is reachable from your local network.
@@ -22,6 +23,7 @@ param(
     [string]$Iso = $env:MGO_ISO,
     [switch]$NoGame,
     [switch]$Overlay,
+    [ValidateRange(1, 4)][int]$Scale = 1,
     [string]$Address = '127.0.0.1',
     [switch]$Stop,
     [string]$Server = $(if ($env:MGO_SERVER) { $env:MGO_SERVER } else { 'local' }),
@@ -29,6 +31,7 @@ param(
     [string[]]$Extra = @()
 )
 $ErrorActionPreference = 'Stop'
+if ($Scale -gt 1) { $env:MGO_SCALE = "$Scale" }
 $Root = Split-Path -Parent $PSScriptRoot
 $Mode = $Server
 if ($Mode -notin @('local', 'live')) { throw "-Server (or MGO_SERVER) must be local or live, not '$Mode'" }
