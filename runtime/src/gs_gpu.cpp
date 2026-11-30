@@ -94,6 +94,31 @@ struct GsGpu {
     // `up`, `dset`, `cmd` and `fence` above are the current ring's.
     struct Ring { Buffer up; VkDescriptorSet dset = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; bool busy = false; bool timed = false; };
     VkQueryPool queries = VK_NULL_HANDLE;   // two timestamps per ring: GPU time per submit
+    // MGO_GPU_SEGTIME=1: a timestamp after each segment (up to SEGQ per submit), GPU time
+    // per kind of segment in the report (seg_report).
+    static constexpr uint32_t SEGQ = 64;
+    VkQueryPool seg_q = VK_NULL_HANDLE;
+    struct SegInfo { uint32_t prims, tiles; bool snap; };
+    std::vector<SegInfo> seg_info[RINGS];
+    struct SegBucket { uint64_t n = 0, ns = 0, prims = 0, tiles = 0; };
+    SegBucket seg_b[7];   // by primitive count: 1, 2-8, 9-64, 65-512, 513+; snapshot segments; untimed (past SEGQ)
+    void seg_times(int i, uint64_t t0) {
+        std::vector<SegInfo>& v = seg_info[i];
+        if (v.empty()) return;
+        std::vector<uint64_t> t(v.size());
+        if (vkGetQueryPoolResults(dev, seg_q, (uint32_t)i * SEGQ, (uint32_t)v.size(), t.size() * 8, t.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            uint64_t prev = t0;
+            for (size_t k = 0; k < v.size(); k++) {
+                uint32_t p = v[k].prims;
+                int b = v[k].snap ? 5 : p <= 1 ? 0 : p <= 8 ? 1 : p <= 64 ? 2 : p <= 512 ? 3 : 4;
+                SegBucket& sb = seg_b[b];
+                sb.n++; sb.prims += p; sb.tiles += v[k].tiles;
+                if (t[k] > prev) sb.ns += (uint64_t)((double)(t[k] - prev) * ts_period_ns);
+                prev = std::max(prev, t[k]);
+            }
+        }
+        v.clear();
+    }
     double ts_period_ns = 0;
     Ring rings[RINGS];
     int cur = 0;
@@ -107,6 +132,7 @@ struct GsGpu {
             uint64_t t[2] = {};
             if (vkGetQueryPoolResults(dev, queries, (uint32_t)i * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
                 stats.gpu_ns += (uint64_t)((double)(t[1] - t[0]) * ts_period_ns);
+            if (seg_q) seg_times(i, t[0]);
             rings[i].timed = false;
         }
     }
@@ -170,22 +196,59 @@ struct GsGpu {
     uint32_t scale = 1, planes = 1;
     uint32_t read_plane = 0;                   // the plane a readback copies (screenshots at scale)
     uint32_t slot_W = 2048, slot_H = 1024;     // a display snapshot slot (scaled pixels)
-    std::bitset<512> rendered;                 // pages last written by drawing (their planes differ): kind bit 9
-    void mark_pages(Gs::PageSpan s, bool v) { for (uint32_t i = 0; i < s.count; i++) rendered[(s.first + i) & 511] = v; }
-    bool any_page(Gs::PageSpan s) const { for (uint32_t i = 0; i < s.count; i++) if (rendered[(s.first + i) & 511]) return true; return false; }
+    // Pages last written by drawing (their planes differ): kind bit 9. One bit per page;
+    // rendered_gen counts changes, so per-primitive checks of an unchanged target or
+    // texture are answered from the last one (mark_target / tex_rendered).
+    uint64_t rendered[8] = {};
+    uint64_t rendered_gen = 1;
+    // f(word, mask) for the pages of a span (wrapping at 512), word by word; stops when f returns true.
+    template <class F> static bool span_words(Gs::PageSpan s, F f) {
+        if (s.count >= 512) { for (uint32_t w = 0; w < 8; w++) if (f(w, ~0ull)) return true; return false; }
+        for (uint32_t p = s.first & 511, n = s.count; n;) {
+            uint32_t b = p & 63, k = std::min<uint32_t>(n, 64 - b);
+            if (f(p >> 6, (k == 64 ? ~0ull : (1ull << k) - 1) << b)) return true;
+            p = (p + k) & 511; n -= k;
+        }
+        return false;
+    }
+    void mark_pages(Gs::PageSpan s, bool v) {
+        span_words(s, [&](uint32_t w, uint64_t m) {
+            uint64_t o = rendered[w], n = v ? (o | m) : (o & ~m);
+            if (n != o) { rendered[w] = n; rendered_gen++; }
+            return false;
+        });
+    }
+    bool any_page(Gs::PageSpan s) const { return span_words(s, [&](uint32_t w, uint64_t m) { return (rendered[w] & m) != 0; }); }
+    uint32_t tgt_key[8] = {}, tex_key[5] = {};
+    uint64_t tgt_gen = 0, tex_gen = 0;
+    bool tex_hit = false;
+    // (scaled) the draw's texture pages hold rendered data (read without the plane offset)
+    bool tex_rendered(const Gs::DrawCtx& d) {
+        uint32_t k[5] = {d.tbp, d.tbw, d.tpsm, d.tw, d.th};
+        if (tex_gen == rendered_gen && std::memcmp(k, tex_key, sizeof k) == 0) return tex_hit;
+        tex_hit = any_page(Gs::page_span(d.tbp, d.tbw, d.tpsm, d.tw, d.th));
+        std::memcpy(tex_key, k, sizeof k); tex_gen = rendered_gen;
+        return tex_hit;
+    }
     struct Rect;
     void scale_rect(const Gs::DrawCtx& d, Rect& r);
     // (scaled) the pages a draw writes now hold rendered, per-plane data
     void mark_target(const Gs::DrawCtx& d) {
         if (scale <= 1) return;
+        const bool z = d.zte && d.zwrite;
+        uint32_t k[8] = {d.fbp, d.fbw, d.psm, (uint32_t)d.scax1, (uint32_t)d.scay1, z, z ? d.zbp : 0, z ? d.zpsm : 0};
+        if (tgt_gen == rendered_gen && std::memcmp(k, tgt_key, sizeof k) == 0) return;   // (already marked, nothing cleared since)
+        std::memcpy(tgt_key, k, sizeof k);
         mark_pages(Gs::page_span(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
-        if (d.zte && d.zwrite) mark_pages(Gs::page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
+        if (z) mark_pages(Gs::page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
+        tgt_gen = rendered_gen;
     }
+    std::vector<uint32_t> bin_tmp;   // close_segment: tile records and indices before they're copied up
     std::mutex api;   // the entry points (gs_gpu_*): the GPU worker and the window's show can meet
 
     // ---- work queued since the last submit ----
     struct Region { uint32_t first, count; };   // 64-byte columns
-    struct Seg { uint32_t tiles_off = 0, ntiles = 0, prims_off = 0, idx_off = 0; bool snap = false; std::vector<Region> regions; };
+    struct Seg { uint32_t tiles_off = 0, ntiles = 0, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; };
     std::vector<Seg> segs;
     size_t up_used = 0;
 
@@ -475,6 +538,11 @@ bool GsGpu::init(std::string& info) {
         qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qpi.queryCount = 2 * RINGS;
         if (vkCreateQueryPool(dev, &qpi, nullptr, &queries) != VK_SUCCESS) queries = VK_NULL_HANDLE;
+        const char* st = std::getenv("MGO_GPU_SEGTIME");
+        if (queries && st && st[0] == '1') {
+            qpi.queryCount = SEGQ * RINGS;
+            if (vkCreateQueryPool(dev, &qpi, nullptr, &seg_q) != VK_SUCCESS) seg_q = VK_NULL_HANDLE;
+        }
     }
     info = name + (upload_local ? "" : " (uploads from host memory)");
     if (scale > 1) info += ", " + std::to_string(scale) + "x resolution";
@@ -546,6 +614,7 @@ void GsGpu::close_segment() {
     s.snap = snapshot;
     s.regions = std::move(regions);
     s.ntiles = (uint32_t)touched.size();
+    s.nprims = (uint32_t)rects.size();
     uint32_t ctx_off = alloc(seg_ctx.size()), data_off = alloc(seg_data.size() / 4 + 4);
     s.prims_off = alloc(prims.size());
     s.tiles_off = alloc((size_t)s.ntiles * 3);
@@ -565,22 +634,28 @@ void GsGpu::close_segment() {
         else if (w[0] == 3) w[10] += data_off * 4;
     }
     std::memcpy(u + s.prims_off, prims.data(), prims.size() * 4);
-    // Tile records (id, first, count); tile_count becomes the fill cursor.
+    // Tile records (id, first, count); tile_count becomes the fill cursor. Built here and
+    // copied in one piece: scattered stores into write-combined upload memory are slow.
+    bin_tmp.resize((size_t)s.ntiles * 3 + entries);
+    uint32_t* tr = bin_tmp.data();
+    uint32_t* ix = tr + (size_t)s.ntiles * 3;
     uint32_t first = 0;
     for (uint32_t i = 0; i < s.ntiles; i++) {
         uint32_t t = touched[i], c = tile_count[t];
-        u[s.tiles_off + i * 3] = t;
-        u[s.tiles_off + i * 3 + 1] = first;
-        u[s.tiles_off + i * 3 + 2] = c;
+        tr[i * 3] = t;
+        tr[i * 3 + 1] = first;
+        tr[i * 3 + 2] = c;
         tile_count[t] = first;
         first += c;
     }
     for (uint32_t p = 0; p < (uint32_t)rects.size(); p++) {
         const Rect& r = rects[p];
         for (uint32_t ty = r.ty0; ty <= r.ty1; ty++)
-            for (uint32_t tx = r.tx0; tx <= r.tx1; tx++) u[s.idx_off + tile_count[ty * 256 + tx]++] = p;
+            for (uint32_t tx = r.tx0; tx <= r.tx1; tx++) ix[tile_count[ty * 256 + tx]++] = p;
     }
     for (uint32_t t : touched) tile_count[t] = 0;
+    std::memcpy(u + s.tiles_off, tr, (size_t)s.ntiles * 3 * 4);
+    std::memcpy(u + s.idx_off, ix, entries * 4);
     // The upload ring is usually device-local host-visible (BAR) memory, which the CPU
     // writes write-combined: the stores sit in this core's WC buffers until something
     // serialising drains them. The segment may be submitted from another thread (the
@@ -633,11 +708,11 @@ void GsGpu::scale_rect(const Gs::DrawCtx& d, Rect& r) {
 }
 
 bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
-    const Gs::DrawCtx& d = c.d;
+    const Gs::DrawCtx& d = c.ctx();
     std::memset(w, 0, PRIM_WORDS * 4);
     if (c.kind == 1) {   // sprite (same setup as Gs::draw_sprite)
         if (count_stats) n_sprites++;
-        const Gs::Vertex &a = c.v[0], &b = c.v[1];
+        const Gs::Vertex &a = c.vtx(0), &b = c.vtx(1);
         int x0 = a.x - d.ofx16, y0 = a.y - d.ofy16, x1 = b.x - d.ofx16, y1 = b.y - d.ofy16;
         float u0, v0, u1, v1;
         gs.tex_coords(d, a, u0, v0);
@@ -654,12 +729,12 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[10] = rgba(b); w[11] = b.z; w[12] = b.f;
         out = rect_of(px0, py0, px1 - 1, py1 - 1);
         scale_rect(d, out);
-        if (scale > 1 && d.tme && any_page(Gs::page_span(d.tbp, d.tbw, d.tpsm, d.tw, d.th))) w[0] |= 0x200; mark_target(d);
+        if (scale > 1 && d.tme && tex_rendered(d)) w[0] |= 0x200; mark_target(d);
         return true;
     } else if (c.kind == 2) {   // triangle (as Gs::draw_triangle)
         if (count_stats) n_triangles++;
         float ox = (float)d.ofx16 / 16.0f, oy = (float)d.ofy16 / 16.0f;
-        const Gs::Vertex* v[3] = {&c.v[0], &c.v[1], &c.v[2]};
+        const Gs::Vertex* v[3] = {&c.vtx(0), &c.vtx(1), &c.vtx(2)};
         float X[3], Y[3], U[3], T[3];
         for (int i = 0; i < 3; i++) { X[i] = v[i]->x / 16.0f - ox; Y[i] = v[i]->y / 16.0f - oy; }
         float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
@@ -682,10 +757,10 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[25] = (v[0]->f & 0xFF) | (v[1]->f & 0xFF) << 8 | (v[2]->f & 0xFF) << 16;
         out = rect_of(xs, ys, xe, ye);
         scale_rect(d, out);
-        if (scale > 1 && d.tme && any_page(Gs::page_span(d.tbp, d.tbw, d.tpsm, d.tw, d.th))) w[0] |= 0x200; mark_target(d);
+        if (scale > 1 && d.tme && tex_rendered(d)) w[0] |= 0x200; mark_target(d);
         return true;
     } else if (c.kind == 0) {   // point
-        const Gs::Vertex& p = c.v[0];
+        const Gs::Vertex& p = c.vtx(0);
         int x = (p.x - d.ofx16) >> 4, y = (p.y - d.ofy16) >> 4;
         if (x < 0 || x > 2047 || y < 0 || y > 2047) return false;
         float u, t;
@@ -784,7 +859,7 @@ void GsGpu::push(const Gs::GsCmd& c) {
                 // does, it reads from a snapshot of those blocks taken first. Either
                 // way, reading a block written earlier in the open segment starts a
                 // new one, so it sees everything drawn before it.
-                const Gs::DrawCtx& d = c.d;
+                const Gs::DrawCtx& d = c.ctx();
                 uint32_t w[PRIM_WORDS];
                 Rect q;
                 if (!build_draw(c, w, q)) return;
@@ -855,6 +930,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
     if (queries) {
         vkCmdResetQueryPool(cmd, queries, (uint32_t)cur * 2, 2);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, (uint32_t)cur * 2);
+        if (seg_q) { vkCmdResetQueryPool(cmd, seg_q, (uint32_t)cur * SEGQ, SEGQ); seg_info[cur].clear(); }
     }
     auto barrier = [&](VkPipelineStageFlags from, VkAccessFlags fa, VkPipelineStageFlags to, VkAccessFlags ta) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -892,6 +968,14 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
             done += n;
         }
         barrier(CS, RW, CS | TR, RW | TRW);
+        if (seg_q) {
+            if (seg_info[cur].size() < SEGQ) {
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, seg_q, (uint32_t)(cur * SEGQ + seg_info[cur].size()));
+                seg_info[cur].push_back({s.nprims, s.ntiles, s.snap});
+            } else {
+                seg_b[6].n++; seg_b[6].prims += s.nprims; seg_b[6].tiles += s.ntiles;
+            }
+        }
     }
     VkBufferCopy rb[2];
     uint32_t nrb = 0;
@@ -1314,6 +1398,17 @@ void gs_gpu_take_counts(GsGpu& g, Gs& gs) {
 }
 
 GsGpuStats gs_gpu_stats(const GsGpu& g) { return g.stats; }
+void gs_gpu_seg_report(const GsGpu& g) {
+    if (!g.seg_q) return;
+    static const char* names[7] = {"1 primitive", "2-8", "9-64", "65-512", "513+", "snapshot", "untimed"};
+    std::printf("  GPU time by segment (MGO_GPU_SEGTIME):\n");
+    for (int b = 0; b < 7; b++) {
+        const GsGpu::SegBucket& sb = g.seg_b[b];
+        if (!sb.n) continue;
+        std::printf("    %-12s %8llu segments %9.1f ms (%6.1f us each), %7.1f primitives / %7.1f tiles each\n", names[b],
+                    (unsigned long long)sb.n, sb.ns / 1e6, sb.ns / 1e3 / (double)sb.n, sb.prims / (double)sb.n, sb.tiles / (double)sb.n);
+    }
+}
 uint32_t gs_gpu_scale(const GsGpu& g) { return g.scale; }
 void gs_gpu_read_plane(GsGpu& g, uint32_t plane, uint32_t* out) {
     std::lock_guard<std::mutex> l(g.api);

@@ -213,6 +213,19 @@ void put_pixel(Ctx d, int x, int y, uint r, uint g, uint b, uint a, uint zin) {
 
 // phase -1: sample and draw; 0: only sample (returns the texel); 1: draw with `texel`.
 uint shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, float v, uint z, int phase, uint texel, float f) {
+    // Outside the scissor or failing the depth test, a pixel is discarded whatever its colour
+    // (put_pixel), so that is decided first, before the texture is sampled. (phase 0 asks
+    // for the texel itself.)
+    if (phase != 0) {
+        if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return 0u;
+        if (d.zte != 0u) {
+            if (d.ztst == 0u) return 0u;
+            if (d.ztst >= 2u) {
+                uint zz = min(z, d.zmax), zd = read_pixel(d.zbp, d.fbw, d.zpsm, uint(x), uint(y), false);
+                if (d.ztst == 2u ? zz < zd : zz <= zd) return 0u;
+            }
+        }
+    }
     uint R = uint(max(0.0, r)), G = uint(max(0.0, g)), B = uint(max(0.0, b)), A = uint(max(0.0, a));
     if (d.tme != 0u) {
         uint t = phase == 1 ? texel : sample_texture(d, u, v);

@@ -148,10 +148,10 @@ uint32_t Gs::read_pixel(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x, uint
 void Gs::watch_hit(uint32_t word, uint32_t v) const {
     std::printf("[watch] cmd #%llu writes word 0x%05X = 0x%08X (before 0x%08X)", (unsigned long long)cmd_count, word, v, vram[word]);
     if (cur_cmd && cur_cmd->kind <= 2) {
-        const DrawCtx& d = cur_cmd->d;
+        const DrawCtx& d = cur_cmd->ctx();
         std::printf(": %s f=%X/%u/%X z=%X/%X zt%u zw%u te%u t=%X/%X at=%u/%u/%u v0=(%.1f,%.1f z%u)", cur_cmd->kind == 1 ? "spr" : cur_cmd->kind == 2 ? "tri" : "pt",
                     d.fbp, d.fbw, d.psm, d.zbp, d.zpsm, d.ztst, d.zwrite, d.tme, d.tbp, d.tpsm, d.atst, d.aref, d.afail,
-                    (cur_cmd->v[0].x - d.ofx16) / 16.0, (cur_cmd->v[0].y - d.ofy16) / 16.0, cur_cmd->v[0].z);
+                    (cur_cmd->vtx(0).x - d.ofx16) / 16.0, (cur_cmd->vtx(0).y - d.ofy16) / 16.0, cur_cmd->vtx(0).z);
     } else if (cur_cmd) {
         std::printf(": kind %u", cur_cmd->kind);
     }
@@ -281,7 +281,15 @@ void Gs::trx_qword(const uint8_t* q, size_t n, Raster& rs) {
 // Rasterizer
 
 void Gs::vertex_kick(bool draw) {
-    Vertex v;
+    // The new vertex is built in its place (strips keep the last two).
+    Vertex* dst;
+    if (nverts < 3) { vtag[nverts] = 0; dst = &verts[nverts++]; }
+    else {
+        verts[0] = verts[1]; verts[1] = verts[2];
+        vtag[0] = vtag[1]; vtag[1] = vtag[2]; vtag[2] = 0;
+        dst = &verts[2];
+    }
+    Vertex& v = *dst;
     uint64_t xyz = reg[last_xyz_reg];
     v.x = (int32_t)(xyz & 0xFFFF);
     v.z = (last_xyz_reg == 0x04 || last_xyz_reg == 0x0C) ? (uint32_t)((xyz >> 32) & 0xFFFFFF) : (uint32_t)(xyz >> 32);
@@ -290,13 +298,11 @@ void Gs::vertex_kick(bool draw) {
     v.r = c & 0xFF; v.g = (c >> 8) & 0xFF; v.b = (c >> 16) & 0xFF; v.a = (c >> 24) & 0xFF;
     uint32_t qbits = (uint32_t)(c >> 32), sbits = (uint32_t)reg[0x02], tbits = (uint32_t)(reg[0x02] >> 32);
     std::memcpy(&v.q, &qbits, 4); std::memcpy(&v.s, &sbits, 4); std::memcpy(&v.t, &tbits, 4);
-    v.u = (float)(reg[0x03] & 0x3FFF) / 16.0f;
-    v.v = (float)((reg[0x03] >> 16) & 0x3FFF) / 16.0f;
+    v.u = (float)(reg[0x03] & 0x3FFF) * 0.0625f;           // (/ 16, exactly)
+    v.v = (float)((reg[0x03] >> 16) & 0x3FFF) * 0.0625f;
     v.f = (uint32_t)(reg[0x0A] >> 56);   // (XYZF2/XYZF3 set it just before the kick)
     uint32_t prim = (uint32_t)reg[0x00] & 0x7FF;
     uint32_t type = prim & 7;
-    if (nverts < 3) verts[nverts++] = v;
-    else { verts[0] = verts[1]; verts[1] = verts[2]; verts[2] = v; }   // strips keep the last two
     auto need = [&](uint32_t n) { return nverts >= n; };
     // A line is drawn as a one-pixel-wide quad (two triangles) offset by one pixel
     // across its major axis and moved half a pixel up-left: triangles are sampled at
@@ -316,16 +322,19 @@ void Gs::vertex_kick(bool draw) {
         submit_draw(2, a1, b2, a2);
     };
     switch (type) {
-        case 0: if (draw) submit_draw(0, verts[0], verts[0], verts[0]); nverts = 0; break;
+        case 0: if (draw) submit_draw(0, verts[0], verts[0], verts[0], &vtag[0], &vtag[0], &vtag[0]); nverts = 0; break;
         case 1: if (need(2)) { line(verts[0], verts[1]); nverts = 0; } break;
-        case 2: if (need(2)) { line(verts[0], verts[1]); verts[0] = verts[1]; nverts = 1; } break;
-        case 3: if (need(3)) { if (draw) submit_draw(2, verts[0], verts[1], verts[2]); nverts = 0; } break;
-        case 4: if (need(3)) { if (draw) submit_draw(2, verts[0], verts[1], verts[2]); nverts = 3; } break;
+        case 2: if (need(2)) { line(verts[0], verts[1]); verts[0] = verts[1]; vtag[0] = vtag[1]; nverts = 1; } break;
+        case 3: if (need(3)) { if (draw) submit_draw(2, verts[0], verts[1], verts[2], &vtag[0], &vtag[1], &vtag[2]); nverts = 0; } break;
+        case 4: if (need(3)) { if (draw) submit_draw(2, verts[0], verts[1], verts[2], &vtag[0], &vtag[1], &vtag[2]); nverts = 3; } break;
         case 5:
-            if (nverts == 1) fan0 = verts[0];
-            if (need(3)) { if (draw) submit_draw(2, fan0, verts[1], verts[2]); verts[1] = verts[2]; nverts = 2; verts[0] = fan0; }
+            if (nverts == 1) { fan0 = verts[0]; fan_tag = vtag[0]; }
+            if (need(3)) {
+                if (draw) submit_draw(2, fan0, verts[1], verts[2], &fan_tag, &vtag[1], &vtag[2]);
+                verts[1] = verts[2]; vtag[1] = vtag[2]; nverts = 2; verts[0] = fan0; vtag[0] = fan_tag;
+            }
             break;
-        case 6: if (need(2)) { if (draw) submit_draw(1, verts[0], verts[1], verts[1]); nverts = 0; } break;
+        case 6: if (need(2)) { if (draw) submit_draw(1, verts[0], verts[1], verts[1], &vtag[0], &vtag[1], &vtag[1]); nverts = 0; } break;
         default: nverts = 0; break;
     }
 }
@@ -739,13 +748,13 @@ bool Gs::tex_stq(const DrawCtx& d, const Vertex* const v[3], float S[3], float T
 }
 
 bool Gs::tex_read_runs(const GsCmd& c, Runs& us, Runs& vs) const {
-    const DrawCtx& d = c.d;
+    const DrawCtx& d = c.ctx();
     if (!d.tme) return false;
     float umin = 0, umax = 0, vmin = 0, vmax = 0;
     int nv = c.kind == 2 ? 3 : c.kind == 1 ? 2 : 1;
     for (int i = 0; i < nv; i++) {
         float u, t;
-        tex_coords(d, c.v[i], u, t);
+        tex_coords(d, c.vtx(i), u, t);
         if (i == 0) { umin = umax = u; vmin = vmax = t; }
         else { umin = std::min(umin, u); umax = std::max(umax, u); vmin = std::min(vmin, t); vmax = std::max(vmax, t); }
     }
@@ -762,8 +771,8 @@ bool Gs::tex_read_runs(const GsCmd& c, Runs& us, Runs& vs) const {
         // reading a 32-bit buffer as 8-bit at v 4.5..5.5: from the vertices (v up to 6.5)
         // each row of them seemed to read the previous row's column, ~1,300 GPU segments
         // a frame.)
-        const Vertex& a = c.v[0];
-        const Vertex& b = c.v[1];
+        const Vertex& a = c.vtx(0);
+        const Vertex& b = c.vtx(1);
         int x0 = a.x - d.ofx16, y0 = a.y - d.ofy16, x1 = b.x - d.ofx16, y1 = b.y - d.ofy16;
         float u0, v0, u1, v1;
         tex_coords(d, a, u0, v0);

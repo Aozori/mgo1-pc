@@ -35,7 +35,7 @@ The emulation thread flushes denormals to zero (FTZ + DAZ), as the PS2's FPU and
 
 Device time advances in exact 16-instruction ticks, caught up lazily: the EE runs up to the next device event (timer interrupt, VBlank, kernel alarm) or `MGO_BATCH` instructions (default 1024; `MGO_BATCH=16` = one tick at a time), with identical results. `MGO_CLOCK=<unix seconds>` pins the PS2 clock (the game reads it at boot), which makes cold boots reproducible for comparisons.
 
-EE code runs through a block cache and x86 recompiler for common integer, load/store, branch, COP1 (FPU) and LQC2/SQC2 instructions (others, such as VU0 macro ops, are interpreted), with the interpreter's results; `MGO_EE_BLOCKS=0` uses the plain interpreter, `MGO_EE_JIT=0` the block cache without x86.
+EE code runs through a block cache and x86 recompiler for common integer, load/store, branch, COP1 (FPU) and LQC2/SQC2 instructions (others, such as VU0 macro ops, are interpreted), with the interpreter's results; `MGO_EE_BLOCKS=0` uses the plain interpreter, `MGO_EE_JIT=0` the block cache without x86. RAM pages holding checked blocks are write-protected, so a block is compared with memory again only after its page was written (`MGO_EE_WATCH=0`: compare on every entry).
 
 Texture filtering follows the game (TEX1: bilinear where it asks for it, as on the PS2); `MGO_TEX_FILTER=0` samples the nearest texel everywhere, which makes the software renderer ~17% faster in matches at the cost of blockier textures and text.
 

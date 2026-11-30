@@ -86,6 +86,10 @@ void Gs::gs_start_worker() {
     if (gpu_mode == 1) n = 1;
     nworkers = std::min(std::max(n, 1), MAX_WORKERS);
     ring.resize(RING_SIZE);
+    ring_vfloor.assign(RING_SIZE, 0);
+    ring_cfloor.assign(RING_SIZE, 0);
+    vring.resize(VRING);
+    cring.resize(CRING);
     stop_worker = false;
     for (int k = 0; k < nworkers; k++) {
         rasters[k] = Raster{};
@@ -103,6 +107,7 @@ Gs::~Gs() {
 void Gs::state_loaded() {
     trx_banded = false;
     dctx_dirty = true;
+    ctag = 0; vtag[0] = vtag[1] = vtag[2] = 0; fan_tag = 0;   // (the vertices were replaced)
     if (gpu) { gpu_drain(); gs_gpu_upload(*gpu, vram.data()); }
 }
 
@@ -197,7 +202,7 @@ void Gs::log_cmd(const GsCmd& c) const {
         } else if (c.kind == 4) {
             if (!log_trx_on) return;
         } else {
-            const DrawCtx& d = c.d;
+            const DrawCtx& d = c.ctx();
             bool fb = in_range(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1);
             bool z = d.zte && d.zwrite && d.zpsm != 0x31 && in_range(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1);
             if (!fb && !z) return;
@@ -210,7 +215,7 @@ void Gs::log_cmd(const GsCmd& c) const {
         return;
     }
     if (c.kind == 4) { std::fprintf(f, "trx-data %zu bytes\n", c.data.size()); return; }
-    const DrawCtx& d = c.d;
+    const DrawCtx& d = c.ctx();
     static const char* kinds[] = {"pt", "spr", "tri"};
     std::fprintf(f, "%s%s f=%X/%u/%X msk=%08X sc=(%d,%d)-(%d,%d) z=%X/%X te%u zt%u zw%u", kinds[c.kind], c.excl ? "!" : "", d.fbp, d.fbw, d.psm, d.fbmsk,
                  d.scax0, d.scay0, d.scax1, d.scay1, d.zbp, d.zpsm, d.zte, d.ztst, d.zwrite);
@@ -221,7 +226,7 @@ void Gs::log_cmd(const GsCmd& c) const {
     std::fprintf(f, " of=(%d,%d) fst%u", d.ofx16, d.ofy16, d.fst);
     int nv = c.kind == 2 ? 3 : c.kind == 1 ? 2 : 1;
     for (int i = 0; i < nv; i++) {
-        const Vertex& v = c.v[i];
+        const Vertex& v = c.vtx(i);
         std::fprintf(f, " [%.2f,%.2f z%u rgba%u,%u,%u,%u", (v.x - d.ofx16) / 16.0, (v.y - d.ofy16) / 16.0, v.z, v.r, v.g, v.b, v.a);
         if (d.tme) { if (d.fst) std::fprintf(f, " uv%.2f,%.2f", v.u, v.v); else std::fprintf(f, " stq%g,%g,%g", v.s, v.t, v.q); }
         std::fprintf(f, "]");
@@ -255,6 +260,8 @@ Gs::GsCmd& Gs::ring_slot() const {
 }
 
 void Gs::ring_commit() const {
+    ring_vfloor[head_local % RING_SIZE] = std::min(vseq, v_floor);
+    ring_cfloor[head_local % RING_SIZE] = std::min(cseq, c_floor);
     head_local++;
     // Commands are handed to the workers in groups (the store + sleeper check is a
     // full fence); gs_publish() also runs before any wait and at every device step.
@@ -380,10 +387,47 @@ void Gs::span_mark(PageSpan s, uint32_t owner, bool write) const {
 // ---------------------------------------------------------------------------
 // Commands
 
-void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c) {
+// Room for entry n of a context / vertex ring (see Gs::vring): wait until the oldest
+// command still queued (and the draw being built) was started late enough.
+void Gs::ring_room(uint64_t n, uint64_t floor, uint64_t size, uint64_t& limit, const std::vector<uint64_t>& floors) const {
+    if (n < limit) return;
+    for (bool waited = false;; waited = true) {
+        uint64_t t = min_tail();   // (the draw being built, if any, was started at `floor`)
+        limit = std::min(floor, t == head_local ? n : floors[t % RING_SIZE]) + size / 2;
+        if (n < limit) return;
+        if (!waited) ring_waits++;
+        gs_publish();
+        std::this_thread::yield();
+    }
+}
+
+const Gs::Vertex* Gs::vring_ref(const Vertex& v, uint64_t* tag) {
+    if (tag && *tag && vseq - *tag < VRING / 2) return &vring[(*tag - 1) % VRING];
+    ring_room(vseq, v_floor, VRING, vlimit, ring_vfloor);
+    Vertex& e = vring[vseq % VRING];
+    e = v;
+    vseq++;
+    if (tag) *tag = vseq;
+    return &e;
+}
+
+const Gs::DrawCtx* Gs::cring_ref() {
+    if (ctag && cseq - ctag < CRING / 2) {
+        const DrawCtx& e = cring[(ctag - 1) % CRING];
+        if (e.dbg_path == cur_path && e.dbg_prog == last_mscal && e.dbg_run == vu1.programs) return &e;
+    }
+    ring_room(cseq, c_floor, CRING, climit, ring_cfloor);
+    DrawCtx& e = cring[cseq % CRING];
+    e = dctx_cache;
+    e.dbg_path = cur_path; e.dbg_prog = last_mscal; e.dbg_run = vu1.programs;
+    ctag = ++cseq;
+    return &e;
+}
+
+void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c, uint64_t* ta, uint64_t* tb, uint64_t* tc) {
     if (skip_source && skip_source == source_id()) return;   // debugging (replay)
     flush_stage();
-    if (dctx_dirty) { dctx_cache = draw_ctx(); dctx_dirty = false; }
+    if (dctx_dirty) { dctx_cache = draw_ctx(); dctx_dirty = false; ctag = 0; }
     if (dctx_cache.fge) fog_prims++;   // PRIM.FGE (report)
     bool cmd_excl = false;
     if ((threaded && nworkers > 1) || gpu) {
@@ -428,26 +472,42 @@ void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c
             std::memcpy(last_key, key, sizeof key); last_key_epoch = pg_epoch; last_key_excl = excl;
         }
     }
-    // (Any barrier above is queued before this command.) Threaded: built in its ring
-    // slot, one copy of the context and vertices (this runs for every primitive).
-    if (threaded && gpu_mode != 2 && !cmd_log) {
+    // (Any barrier above is queued before this command.)
+    if (!threaded) {   // runs now: point at the caller's vertices and a context with the dbg fields
+        DrawCtx d = dctx_cache;
+        d.dbg_path = cur_path; d.dbg_prog = last_mscal; d.dbg_run = vu1.programs;
+        GsCmd cmd;
+        cmd.kind = (uint8_t)kind;
+        cmd.excl = cmd_excl;
+        cmd.dp = &d;
+        cmd.vp[0] = &a; cmd.vp[1] = &b; cmd.vp[2] = &c;
+        submit(std::move(cmd));
+        return;
+    }
+    // Threaded: the context and vertices go into their rings (shared ones once), the
+    // command into its ring slot (this runs for every primitive).
+    v_floor = vseq; c_floor = cseq;
+    const DrawCtx* dp = cring_ref();
+    const Vertex* va = vring_ref(a, ta);
+    const Vertex* vb = kind == 0 ? va : vring_ref(b, tb);
+    const Vertex* vc = kind == 2 ? vring_ref(c, tc) : vb;
+    if (gpu_mode != 2 && !cmd_log) {
         GsCmd& s = ring_slot();
         s.kind = (uint8_t)kind;
         s.excl = cmd_excl;
-        s.d = dctx_cache;
-        s.d.dbg_path = cur_path; s.d.dbg_prog = last_mscal; s.d.dbg_run = vu1.programs;
-        s.v[0] = a; s.v[1] = b; s.v[2] = c;
+        s.dp = dp;
+        s.vp[0] = va; s.vp[1] = vb; s.vp[2] = vc;
         if (s.data.capacity()) std::vector<uint8_t>().swap(s.data);   // (an old transfer's data)
         ring_commit();
-        return;
+    } else {
+        GsCmd cmd;
+        cmd.kind = (uint8_t)kind;
+        cmd.excl = cmd_excl;
+        cmd.dp = dp;
+        cmd.vp[0] = va; cmd.vp[1] = vb; cmd.vp[2] = vc;
+        submit(std::move(cmd));
     }
-    GsCmd cmd;
-    cmd.kind = (uint8_t)kind;
-    cmd.excl = cmd_excl;
-    cmd.d = dctx_cache;
-    cmd.d.dbg_path = cur_path; cmd.d.dbg_prog = last_mscal; cmd.d.dbg_run = vu1.programs;
-    cmd.v[0] = a; cmd.v[1] = b; cmd.v[2] = c;
-    submit(std::move(cmd));
+    v_floor = c_floor = ~0ull;
 }
 
 void Gs::trx_start(uint32_t dir) {
@@ -500,7 +560,7 @@ void Gs::trx_data(const uint8_t* q) {
 
 namespace {
 uint64_t stat_key(const Gs::GsCmd& c) {
-    const Gs::DrawCtx& d = c.d;
+    const Gs::DrawCtx& d = c.ctx();
     if (c.kind >= 3) return (uint64_t)c.kind | (uint64_t)c.excl << 3 | (uint64_t)((c.bb >> 56) & 0x3F) << 8;
     return (uint64_t)c.kind | (uint64_t)c.excl << 3 | (uint64_t)d.tme << 4 | (uint64_t)d.tpsm << 8 | (uint64_t)d.psm << 14 |
            (uint64_t)d.zte << 20 | (uint64_t)d.ztst << 21 | (uint64_t)d.zwrite << 23 | (uint64_t)d.abe << 24 |
@@ -553,9 +613,9 @@ void Gs::exec_cmd(GsCmd& c, Raster& rs) {
         cur_cmd = &c;
     }
     switch (c.kind) {
-        case 0: draw_point(c.d, rs, c.v[0]); break;
-        case 1: draw_sprite(c.d, rs, c.v[0], c.v[1]); break;
-        case 2: draw_triangle(c.d, rs, c.v[0], c.v[1], c.v[2]); break;
+        case 0: draw_point(c.ctx(), rs, c.vtx(0)); break;
+        case 1: draw_sprite(c.ctx(), rs, c.vtx(0), c.vtx(1)); break;
+        case 2: draw_triangle(c.ctx(), rs, c.vtx(0), c.vtx(1), c.vtx(2)); break;
         case 3: trx_start_exec(c.dir, c.bb, c.pos, c.rr, rs); break;
         case 4: trx_qword(c.data.data(), c.data.size() & ~(size_t)15, rs); break;
     }

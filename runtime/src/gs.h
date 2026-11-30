@@ -101,6 +101,9 @@ struct Gs {
     Trx& trx_of(Raster& rs) { return rs.band == 0 ? trx : rs.tx; }
     static bool owns_row(const Raster& r, int y) { return r.nbands == 1 || ((y >> 3) % r.nbands) == r.band; }
     Vertex verts[3], fan0;
+    // vring tags of verts / fan0: 1 + the vring sequence number holding a copy, 0 none
+    // (a strip's shared vertices are copied into the ring once).
+    uint64_t vtag[3] = {}, fan_tag = 0;
     uint32_t nverts = 0, last_xyz_reg = 0x05;
     uint32_t ctx() const { return ((uint32_t)reg[0x00] >> 9) & 1; }
     void vertex_kick(bool draw);
@@ -162,8 +165,13 @@ struct Gs {
         uint8_t kind = 0;                 // 0 point, 1 sprite, 2 triangle, 3 transfer start, 4 transfer data, 5 barrier,
                                           // 6 window snapshot (Vulkan: the displayed frame into a slot, in drawing order)
         bool excl = false;                // run by worker 0 alone (whole primitive), not split into bands
-        DrawCtx d{};
-        Vertex v[3];
+        // Draws point at their context and vertices instead of carrying copies: threaded,
+        // into the producer's context / vertex rings (cring / vring, kept until every
+        // worker is past the command); otherwise at the caller's, as it runs at once.
+        const DrawCtx* dp = nullptr;
+        const Vertex* vp[3] = {};
+        const DrawCtx& ctx() const { return *dp; }
+        const Vertex& vtx(int i) const { return *vp[i]; }
         uint64_t bb = 0, pos = 0, rr = 0; // BITBLTBUF / TRXPOS / TRXREG at the TRXDIR write
         uint32_t dir = 0;
         std::vector<uint8_t> data;        // IMAGE qwords
@@ -199,7 +207,9 @@ struct Gs {
     uint32_t log_lo = 0, log_hi = 0x4000;
     mutable bool log_trx_on = true;
     void print_rast_stats() const;
-    void submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c);
+    // ta/tb/tc: where the caller keeps a vertex's vring tag (see vtag), or null (always copied).
+    void submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c,
+                     uint64_t* ta = nullptr, uint64_t* tb = nullptr, uint64_t* tc = nullptr);
     void trx_data(const uint8_t* q);      // IMAGE qword from the GIF (staged, then queued)
     bool threaded = false;
     bool screenshot(const std::string& path) const;   // the displayed frame as PNG
@@ -217,7 +227,7 @@ struct Gs {
     uint64_t local_copies = 0, trx_pixels = 0, pixels_drawn = 0, sprites_drawn = 0, triangles_drawn = 0;
     uint64_t fog_prims = 0;   // primitives with PRIM.FGE
     mutable uint64_t barriers = 0, excl_cmds = 0;   // drawing workers: hazard barriers, whole-primitive commands
-    mutable uint64_t full_waits = 0, sync_waits = 0;   // emulation thread waited: queue full, gs_sync
+    mutable uint64_t full_waits = 0, sync_waits = 0, ring_waits = 0;   // emulation thread waited: queue full, gs_sync, vertex / context entry
     int gs_workers() const { return nworkers; }
 
     // --- GIF ---
@@ -323,6 +333,21 @@ struct Gs {
     mutable bool trx_banded = false;                // IMAGE data goes to every worker (each writes its rows)
     mutable uint64_t tail_seen = 0;                 // a recent min_tail() (producer side)
     mutable uint64_t head_local = 0;                // next ring slot (producer side); `head` is what workers see
+    // Contexts and vertices queued draws point at (threaded). A draw only reuses an entry
+    // less than half a ring old when it was built (else copies it again), so an entry
+    // n - SIZE can be overwritten once the oldest command still queued was built at
+    // sequence > n - SIZE/2 (ring_vfloor / ring_cfloor: per ring slot, the sequence numbers
+    // when it was built; producer side only).
+    static constexpr uint64_t VRING = 1 << 16, CRING = 1 << 12;
+    std::vector<Vertex> vring;
+    std::vector<DrawCtx> cring;
+    mutable std::vector<uint64_t> ring_vfloor, ring_cfloor;
+    mutable uint64_t vseq = 0, cseq = 0, vlimit = 0, climit = 0;
+    mutable uint64_t v_floor = ~0ull, c_floor = ~0ull;   // the draw being built: its sequence numbers at the start
+    uint64_t ctag = 0;                              // 1 + the cring entry holding dctx_cache (with the dbg fields), 0 none
+    const Vertex* vring_ref(const Vertex& v, uint64_t* tag);
+    const DrawCtx* cring_ref();
+    void ring_room(uint64_t n, uint64_t floor, uint64_t size, uint64_t& limit, const std::vector<uint64_t>& floors) const;
     static PageSpan page_span(uint32_t base_block, uint32_t bw, uint32_t psm, uint32_t xmax, uint32_t ymax);
     void hazard_reset() const;
     void barrier() const;

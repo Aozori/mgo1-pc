@@ -125,6 +125,7 @@ bool load_state(Emu& e, const std::string& path, std::string& error) {
     r.pod(version);
     if (!r.ok || std::memcmp(magic, MAGIC, sizeof MAGIC) != 0) { error = path + " is not a savestate"; std::fclose(f); return false; }
     if (version != VERSION) { error = path + " was saved by another version of the runtime"; std::fclose(f); return false; }
+    ee_code_release();
     emu_io(r, e);
     kernel_io(r, *e.kernel);
     e.kernel->refresh_handler_masks();

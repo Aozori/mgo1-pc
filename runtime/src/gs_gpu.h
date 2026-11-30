@@ -32,6 +32,7 @@ struct GsGpuStats {
     uint64_t snap_segments = 0, excl_prims = 0, excl_self = 0, split_raw = 0, split_war = 0;   // whole-primitive commands
 };
 GsGpuStats gs_gpu_stats(const GsGpu& g);
+void gs_gpu_seg_report(const GsGpu& g);   // MGO_GPU_SEGTIME=1: GPU time by kind of segment
 void gs_gpu_take_counts(GsGpu& g, Gs& gs);   // primitives / transfers counted on the worker -> gs (after a drain)
 
 // Shows the displayed frame (disp: fbp, fbw, psm, dbx, dby, width, height) in the

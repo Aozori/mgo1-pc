@@ -1,7 +1,29 @@
 #include "memory.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+void* page_alloc(size_t bytes) {
+    void* p = VirtualAlloc(nullptr, bytes ? bytes : 1, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void page_free(void* p) { if (p) VirtualFree(p, 0, MEM_RELEASE); }
+#else
+void* page_alloc(size_t bytes) {
+    void* p = std::aligned_alloc(4096, (bytes + 4095) & ~(size_t)4095);
+    if (!p) throw std::bad_alloc();
+    std::memset(p, 0, bytes);
+    return p;
+}
+void page_free(void* p) { std::free(p); }
+#endif
 
 uint8_t* Memory::ptr(uint32_t addr) {
     if (addr >= SPR_BASE && addr < SPR_BASE + SPR_SIZE) return &spr[addr - SPR_BASE];

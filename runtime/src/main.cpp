@@ -454,9 +454,9 @@ int main(int argc, char** argv) {
                 (unsigned long long)gs.priv[9], (unsigned long long)gs.priv[10], (unsigned long long)gs.priv[2],
                 (unsigned long long)gs.reg[0x4C]);
     std::printf("  drawing: %llu sprites, %llu triangles, %llu pixels; %llu pixels uploaded, %llu local copies\n", (unsigned long long)gs.sprites_drawn, (unsigned long long)gs.triangles_drawn, (unsigned long long)gs.pixels_drawn, (unsigned long long)gs.trx_pixels, (unsigned long long)gs.local_copies);
-    if (gs.threaded) std::printf("  GS workers: %d, %llu barriers, %llu whole-primitive commands; waited %llu times for queue space, %llu at syncs\n",
+    if (gs.threaded) std::printf("  GS workers: %d, %llu barriers, %llu whole-primitive commands; waited %llu times for queue space, %llu at syncs, %llu for vertex / context entries\n",
                                  gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds,
-                                 (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits);
+                                 (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits, (unsigned long long)gs.ring_waits);
     ee_block_report();
     if (iop.snd) { std::printf("  %s\n", snd_report(iop.snd).c_str()); snd_free(iop.snd); iop.snd = nullptr; }
     if (gs.fog_prims) std::printf("  fog (PRIM.FGE) on %llu primitives; FOGCOL %06llX\n",(unsigned long long)gs.fog_prims, (unsigned long long)(gs.reg[0x3D] & 0xFFFFFF));
@@ -473,6 +473,7 @@ int main(int argc, char** argv) {
         if (gs.gpu_mode == 2) std::printf("; compared %llu syncs, %llu differed (%llu words in all)",
                                          (unsigned long long)gs.gpu_syncs, (unsigned long long)gs.gpu_diff_syncs, (unsigned long long)gs.gpu_diff_words);
         std::printf("\n");
+        gs_gpu_seg_report(*gs.gpu);
     }
     std::printf("  GS register writes:");
     for (size_t r = 0; r < gs.gs_writes.size(); r++) if (gs.gs_writes[r]) std::printf(" %02zX:%llu", r, (unsigned long long)gs.gs_writes[r]);

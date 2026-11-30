@@ -1,6 +1,7 @@
 // EE address space: 32 MB RAM, 16 KB scratchpad, hardware registers (logged stubs).
 #pragma once
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -17,9 +18,23 @@ struct HwHandler {
     virtual bool hw_write(uint32_t phys, uint64_t value) = 0;
 };
 
+// Whole-page allocations (EE RAM: its code pages are write-protected to notice code
+// changes, see ee_code_release in emu.h).
+void* page_alloc(size_t bytes);
+void page_free(void* p);
+template <class T> struct PageAlloc {
+    using value_type = T;
+    PageAlloc() = default;
+    template <class U> PageAlloc(const PageAlloc<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(page_alloc(n * sizeof(T))); }
+    void deallocate(T* p, size_t) { page_free(p); }
+    template <class U> bool operator==(const PageAlloc<U>&) const { return true; }
+    template <class U> bool operator!=(const PageAlloc<U>&) const { return false; }
+};
+
 struct Memory {
     HwHandler* devices = nullptr;
-    std::vector<uint8_t> ram = std::vector<uint8_t>(RAM_SIZE, 0);
+    std::vector<uint8_t, PageAlloc<uint8_t>> ram = std::vector<uint8_t, PageAlloc<uint8_t>>(RAM_SIZE, 0);
     uint8_t spr[SPR_SIZE] = {};
     std::map<uint32_t, uint64_t> hwreg;     // hardware register values (by physical address)
     bool trace_hw = false;

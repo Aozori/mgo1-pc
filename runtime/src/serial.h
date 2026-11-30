@@ -21,7 +21,7 @@ struct Writer {
         raw(&v, sizeof v);
     }
     void count(size_t n) { uint32_t c = (uint32_t)n; pod(c); }
-    template <class T> void vec(const std::vector<T>& v) { count(v.size()); if (!v.empty()) raw(v.data(), v.size() * sizeof(T)); }
+    template <class T, class A> void vec(const std::vector<T, A>& v) { count(v.size()); if (!v.empty()) raw(v.data(), v.size() * sizeof(T)); }
     void str(const std::string& s) { count(s.size()); raw(s.data(), s.size()); }
 };
 
@@ -35,7 +35,7 @@ struct Reader {
         raw(&v, sizeof v);
     }
     size_t count() { uint32_t c = 0; pod(c); if (!ok || c > (256u << 20)) { ok = false; return 0; } return c; }
-    template <class T> void vec(std::vector<T>& v) { size_t n = count(); v.resize(n); if (n) raw(v.data(), n * sizeof(T)); }
+    template <class T, class A> void vec(std::vector<T, A>& v) { size_t n = count(); v.resize(n); if (n) raw(v.data(), n * sizeof(T)); }
     void str(std::string& s) { size_t n = count(); s.resize(n); if (n) raw(&s[0], n); }
 };
 

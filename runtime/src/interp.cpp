@@ -717,14 +717,16 @@ struct Op {
     uint32_t imm = 0;     // sign-extended immediate, shift amount, or jump target
 };
 
-struct Block {
+// (What a block entry reads comes first, in one cache line.)
+struct alignas(64) Block {
     uint32_t pc = 0, phys = 0;
-    std::vector<uint32_t> words;
-    std::vector<Op> ops;
-    bool ends_in_branch = false;
+    uint32_t seen = 0;      // code page version (CodeWatch) when last found equal to memory; 0 none
+    uint32_t hits = 0;      // runs since built (compiled once hot)
     void* fn = nullptr;     // compiled code (x86), or none yet
     uint64_t gen = 0;       // code buffer generation fn belongs to
-    uint32_t hits = 0;      // runs since built (compiled once hot)
+    std::vector<Op> ops;
+    bool ends_in_branch = false;
+    std::vector<uint32_t> words;
     std::vector<uint64_t> entries;   // compiled code address of each operation (entry at any of them)
 };
 
@@ -885,6 +887,7 @@ void build(Emu& e, Block& b, uint32_t pc, const uint8_t* page) {
     b.ends_in_branch = false;
     b.fn = nullptr;
     b.hits = 0;
+    b.seen = 0;
     const uint32_t page_end = (pc & ~0xFFFu) + 0x1000;
     for (uint32_t a = pc; a < page_end && b.ops.size() < MAX_OPS; a += 4) {
         if (a != pc && e.hle && e.hle->hooked(a)) break;   // (ee_run calls the hook there)
@@ -936,6 +939,71 @@ inline bool same_words(const uint32_t* a, const uint8_t* b, size_t n) {
     return diff == 0;
 }
 
+// Write tracking for EE code pages: a RAM page holding a checked block is made
+// read-only, and the first write to it (from anywhere in this process: EE stores,
+// compiled code, DMA, HLE copies) faults; the handler lifts the protection and bumps
+// the page's version. A block whose page is still protected at the version it was
+// checked at is unchanged, so its words aren't compared again on entry. A page written
+// again and again (code next to data) stops being protected after HOT_FAULTS, and its
+// blocks are compared on every entry as before. MGO_EE_WATCH=0: always compare.
+struct CodeWatch {
+    static constexpr uint32_t PAGES = RAM_SIZE >> 12, HOT_FAULTS = 64;
+    uint8_t* base = nullptr;
+    bool on = false;
+    uint32_t ver[PAGES] = {};       // starts at 1 (0: never matches a block's `seen`)
+    uint8_t state[PAGES] = {};      // 0 writable, 1 protected, 2 hot (left writable)
+    uint16_t faults[PAGES] = {};
+    uint64_t protects = 0, total_faults = 0, hot = 0;
+};
+CodeWatch g_watch;
+
+LONG CALLBACK code_watch_fault(EXCEPTION_POINTERS* x) {
+    const EXCEPTION_RECORD* r = x->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || r->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t off = (uintptr_t)r->ExceptionInformation[1] - (uintptr_t)g_watch.base;
+    if (!g_watch.base || off >= RAM_SIZE) return EXCEPTION_CONTINUE_SEARCH;
+    const uint32_t p = (uint32_t)(off >> 12);
+    if (g_watch.state[p] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD old;
+    if (!VirtualProtect(g_watch.base + ((size_t)p << 12), 4096, PAGE_READWRITE, &old)) return EXCEPTION_CONTINUE_SEARCH;
+    g_watch.ver[p]++;
+    g_watch.total_faults++;
+    if (++g_watch.faults[p] >= CodeWatch::HOT_FAULTS) { g_watch.state[p] = 2; g_watch.hot++; }
+    else g_watch.state[p] = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void code_watch_init(Memory& m) {
+    static bool tried = false;
+    if (tried) return;
+    tried = true;
+    const char* v = std::getenv("MGO_EE_WATCH");
+    if (v && v[0] == '0') return;
+    if (((uintptr_t)m.ram.data() & 4095) || !AddVectoredExceptionHandler(1, code_watch_fault)) return;
+    g_watch.base = m.ram.data();
+    for (uint32_t& w : g_watch.ver) w = 1;
+    g_watch.on = true;
+}
+
+// Block b (words from k on) still matches the code at `code`: by its page's version
+// while the page is protected, else by comparing (and then protecting the page).
+inline bool block_current(const Block& b, uint32_t k, const uint8_t* code) {
+    const uint32_t p = b.phys >> 12;
+    if (b.phys < RAM_SIZE && g_watch.state[p] == 1 && b.seen == g_watch.ver[p]) return true;
+    if (!same_words(b.words.data() + k, code, b.words.size() - k)) return false;
+    if (g_watch.on && b.phys < RAM_SIZE && g_watch.state[p] != 2) {
+        if (g_watch.state[p] == 0) {
+            DWORD old;
+            if (!VirtualProtect(g_watch.base + ((size_t)p << 12), 4096, PAGE_READONLY, &old)) return true;
+            g_watch.state[p] = 1;
+            g_watch.protects++;
+        }
+        const_cast<Block&>(b).seen = g_watch.ver[p];
+    }
+    return true;
+}
+
 // The block at pc, built or rebuilt as needed (nullptr: none for this pc).
 Block* block_at(Emu& e, Memory& m, uint32_t pc, uint32_t& k0) {
     const uint8_t* code = fast_ptr(m, pc);
@@ -946,7 +1014,7 @@ Block* block_at(Emu& e, Memory& m, uint32_t pc, uint32_t& k0) {
     if (!b || b->pc != pc) {
         const BlockCache::Cover& cv = g_blocks.cover[(pc >> 2) & 0xFFFF];
         if (cv.pc == pc && cv.b && cv.b->pc + cv.k * 4 == pc && cv.k < cv.b->words.size() &&
-            same_words(cv.b->words.data() + cv.k, code, cv.b->words.size() - cv.k)) {
+            block_current(*cv.b, cv.k, code)) {
             k0 = cv.k;
             g_blocks.cover_hits++;
             return cv.b;
@@ -962,7 +1030,7 @@ Block* block_at(Emu& e, Memory& m, uint32_t pc, uint32_t& k0) {
         }
         b = slot = owned.get();
     }
-    if (!same_words(b->words.data(), code, b->words.size())) {
+    if (!block_current(*b, 0, code)) {
         build(e, *b, pc, code - (pc & 0xFFF));
         g_blocks.rebuilt++;
     }
@@ -1763,6 +1831,7 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
     const bool blocks = use_blocks();
     const bool jit = blocks && use_jit();
     g_ram = m.ram.data();
+    code_watch_init(m);
     g_spr = m.spr;
     g_vf = &e.vu0.vf[0][0];
     g_vu0 = &e.vu0;
@@ -1834,6 +1903,18 @@ void ee_jit_dump(const std::string& prefix) {
     }
 }
 
+void ee_code_release() {
+    if (!g_watch.on) return;
+    for (uint32_t p = 0; p < CodeWatch::PAGES; p++) {
+        if (g_watch.state[p] == 1) {
+            DWORD old;
+            VirtualProtect(g_watch.base + ((size_t)p << 12), 4096, PAGE_READWRITE, &old);
+            g_watch.state[p] = 0;
+        }
+        g_watch.ver[p]++;
+    }
+}
+
 void ee_block_report() {
     if (!g_blocks.built) return;
     std::printf("  EE blocks: %llu built, %llu rebuilt, %llu compiled (%llu code resets, %.1f MB used), %llu runs, %.1f ops per block\n",
@@ -1841,4 +1922,7 @@ void ee_block_report() {
                 (unsigned long long)g_blocks.resets, g_code.used / 1048576.0, (unsigned long long)g_blocks.runs,
                 g_blocks.runs ? (double)g_blocks.run_ops / (double)g_blocks.runs : 0.0);
     std::printf("  EE block lookups: %llu mid-block entries, %llu table misses\n", (unsigned long long)g_blocks.cover_hits, (unsigned long long)g_blocks.misses);
+    if (g_watch.on)
+        std::printf("  EE code pages: %llu protected, %llu writes caught, %llu left writable (code next to data)\n",
+                    (unsigned long long)g_watch.protects, (unsigned long long)g_watch.total_faults, (unsigned long long)g_watch.hot);
 }
