@@ -217,6 +217,9 @@ void Iop::hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_s
         case 0x8000131C:   // dbcman send: device operations (dbc.cpp)
             dbc_send(in, in_size);
             break;
+        case 0x80000211:   // usbkb: USB keyboard driver (libusbkb)
+            usbkb(fn, in, in_size, out);
+            break;
         default:
             break;   // zeroed result
     }
@@ -332,4 +335,61 @@ void Iop::rpc_rdata(const std::vector<uint8_t>& pkt) {
     if (const uint8_t* p = iop_ptr(src, size))
         for (uint32_t i = 0; i < size; i++) emu.mem.write8(dest + i, p[i]);
     send_to_ee(CMD_RPC_END, {rec_id, pkt_addr, rpc_id, client, CMD_RPC_RDATA, 0, 0, 0});
+}
+
+// ---------------------------------------------------------------------------
+// USB keyboard server (Sony libusbkb 3.0.2 in MGS3_N at 0x001E6838-0x001E7D80).
+// Requests: 16 bytes, byte 0 = keyboard number, byte 1 = argument. Replies (the
+// library's completion handlers at 0x001E7138 / 0x001E7190 read them):
+//   1 GetInfo     0x90 bytes: max keyboards, connected count, one status byte each (1 = connected)
+//   2 Read        0x50 bytes: LED state, key count (0 = no new data), modifiers, 0,
+//                 key usages (a HID boot report's six keys)
+//   3 GetLocation 0x10 bytes (USB port; zeros)
+//   4 SetLEDStatus, 5 SetLEDMode (request byte 1; the reply echoes it in byte 1),
+//   6 ClearRbuf (drops queued reports)
+// The game's daemon (0x00104DE8) takes the first connected keyboard, sets character
+// mode (the library turns reports into newly pressed keys, with its own key repeat)
+// and polls Read.
+void Iop::usbkb(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out) {
+    auto put = [&](size_t i, uint8_t v) { if (i < out.size()) out[i] = v; };
+    if (kb_trace && fn != 2)   // (GetInfo / ClearRbuf after the start: the game set the keyboard up again)
+        std::printf("[kbd] vblank %llu: fn %u%s\n", (unsigned long long)vblanks_seen, fn,
+                    fn == 1 ? " GetInfo" : fn == 4 ? " SetLEDStatus" : fn == 5 ? " SetLEDMode" : fn == 6 ? " ClearRbuf" : "");
+    switch (fn) {
+        case 1:
+            put(0, 1);
+            put(1, kb_attached ? 1 : 0);
+            put(2, kb_attached ? 1 : 0);
+            break;
+        case 2:
+            if (kb_reads++ == 0) std::printf("[kbd] the game reads the USB keyboard%s\n", kb_attached ? "" : " (none attached)");
+            put(0, kb_led);
+            if (!kb_reports.empty()) {
+                KbReport r = kb_reports.front();
+                kb_reports.pop_front();
+                kb_mods = r.b[0];
+                put(1, 6);
+                put(2, r.b[0]);
+                for (int k = 0; k < 6; k++) put(4 + (size_t)k, r.b[2 + k]);
+                kb_sent++;
+                if (kb_trace) std::printf("[kbd] vblank %llu read %llu: mods %02X keys %02X %02X\n", (unsigned long long)vblanks_seen,
+                                          (unsigned long long)kb_reads, r.b[0], r.b[2], r.b[3]);
+            } else {
+                put(1, 0);
+                put(2, kb_mods);
+            }
+            break;
+        case 4: case 5:
+            // The completion handlers (0x001E7758 / 0x001E7778) fail the call unless reply
+            // byte 1 echoes the value sent; on a failed LED call the game's keyboard actor
+            // starts over (GetInfo, setup, a ~1 s wait), which it does whenever a text box
+            // sets the Caps Lock LED.
+            if (in && size > 1) {
+                put(1, in[1]);
+                if (fn == 4) kb_led = in[1];
+            }
+            break;
+        case 6: kb_reports.clear(); break;
+        default: break;
+    }
 }

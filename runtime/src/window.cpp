@@ -3,7 +3,7 @@
 //   Enter = START         Backspace or Right Shift = SELECT
 //   Q / E = L1 / R1       1 / 3 = L2 / R2        Z / C = L3 / R3
 //   Tab (hold) = run as fast as possible           F12 = screenshot   F11 = thread report   F10 = graphics capture   F5 = savestate
-//   F9 = FPS / ping overlay
+//   F9 = FPS / ping overlay   F2 = typing mode (the keyboard types on the game's USB keyboard, for chat)
 // Controllers: any connected XInput pad (Xbox layout: A cross, B circle, X square,
 // Y triangle, Back select, Start start, shoulders L1/R1, triggers L2/R2, sticks),
 // or else the first other game controller Windows knows (joystick API: generic
@@ -20,12 +20,14 @@
 
 #include "ds3.h"
 #include "pad_map.h"
+#include "usbkb.h"
 
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <mutex>
 #include <thread>
 #include <cmath>
 #include <mmsystem.h>
@@ -284,6 +286,44 @@ struct Window::Impl {
     std::thread ui;
     std::atomic<bool> closed{false}, focused{true}, shot{false}, report{false}, capture{false}, state{false};
     std::atomic<bool> keys[256] = {};
+    // Typing mode (F2): the keyboard types on the game's USB keyboard (chat) instead of
+    // driving the pad. Like a real keyboard, a report goes out when the set of held keys
+    // changes (key down / key up; Windows' auto-repeat is ignored): the game's libusbkb
+    // repeats a held key itself. Reports queue here (window thread) until the emulation
+    // thread takes them.
+    std::atomic<bool> typing{false}, title_dirty{false};
+    std::mutex kb_mtx;
+    std::vector<KbReport> kb_out;
+    struct HeldKey { int vk; uint8_t usage; bool shift; };
+    std::vector<HeldKey> kb_held;     // in press order (window thread)
+    KbReport kb_last{};
+    void kb_emit() {   // the held keys as a boot report (the six pressed last), if it changed
+        KbReport r;
+        size_t first = kb_held.size() > 6 ? kb_held.size() - 6 : 0;
+        for (size_t i = first, n = 0; i < kb_held.size(); i++, n++) {
+            r.b[2 + n] = kb_held[i].usage;
+            if (kb_held[i].shift) r.b[0] |= 0x02;   // (left Shift)
+        }
+        if (std::memcmp(r.b, kb_last.b, 8) == 0) return;
+        kb_last = r;
+        std::lock_guard<std::mutex> l(kb_mtx);
+        kb_out.push_back(r);
+    }
+    void kb_release_all() { kb_held.clear(); kb_emit(); }
+    // The US key for what this key types now (with the current Shift state), or 0.
+    static uint8_t kb_usage(WPARAM vk, LPARAM l, bool& shift) {
+        shift = false;
+        if (uint8_t u = usbkb_vk((int)vk)) return u;   // Enter, Backspace, arrows, ...
+        BYTE ks[256];
+        if (!GetKeyboardState(ks)) return 0;
+        ks[VK_CONTROL] = ks[VK_LCONTROL] = ks[VK_RCONTROL] = 0;   // (Ctrl+key types a control code)
+        wchar_t buf[4];
+        // Flag 4: leave the keyboard state (dead keys) alone.
+        int n = ToUnicode((UINT)vk, (UINT)((l >> 16) & 0xFF), ks, buf, 4, 4);
+        uint8_t u = 0;
+        if (n == 1 && !usbkb_char(buf[0], u, shift)) u = 0;
+        return n == 1 ? u : 0;
+    }
     BITMAPINFO bmi{};
     LARGE_INTEGER freq{}, base{}, last_present{}, title_at{};
     uint64_t vblanks = 0, vblanks_at_title = 0;
@@ -337,19 +377,45 @@ struct Window::Impl {
             switch (m) {
                 case WM_CLOSE: self->closed = true; return 0;
                 case WM_SETFOCUS: self->focused = true; break;
-                case WM_KILLFOCUS: self->focused = false; for (auto& k : self->keys) k = false; break;
+                case WM_KILLFOCUS: self->focused = false; for (auto& k : self->keys) k = false; self->kb_release_all(); break;
                 case WM_KEYDOWN: case WM_SYSKEYDOWN:
                     if (w == VK_F12 && !(l & (1 << 30))) self->shot = true;
                     if (w == VK_F11 && !(l & (1 << 30))) self->report = true;
                     if (w == VK_F10 && !(l & (1 << 30))) self->capture = true;
                     if (w == VK_F5 && !(l & (1 << 30))) self->state = true;
                     if (w == VK_F9 && !(l & (1 << 30))) { self->overlay = !self->overlay; self->overlay_dirty = true; }
+                    if (w == VK_F2 && !(l & (1 << 30))) {   // typing mode on / off
+                        self->typing = !self->typing;
+                        for (auto& k : self->keys) k = false;
+                        self->kb_release_all();
+                        self->title_dirty = true;
+                        std::printf("[kbd] typing mode %s\n", self->typing ? "on: the keyboard types (USB keyboard), F2 again for the pad" : "off");
+                        return 0;
+                    }
+                    if (self->typing) {
+                        bool shift;
+                        uint8_t u = (l & (1 << 30)) ? 0 : kb_usage(w, l, shift);   // (auto-repeat: already held)
+                        if (u) {
+                            bool held = false;
+                            for (const HeldKey& k : self->kb_held) held |= k.vk == (int)w;
+                            if (!held) { self->kb_held.push_back({(int)w, u, shift}); self->kb_emit(); }
+                        }
+                        if (m == WM_SYSKEYDOWN && w != VK_F4) return 0;
+                        return 0;   // (no WM_CHAR, no pad)
+                    }
 
                     if (w < 256) self->keys[w] = true;
                     if (w == VK_SHIFT) self->keys[(GetKeyState(VK_RSHIFT) & 0x8000) ? VK_RSHIFT : VK_LSHIFT] = true;
                     if (m == WM_SYSKEYDOWN && w != VK_F4) return 0;   // keep Alt from opening the menu
                     break;
                 case WM_KEYUP: case WM_SYSKEYUP:
+                    if (self->typing) {
+                        auto& h = self->kb_held;
+                        size_t before = h.size();
+                        h.erase(std::remove_if(h.begin(), h.end(), [&](const HeldKey& k) { return k.vk == (int)w; }), h.end());
+                        if (h.size() != before) self->kb_emit();
+                        return 0;
+                    }
                     if (w < 256) self->keys[w] = false;
                     if (w == VK_SHIFT) { self->keys[VK_RSHIFT] = (GetKeyState(VK_RSHIFT) & 0x8000) != 0; self->keys[VK_LSHIFT] = (GetKeyState(VK_LSHIFT) & 0x8000) != 0; }
                     break;
@@ -733,10 +799,11 @@ bool Window::vblank(const FrameSource& source) {
     d.wait_until(due);
     QueryPerformanceCounter(&now);
     double since_title = double(now.QuadPart - d.title_at.QuadPart) / double(d.freq.QuadPart);
-    if (since_title >= 1.0) {
+    if (since_title >= 1.0 || (d.title_dirty.exchange(false) && since_title >= 0.1)) {
         double fps = double(d.vblanks - d.vblanks_at_title) / since_title;
         wchar_t buf[256];
-        _snwprintf(buf, 256, L"%ls  -  %.0f VBlanks/s (%.0f%%)%ls", d.title.c_str(), fps, fps / 59.94 * 100.0, fast ? L"  [fast]" : L"");
+        _snwprintf(buf, 256, L"%ls  -  %.0f VBlanks/s (%.0f%%)%ls%ls", d.title.c_str(), fps, fps / 59.94 * 100.0, fast ? L"  [fast]" : L"",
+                   d.typing ? L"  [typing: F2 for the pad]" : L"");
         SetWindowTextW(d.hwnd, buf);
         if (d.stats) {   // (the overlay's numbers, once a second)
             Window::Stats st = d.stats();
@@ -865,6 +932,12 @@ bool Window::Impl::read_joystick(PadInput& in) {
 void Window::set_gpu(GpuSnapshot snapshot, GpuShow show) { impl->gpu_snapshot = std::move(snapshot); impl->gpu_show = std::move(show); }
 void Window::set_stats_source(StatsSource s) { impl->stats = std::move(s); }
 void Window::set_overlay(bool on) { impl->overlay = on; impl->overlay_dirty = true; }
+
+void Window::take_keyboard(std::vector<KbReport>& out) {
+    std::lock_guard<std::mutex> l(impl->kb_mtx);
+    out.insert(out.end(), impl->kb_out.begin(), impl->kb_out.end());
+    impl->kb_out.clear();
+}
 
 PadInput Window::input() const {
     Impl& d = *impl;

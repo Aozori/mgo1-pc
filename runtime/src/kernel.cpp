@@ -668,6 +668,8 @@ void Kernel::deliver_irq() {
         emu.dev->intc_stat &= ~(1u << cause);      // the kernel acknowledges INTC_STAT
         const Handler& h = intc_handlers[cause].front();
         enter_handler(h.func, (uint32_t)cause, h.arg, 0);
+        irq_chain.resize(irq_frames.size());
+        irq_chain.back() = IrqChain{cause, 1};
         intc_delivered[cause]++;
         return;
     }
@@ -740,6 +742,24 @@ uint64_t Kernel::cycles_to_next_alarm() const {
 
 void Kernel::irq_return() {
     if (irq_frames.empty()) { emu.halt("returned to IRQ_RETURN_MAGIC with no interrupt frame"); return; }
+    irq_chain.resize(irq_frames.size());   // (other kinds of handler, or a state loaded inside one: no chain)
+    IrqChain& ch = irq_chain.back();
+    if (ch.cause >= 0) {
+        const auto it = intc_handlers.find(ch.cause);
+        if ((int32_t)(uint32_t)emu.cpu.gpr[2].lo >= 0 && it != intc_handlers.end() && ch.next < it->second.size()) {
+            const Handler& h = it->second[ch.next++];   // the next handler, on the same frame
+            Cpu& c = emu.cpu;
+            c.set32s(4, (uint32_t)ch.cause);
+            c.set32s(5, h.arg);
+            c.set32s(6, 0);
+            c.set32s(29, IRQ_STACK_TOP - 0x400 * (uint32_t)irq_frames.size());
+            c.set32s(31, IRQ_RETURN_MAGIC);
+            c.branch_pending = false;
+            c.pc = h.func;
+            return;
+        }
+    }
+    irq_chain.pop_back();
     emu.cpu = irq_frames.back();
     irq_frames.pop_back();
     // The handler may have woken a higher-priority thread (iSignalSema/iWakeupThread).

@@ -39,6 +39,7 @@ add_executable(mgo1-run
   src/window.cpp
   src/ds3.cpp
   src/pad_map.cpp
+  src/usbkb.cpp
 )
 target_include_directories(mgo1-run PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../toolchain/vulkan-headers/Vulkan-Headers-1.4.363/include)

@@ -29,6 +29,8 @@
 //   --keep-dnas / --kmsg-crypto  keep the DNAS check / KMsg payload encryption (skipped / off by default)
 //   --allow-upnp     let the game's UPnP code reach the LAN (it may add port mappings on your router)
 //   --pad SCRIPT     scripted pad 1 input: "VBLANK:button[+button][/frames],..." (e.g. 2400:cross,2600:start/30)
+//   --type VB:TEXT   type TEXT on the USB keyboard at VBlank VB (a backslash-n = Enter; repeatable)
+//   --key VB:U/N     hold the USB key with HID usage U (hex) for N VBlanks from VBlank VB (repeatable)
 //   --shots DIR:N    write the displayed frame to DIR every N VBlanks
 //   --memcard PATH   memory card 1 as an 8 MB PCSX2 .ps2 image (default disc/memcard0.ps2, created
 //                    formatted if missing); --no-memcard: slot empty
@@ -111,6 +113,9 @@ int main(int argc, char** argv) {
     std::string save_state_path, load_state_path;
     std::string capture_path;
     std::string iso_path;
+    std::vector<std::pair<uint64_t, std::string>> type_script;   // --type
+    struct KeyHold { uint64_t vblank; uint8_t usage; uint64_t frames; };
+    std::vector<KeyHold> key_script;   // --key
     std::string pad_spec, shots_spec;            // --pad scripted input, --shots DIR:EVERY_N_VBLANKS
     std::string memcard_path = "disc/memcard0.ps2";   // --memcard: 8 MB .ps2 image for slot 1 ("" = no card)
     std::vector<std::pair<uint32_t, uint32_t>> peeks;
@@ -144,6 +149,24 @@ int main(int argc, char** argv) {
         else if (a == "--memcard" && i + 1 < argc) memcard_path = argv[++i];
         else if (a == "--no-memcard") memcard_path.clear();
         else if (a == "--pad" && i + 1 < argc) pad_spec = argv[++i];
+        else if (a == "--key" && i + 1 < argc) {   // VBLANK:usage/frames (hold one USB key, HID usage in hex)
+            std::string v = argv[++i];
+            size_t c = v.find(':'), sl = v.find('/');
+            if (c == std::string::npos) { std::fprintf(stderr, "bad --key (VBLANK:usage/frames)\n"); return 1; }
+            key_script.push_back({std::strtoull(v.c_str(), nullptr, 10), (uint8_t)std::strtoul(v.c_str() + c + 1, nullptr, 16),
+                                  sl == std::string::npos ? 30ull : std::strtoull(v.c_str() + sl + 1, nullptr, 10)});
+        }
+        else if (a == "--type" && i + 1 < argc) {   // VBLANK:text (USB keyboard; a backslash-n = Enter)
+            std::string v = argv[++i];
+            size_t c = v.find(':');
+            if (c == std::string::npos) { std::fprintf(stderr, "bad --type (VBLANK:text)\n"); return 1; }
+            std::string text;
+            for (size_t k = c + 1; k < v.size(); k++) {
+                if (v[k] == '\\' && k + 1 < v.size() && v[k + 1] == 'n') { text += '\n'; k++; }
+                else text += v[k];
+            }
+            type_script.push_back({std::strtoull(v.c_str(), nullptr, 10), text});
+        }
         else if (a == "--resolve" && i + 1 < argc) { net_add_resolve(argv[++i]); resolve_given = true; }
         else if (a == "--server" && i + 1 < argc) server_mode = argv[++i];
         else if (a == "--keep-dnas") net_options.keep_dnas = true;
@@ -227,6 +250,11 @@ int main(int argc, char** argv) {
 #endif
     gs.trace = emu.trace_syscalls;
     if (!pad_spec.empty() && !iop.parse_pad_script(pad_spec)) { std::fprintf(stderr, "bad --pad script\n"); return 1; }
+    iop.kb_script = type_script;
+    {   // a USB keyboard for the game's chat: with the window (typing mode, F2) or a --type script
+        const char* kb = std::getenv("MGO_USB_KEYBOARD");
+        iop.kb_attached = (use_window || !type_script.empty() || !key_script.empty()) && !(kb && kb[0] == '0');
+    }
     if (!shots_spec.empty()) {
         size_t colon = shots_spec.rfind(':');
         gs.shot_dir = shots_spec.substr(0, colon);
@@ -293,7 +321,7 @@ int main(int argc, char** argv) {
         std::printf("window: arrows = D-pad, I/J/K/L = triangle/square/cross/circle, Enter = START, Backspace = SELECT,\n"
                     "        Q/E = L1/R1, 1/3 = L2/R2, Z/C = L3/R3, hold Tab = fast, F9 = FPS / ping overlay, F12 = screenshot (disc/shots/)\n");
     }
-    uint64_t window_vblank = 0, window_shots = 0;
+    uint64_t window_vblank = 0, window_shots = 0, type_vblank = 0;
     const char* stop_reason = "step limit reached";
     auto frame_source = [&gs](std::vector<uint32_t>& px, uint32_t& w, uint32_t& h) { gs.display_frame(px, w, h); };
 
@@ -311,6 +339,21 @@ int main(int argc, char** argv) {
             std::printf("state: %s%s\n", save_state_path.c_str(), save_state(emu, save_state_path) ? "" : " (failed)");
             save_state_at = 0;
         }
+        if ((!iop.kb_script.empty() || !key_script.empty()) && dev.vblanks != type_vblank) {
+            type_vblank = dev.vblanks;
+            for (const KeyHold& k : key_script) {
+                KbReport r;
+                if (k.vblank == dev.vblanks) { r.b[2] = k.usage; iop.kb_push({r}); }
+                else if (k.vblank + k.frames == dev.vblanks) iop.kb_push({r});
+            }
+            for (auto& [vb, text] : iop.kb_script)
+                if (vb == dev.vblanks) {
+                    std::vector<KbReport> typed;
+                    usbkb_type(typed, text);
+                    iop.kb_push(typed);
+                    std::printf("[kbd] vblank %llu: typed %zu characters\n", (unsigned long long)vb, text.size());
+                }
+        }
         if (capture_at && dev.vblanks == capture_at && !gs.cap) {
             std::printf("capture: %s%s\n", capture_path.c_str(), gs.capture_start(capture_path, 8) ? " (8 VBlanks)" : " (failed)");
             capture_at = 0;
@@ -322,6 +365,11 @@ int main(int argc, char** argv) {
             iop.live_buttons = in.buttons;
             std::memcpy(iop.live_press, in.press, sizeof iop.live_press);
             std::memcpy(iop.live_sticks, in.sticks, 4);
+            {
+                std::vector<KbReport> typed;
+                window->take_keyboard(typed);
+                iop.kb_push(typed);
+            }
             if (window->state_requested()) {
                 static unsigned states = 0;
                 char name[96];

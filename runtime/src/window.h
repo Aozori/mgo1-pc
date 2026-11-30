@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+struct KbReport;
+
 struct PadInput {
     uint32_t buttons = 0;                         // libpad2 bit order (see pad_button_bit): 1 = held
     uint8_t sticks[4] = {0x80, 0x80, 0x80, 0x80}; // RX RY LX LY, 0x80 = centre
@@ -24,6 +26,8 @@ public:
     using FrameSource = std::function<void(std::vector<uint32_t>& px, uint32_t& w, uint32_t& h)>;
     bool vblank(const FrameSource& frame);   // the frame is read only when it will be shown
     PadInput input() const;
+    // USB keyboard reports typed since the last call (typing mode, F2), appended to out.
+    void take_keyboard(std::vector<KbReport>& out);
     // Optional: show frames another way (the Vulkan renderer presents from the GPU);
     // when it returns false the frame is drawn from `frame` as before.
     // `overlay` (when not null): the stats overlay, ow x oh pixels, premultiplied 0xAARRGGBB,

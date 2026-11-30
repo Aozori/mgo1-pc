@@ -16,6 +16,7 @@
 // a zeroed result, all logged, so we can see what the game needs.
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <string>
@@ -23,6 +24,7 @@
 
 #include "iso.h"
 #include "mc.h"
+#include "usbkb.h"
 
 struct Emu;
 
@@ -102,6 +104,17 @@ struct Iop {
     void dbc_control(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out);
     void dbc_send(const uint8_t* in, uint32_t size);
     void dbc_write_status_table();
+    // USB keyboard (libusbkb's IOP server 0x80000211, usbkb in iop.cpp): one keyboard,
+    // attached with --window (typing mode, F2) or a --type script. Reports queue as a
+    // real driver's buffer does: each Read takes the next one, or none (no new data).
+    bool kb_attached = false;
+    bool kb_trace = std::getenv("MGO_KB_TRACE") != nullptr;   // print each report the game takes
+    std::deque<KbReport> kb_reports;
+    uint8_t kb_led = 0, kb_mods = 0;
+    uint64_t kb_reads = 0, kb_sent = 0;
+    std::vector<std::pair<uint64_t, std::string>> kb_script;   // --type "VBLANK:text,..."
+    void usbkb(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out);
+    void kb_push(const std::vector<KbReport>& r) { kb_reports.insert(kb_reports.end(), r.begin(), r.end()); }
     void netcnfif(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out);   // netcnf.cpp
     uint32_t netcnf_logged = 0, lgaud_logged = 0;
 

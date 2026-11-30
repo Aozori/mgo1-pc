@@ -51,6 +51,13 @@ struct Kernel {
     std::map<int, std::vector<Handler>> dmac_handlers;   // AddDmacHandler, by channel
     std::map<int, std::vector<Handler>> intc_handlers;   // AddIntcHandler, by cause
     std::vector<Cpu> irq_frames;             // interrupted contexts while a handler runs
+    // INTC handlers run as a chain, as the kernel does: when one returns (v0 >= 0) the next
+    // registered for that cause runs before the interrupted code resumes (e.g. VBlank end:
+    // the game's handler, then libusbkb's key-repeat counter). Per irq_frames entry: the
+    // cause and the next handler's index, or cause -1 (not kept in savestates: a state
+    // loaded inside a handler finishes that handler alone).
+    struct IrqChain { int cause = -1; size_t next = 0; };
+    std::vector<IrqChain> irq_chain;
     uint32_t intc_hmask = 0, dmac_hmask = 0;   // causes / channels that have handlers (cached: checked every instruction)
     void refresh_handler_masks();
     uint64_t irqs_delivered = 0;
