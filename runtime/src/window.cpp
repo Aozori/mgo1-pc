@@ -30,6 +30,7 @@
 #include <mutex>
 #include <thread>
 #include <cmath>
+#include <xmmintrin.h>
 #include <mmsystem.h>
 
 #include <cctype>
@@ -39,6 +40,17 @@
 #include <iterator>
 #include <string>
 #include <vector>
+
+// The emulation thread runs with the PS2's rounding toward zero (main.cpp), and the C
+// library's number formatting follows MXCSR: 59.94 printed with %.0f came out as "59".
+// Text for people (title, overlay, stats) is formatted with round-to-nearest.
+struct HostRounding {
+    unsigned saved = _mm_getcsr();
+    HostRounding() { _mm_setcsr(saved & ~0x6000u); }
+    ~HostRounding() { _mm_setcsr(saved); }
+};
+
+int g_display_aspect_w = 4, g_display_aspect_h = 3;   // (window.h)
 
 namespace {
 // libpad2 digital bit numbers (pad_button_bit order)
@@ -60,6 +72,8 @@ const KeyMap KEYS[] = {
 struct XGamepad { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; };
 struct XState { DWORD packet; XGamepad pad; };
 typedef DWORD(WINAPI* XInputGetStateFn)(DWORD, XState*);
+struct XVibration { WORD left, right; };   // left: the low-frequency (large) motor
+typedef DWORD(WINAPI* XInputSetStateFn)(DWORD, XVibration*);
 
 const wchar_t* CLASS_NAME = L"mgo1-run-window";
 
@@ -82,6 +96,9 @@ struct PadConfig {
     int ready_pressure = 64;      // the light square press it holds (the game: ~20-112 raises the weapon, >= ~120 fires)
     bool ready_on_ds3 = false;    // also on a DualShock 3 (it has real pressure)
     bool use_ds3 = true;          // DualShock 3 with pressure through DsHidMini (SXS)
+    bool rumble = true;           // pass the game's vibration on to the controller
+    bool ds3_rumble = false;      // ... including the DualShock 3 (an output report through DsHidMini): off by default,
+                                  // DsHidMini (SXS) disturbed the pad's input when it got them (experiment: ds3_rumble = on)
     std::string pcsx2 = "auto";   // PCSX2.ini to take [Pad1] from: auto (Documents\PCSX2\inis), off, or a path
     int ready_vk = 0;             // [keyboard] ready = key
     // [gamepad]: DualShock 3 / XInput mapping entries, applied over PCSX2's [Pad1] (or the
@@ -246,6 +263,8 @@ PadConfig load_pad_config() {
                     else if (key == "ready_pressure") { c.ready_pressure = std::atoi(val.c_str()); ok = c.ready_pressure >= 1 && c.ready_pressure <= 255; }
                     else if (key == "ready_on_ds3") c.ready_on_ds3 = on(val);
                     else if (key == "ds3") c.use_ds3 = on(val);
+                    else if (key == "rumble") c.rumble = on(val);
+                    else if (key == "ds3_rumble") c.ds3_rumble = on(val);
                     else if (key == "pcsx2") {   // (a path keeps its case: from the line as written)
                         std::string raw = line;
                         size_t e2 = raw.find('=');
@@ -328,6 +347,9 @@ struct Window::Impl {
     LARGE_INTEGER freq{}, base{}, last_present{}, title_at{};
     uint64_t vblanks = 0, vblanks_at_title = 0;
     XInputGetStateFn xinput = nullptr;
+    XInputSetStateFn xinput_set = nullptr;
+    int rumble_sent = -1, rumble_slot = -1;   // last vibration sent to an XInput pad (small | large << 8), its slot
+    bool xinput_used = false;                 // an XInput pad was read this frame
     int xpad = 0;                     // XInput slot last seen connected
     int joy = -1;                     // joystick id in use (-1: none found yet)
     bool sony_pad = false;            // (a DualShock 4 / DualSense: touchpad = select)
@@ -359,6 +381,11 @@ struct Window::Impl {
     Window::StatsSource stats;
     uint64_t game_frames_at_title = 0;
     double game_fps = 0, speed = 0;
+    int pace_resets = 0;              // the schedule was reset after running > 0.1 s behind (MGO_PACE_STATS)
+    double pace_lost = 0;             // seconds lost that way
+    LARGE_INTEGER emu_from{};         // when vblank() last returned: the time to the next call is emulation (MGO_PACE_STATS)
+    double emu_sum = 0, emu_max = 0;  // (ms, per stats line)
+    int emu_n = 0;
     int ping_ms = -1, ov_font_h = 0;
     HDC ov_dc = nullptr, mask_dc = nullptr;      // the overlay (premultiplied BGRA) and its text mask
     HBITMAP ov_bmp = nullptr, mask_bmp = nullptr;
@@ -431,9 +458,9 @@ struct Window::Impl {
         GetClientRect(hwnd, &rc);
         int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
         if (cw <= 0 || ch <= 0) return;
-        // The PS2 picture is 4:3 whatever the framebuffer width; letterbox to fit.
-        int vw = cw, vh = cw * 3 / 4;
-        if (vh > ch) { vh = ch; vw = ch * 4 / 3; }
+        // The PS2 picture is 4:3 (16:9 with --widescreen) whatever the framebuffer width; letterbox to fit.
+        int vw = cw, vh = cw * g_display_aspect_h / g_display_aspect_w;
+        if (vh > ch) { vh = ch; vw = ch * g_display_aspect_w / g_display_aspect_h; }
         int vx = (cw - vw) / 2, vy = (ch - vh) / 2;
         bmi.bmiHeader.biSize = sizeof bmi.bmiHeader;
         bmi.bmiHeader.biWidth = (LONG)w;
@@ -470,8 +497,9 @@ struct Window::Impl {
 // Consolas. Drawn into a premultiplied BGRA bitmap (AlphaBlend; the GPU blends the same
 // pixels), again only when the numbers change.
 void Window::Impl::draw_overlay(int cw, int ch) {
-    int vw = cw, vh = cw * 3 / 4;   // (the 4:3 picture, letterboxed: as present)
-    if (vh > ch) { vh = ch; vw = ch * 4 / 3; }
+    HostRounding nearest;   // ("FPS 29" for 29.97 otherwise)
+    int vw = cw, vh = cw * g_display_aspect_h / g_display_aspect_w;   // (the picture, letterboxed: as present)
+    if (vh > ch) { vh = ch; vw = ch * g_display_aspect_w / g_display_aspect_h; }
     if (vw <= 0 || vh <= 0) return;   // (minimised: keep the bitmap; nothing is presented now)
     int vx = (cw - vw) / 2, vy = (ch - vh) / 2;
     int fh = std::max(11, (int)std::lround(vh * 0.019));   // (Consolas: its height; Terminal: picks the scale)
@@ -616,6 +644,7 @@ void Window::Impl::draw_overlay(int cw, int ch) {
 
 Window::Window() : impl(new Impl) {}
 Window::~Window() {
+    if (impl->xinput_set && impl->rumble_sent > 0 && impl->rumble_slot >= 0) { XVibration off{0, 0}; impl->xinput_set((DWORD)impl->rumble_slot, &off); }
     if (impl->hwnd) PostMessageW(impl->hwnd, WM_APP + 1, 0, 0);   // (the window thread destroys it and ends)
     if (impl->ui.joinable()) impl->ui.join();
     if (impl->ov_dc) DeleteDC(impl->ov_dc);
@@ -660,7 +689,11 @@ bool Window::open(const std::string& title, int client_w, int client_h) {
     QueryPerformanceCounter(&impl->base);
     impl->title_at = impl->base;
     for (const char* dll : {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"})
-        if (HMODULE m = LoadLibraryA(dll)) { impl->xinput = (XInputGetStateFn)(void*)GetProcAddress(m, "XInputGetState"); if (impl->xinput) break; }
+        if (HMODULE m = LoadLibraryA(dll)) {
+            impl->xinput = (XInputGetStateFn)(void*)GetProcAddress(m, "XInputGetState");
+            impl->xinput_set = (XInputSetStateFn)(void*)GetProcAddress(m, "XInputSetState");
+            if (impl->xinput) break;
+        }
     impl->pad = load_pad_config();
     impl->map = default_pad_mapping();
     if (impl->pad.pcsx2 != "off") {   // a controller set up for PCSX2 works the same here
@@ -722,9 +755,12 @@ void Window::Impl::show_shot(int slot) {
                 double dt = double(now.QuadPart - prev.QuadPart) / double(freq.QuadPart) * 1000.0;
                 sum += dt; sum2 += dt * dt; worst = std::max(worst, std::fabs(dt - 1000.0 / 59.94)); count++;
                 if (count == 600) {
+                    HostRounding nearest;
                     double mean = sum / count;
-                    std::printf("[pace] present interval: mean %.3f ms, spread (sd) %.3f ms, worst off %.2f ms; queue delay mean %.1f ms, max %.1f ms\n",
-                                mean, std::sqrt(std::max(0.0, sum2 / count - mean * mean)), worst, held / count, held_max);
+                    std::printf("[pace] present interval: mean %.3f ms, spread (sd) %.3f ms, worst off %.2f ms; queue delay mean %.1f ms, max %.1f ms; fell behind %d times (%.0f ms lost in all); emulation %.1f ms per VBlank (max %.1f, of 16.7)\n",
+                                mean, std::sqrt(std::max(0.0, sum2 / count - mean * mean)), worst, held / count, held_max, pace_resets, pace_lost * 1000.0,
+                                emu_n ? emu_sum / emu_n : 0.0, emu_max);
+                    emu_sum = emu_max = 0; emu_n = 0;
                     std::fflush(stdout);
                     sum = sum2 = worst = held = held_max = 0; count = 0;
                 }
@@ -768,12 +804,17 @@ bool Window::vblank(const FrameSource& source) {
     d.vblanks++;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    if (d.emu_from.QuadPart) {   // (MGO_PACE_STATS: the emulation's own time for this VBlank, waits for the GPU included)
+        double ms = double(now.QuadPart - d.emu_from.QuadPart) / double(d.freq.QuadPart) * 1000.0;
+        d.emu_sum += ms; d.emu_max = std::max(d.emu_max, ms); d.emu_n++;
+    }
     // VBlank n is due at base + n / 59.94 s; running behind by more than 0.1 s resets the
     // schedule (and drops the queue) instead of bursting to catch up.
     const double period = double(d.freq.QuadPart) / 59.94;
     bool fast = d.keys[VK_TAB];   // (keys are cleared when the window loses focus)
     LONGLONG due = d.base.QuadPart + (LONGLONG)(double(d.vblanks) * period);
     if (fast || double(now.QuadPart - due) > 0.1 * double(d.freq.QuadPart)) {
+        if (!fast) { d.pace_resets++; d.pace_lost += double(now.QuadPart - due) / double(d.freq.QuadPart); }
         d.base.QuadPart = now.QuadPart - (LONGLONG)(double(d.vblanks) * period);
         due = now.QuadPart;
         d.queue.clear();
@@ -800,6 +841,7 @@ bool Window::vblank(const FrameSource& source) {
     QueryPerformanceCounter(&now);
     double since_title = double(now.QuadPart - d.title_at.QuadPart) / double(d.freq.QuadPart);
     if (since_title >= 1.0 || (d.title_dirty.exchange(false) && since_title >= 0.1)) {
+        HostRounding nearest;   // ("59 VBlanks/s" for 59.94 otherwise)
         double fps = double(d.vblanks - d.vblanks_at_title) / since_title;
         wchar_t buf[256];
         _snwprintf(buf, 256, L"%ls  -  %.0f VBlanks/s (%.0f%%)%ls%ls", d.title.c_str(), fps, fps / 59.94 * 100.0, fast ? L"  [fast]" : L"",
@@ -816,6 +858,7 @@ bool Window::vblank(const FrameSource& source) {
         d.title_at = now;
         d.vblanks_at_title = d.vblanks;
     }
+    QueryPerformanceCounter(&d.emu_from);
     return true;
 }
 
@@ -939,6 +982,23 @@ void Window::take_keyboard(std::vector<KbReport>& out) {
     impl->kb_out.clear();
 }
 
+// The game's vibration for controller port 1 (once a VBlank): the small motor on / off
+// and the large one 0-255, to the DualShock 3 and / or the XInput pad in use (large ->
+// its low-frequency motor, small -> the high-frequency one). Sent when it changes.
+void Window::set_rumble(bool small, uint8_t large) {
+    Impl& d = *impl;
+    if (!d.pad.rumble) { small = false; large = 0; }
+    if (d.pad.use_ds3 && d.pad.ds3_rumble) d.ds3.set_rumble(small, large);
+    int v = (small ? 1 : 0) | large << 8;
+    if (d.xinput_set && d.xinput_used && (v != d.rumble_sent || d.xpad != d.rumble_slot)) {
+        if (d.rumble_slot >= 0 && d.rumble_slot != d.xpad) { XVibration off{0, 0}; d.xinput_set((DWORD)d.rumble_slot, &off); }
+        XVibration x{(WORD)(large * 257), (WORD)(small ? 0xFFFF : 0)};
+        d.xinput_set((DWORD)d.xpad, &x);
+        d.rumble_sent = v;
+        d.rumble_slot = d.xpad;
+    }
+}
+
 PadInput Window::input() const {
     Impl& d = *impl;
     PadInput in;
@@ -961,7 +1021,8 @@ PadInput Window::input() const {
         pressure_pad = true;
     } else {
         if (d.ds3_seen) { d.ds3_seen = false; }
-        if (d.read_xinput_canon(c)) map_pad(d.map, c, in.buttons, in.press, in.sticks);
+        d.xinput_used = d.read_xinput_canon(c);
+        if (d.xinput_used) map_pad(d.map, c, in.buttons, in.press, in.sticks);
         else d.read_joystick(in);
     }
     // Ready / unready weapon (the Master Collection's L3), for pads without pressure:

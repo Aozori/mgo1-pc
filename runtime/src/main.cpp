@@ -9,6 +9,8 @@
 //   --capture-at N PATH  start a graphics capture (8 VBlanks) at VBlank N; replay with --replay PATH [PNG-DIR]
 //   --load-state PATH    start from a savestate (F5 in the window, or --save-state-at N PATH)
 //   --window         live window: frame display, keyboard/controller as pad 1, real-time pacing
+//   --widescreen     16:9: the game's 3D view widened (patch) and the picture shown 16:9 (MGO_WIDESCREEN=1 too)
+//   --widescreen-hud 16:9 with the 2D HUD and menus kept 4:3 in the middle, not stretched (MGO_WIDESCREEN=2 too)
 //   --overlay        start the window with the FPS / ping overlay on (F9 toggles it; also MGO_OVERLAY=1)
 //                    (no step limit unless --max-steps is given; closing the window ends the run)
 //   --trace          print every executed pc
@@ -106,6 +108,8 @@ int main(int argc, char** argv) {
     uint32_t base = 0x00100000, entry = 0x00100024;
     uint64_t max_steps = 50'000'000;
     uint64_t max_vblanks = 0;   // 0 = no frame limit
+    bool widescreen = false;   // --widescreen
+    bool widescreen_hud = false;   // --widescreen-hud
     bool max_steps_given = false, use_window = false, no_sound = false, overlay = false, resolve_given = false;
     std::string server_mode;   // --server / MGO_SERVER: local | live
     uint64_t capture_at = 0;     // --capture-at VBLANK: start a graphics capture there (headless)
@@ -135,6 +139,8 @@ int main(int argc, char** argv) {
         if (a == "--entry" && i + 1 < argc) entry = (uint32_t)std::strtoul(argv[++i], nullptr, 16);
         else if (a == "--max-steps" && i + 1 < argc) { max_steps = std::strtoull(argv[++i], nullptr, 10); max_steps_given = true; }
         else if (a == "--window") use_window = true;
+        else if (a == "--widescreen") widescreen = true;
+        else if (a == "--widescreen-hud") widescreen = widescreen_hud = true;
         else if (a == "--overlay") overlay = true;
         else if (a == "--load-state" && i + 1 < argc) load_state_path = argv[++i];
         else if (a == "--save-state-at" && i + 2 < argc) { save_state_at = std::strtoull(argv[++i], nullptr, 10); save_state_path = argv[++i]; }
@@ -251,6 +257,9 @@ int main(int argc, char** argv) {
     gs.trace = emu.trace_syscalls;
     if (!pad_spec.empty() && !iop.parse_pad_script(pad_spec)) { std::fprintf(stderr, "bad --pad script\n"); return 1; }
     iop.kb_script = type_script;
+    if (const char* ws = std::getenv("MGO_WIDESCREEN"); ws && (ws[0] == '1' || ws[0] == '2')) { widescreen = true; widescreen_hud |= ws[0] == '2'; }
+    if (widescreen) { g_display_aspect_w = 16; g_display_aspect_h = 9; }
+    if (widescreen_hud) Gs::hud_squeeze = 0.75f;   // (4:3 inside 16:9)
     {   // a USB keyboard for the game's chat: with the window (typing mode, F2) or a --type script
         const char* kb = std::getenv("MGO_USB_KEYBOARD");
         iop.kb_attached = (use_window || !type_script.empty() || !key_script.empty()) && !(kb && kb[0] == '0');
@@ -308,7 +317,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<Window> window;
     if (use_window) {
         window.reset(new Window);
-        if (!window->open("mgo1-run", 960, 720)) { std::fprintf(stderr, "cannot open the window\n"); return 1; }
+        if (!window->open("mgo1-run", widescreen ? 1280 : 960, 720)) { std::fprintf(stderr, "cannot open the window\n"); return 1; }
         if (gs.gpu_mode == 1)
             window->set_gpu([&gs](void* hwnd, int slot) { return gs.snapshot_gpu(hwnd, slot); },
                             [&gs](void* hwnd, int w, int h, int slot, const uint32_t* ov, int ow, int oh, int ox, int oy) {
@@ -335,6 +344,19 @@ int main(int argc, char** argv) {
     dev.tick_steps = emu.steps & ~15ull;
     while (!emu.halted && emu.steps < max_steps) {
         if (max_vblanks && dev.vblanks >= max_vblanks) { stop_reason = "VBlank limit reached"; break; }
+        if (widescreen) {
+            // 16:9 (PCSX2's widescreen patch for this disc, at MGO's address): the projection's
+            // horizontal scale (MGS3_N 0x0026D1DC, 1.0, read by the camera setup at 0x00129080)
+            // becomes 0.75, so the 3D view is 4/3 wider and shown stretched to 16:9. Kept as a
+            // pnach patch=1 line is (every VBlank, so a savestate load can't undo it), and only
+            // while the word holds 1.0.
+            if (emu.mem.read32(0x0026D1DC) == 0x3F800000u) emu.mem.write32(0x0026D1DC, 0x3F400000u);
+        }
+        if (iop.left_online) {   // End Online Mode -> YES: the PS2 would go back to the disc's menu; the port ends
+            stop_reason = "the game left online mode";
+            std::printf("online mode ended (quit from the menu): closing\n");
+            break;
+        }
         if (save_state_at && dev.vblanks == save_state_at) {
             std::printf("state: %s%s\n", save_state_path.c_str(), save_state(emu, save_state_path) ? "" : " (failed)");
             save_state_at = 0;
@@ -370,6 +392,7 @@ int main(int argc, char** argv) {
                 window->take_keyboard(typed);
                 iop.kb_push(typed);
             }
+            window->set_rumble(iop.rumble_small != 0, iop.rumble_large);
             if (window->state_requested()) {
                 static unsigned states = 0;
                 char name[96];
@@ -467,6 +490,7 @@ int main(int argc, char** argv) {
         vu_jit_dump(gs.vu1.jit, out);   // (VU1 code map, to attribute samples in generated code)
         ee_jit_dump(out);               // (EE code map)
     }
+    _mm_setcsr(_mm_getcsr() & ~0x6000u);   // (the report's numbers rounded to nearest: emulation is over)
     std::printf("\n=== stopped after %llu instructions ===\n", (unsigned long long)emu.steps);
     std::printf("reason: %s\n", emu.halted ? emu.halt_reason.c_str() : stop_reason);
     std::printf("pc 0x%08X  ra 0x%08X  sp 0x%08X  thread %d\n", emu.cpu.pc, emu.cpu.r32(31), emu.cpu.r32(29), kernel.current);
@@ -553,6 +577,7 @@ int main(int argc, char** argv) {
                 (unsigned long long)iop.mc[0].pages_read, (unsigned long long)iop.mc[0].pages_written,
                 (unsigned long long)iop.mc[0].blocks_erased, iop.mc[0].flush() ? "" : " (SAVE FAILED)");
     for (auto& [k, n] : iop.dbc_ops) std::printf(" %u.%u:%llu", k >> 8, k & 0xFF, (unsigned long long)n);
+    std::printf("; pad actuator commands %llu", (unsigned long long)iop.act_commands);
     std::printf("\n");
     std::printf("jsifman streaming: %llu reads, %llu chunks, %llu bytes; ops (cmd.sub count):",
                 (unsigned long long)iop.js_reads, (unsigned long long)iop.js_chunks, (unsigned long long)iop.js_bytes);

@@ -217,6 +217,9 @@ void Iop::hle_server(uint32_t sid, uint32_t fn, const uint8_t* in, uint32_t in_s
         case 0x8000131C:   // dbcman send: device operations (dbc.cpp)
             dbc_send(in, in_size);
             break;
+        case 0x8000131E: case 0x8000131F:   // dbcman: pad actuators (dbc.cpp)
+            dbc_actuator(in, in_size);
+            break;
         case 0x80000211:   // usbkb: USB keyboard driver (libusbkb)
             usbkb(fn, in, in_size, out);
             break;
@@ -319,6 +322,17 @@ void Iop::fileio(uint32_t fn, const uint8_t* in, uint32_t in_size, std::vector<u
             if (np < 0) np = 0;
             it->second.pos = (uint64_t)np;
             result = (int32_t)np;
+            break;
+        }
+        case 23: {  // devctl {sema, result ptr, size, name @0xC (0x800 bytes), cmd @0x80C, ...}
+            std::string name;
+            for (uint32_t i = 0xC; in && i < in_size && i < 0x80C && in[i]; i++) name += (char)in[i];
+            uint32_t cmd = in_word(in, in_size, 0x80C);
+            if (trace) std::printf("[iop] FILEIO devctl \"%s\" cmd 0x%X\n", name.c_str(), cmd);
+            // Quitting online mode (End Online Mode -> YES) powers the network adapter off
+            // (DDIOC_OFF) before the game hands the console back to the disc's menu
+            // (SLUS_212.43, the boot program): the run ends there (main loop).
+            if (name.compare(0, 4, "dev9") == 0 && cmd == 0x4402) { left_online = true; result = 0; }
             break;
         }
         default:

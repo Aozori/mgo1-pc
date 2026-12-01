@@ -103,10 +103,14 @@ struct Iop {
     MemCard mc[2];                           // memory card slots (mc0 from --memcard)
     void dbc_control(uint32_t fn, const uint8_t* in, uint32_t size, std::vector<uint8_t>& out);
     void dbc_send(const uint8_t* in, uint32_t size);
+    void dbc_actuator(const uint8_t* in, uint32_t size);   // pad vibration (servers 0x8000131E / 0x8000131F)
+    uint8_t rumble_small = 0, rumble_large = 0;            // controller port 1: small motor on / off, large 0-255
+    uint64_t act_commands = 0;
     void dbc_write_status_table();
     // USB keyboard (libusbkb's IOP server 0x80000211, usbkb in iop.cpp): one keyboard,
     // attached with --window (typing mode, F2) or a --type script. Reports queue as a
     // real driver's buffer does: each Read takes the next one, or none (no new data).
+    bool left_online = false;   // the game powered the network adapter off: it is quitting online mode (main.cpp ends the run)
     bool kb_attached = false;
     bool kb_trace = std::getenv("MGO_KB_TRACE") != nullptr;   // print each report the game takes
     std::deque<KbReport> kb_reports;

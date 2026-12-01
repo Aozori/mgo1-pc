@@ -24,6 +24,8 @@ public:
     void start();                         // starts the polling thread (idempotent)
     Ds3State state() const;               // the latest state (connected = false when none)
     std::string name() const;             // the device found (empty while none)
+    // Vibration: the small motor on / off, the large one 0-255 (sent when it changes).
+    void set_rumble(bool small, uint8_t large);
     struct Impl;
 private:
     std::unique_ptr<Impl> impl;

@@ -98,6 +98,19 @@ void Iop::dbc_control(uint32_t fn, const uint8_t* in, uint32_t size, std::vector
             if (trace && ++dbc_find_logged <= 6) std::printf("[dbc] find socket type %u port %u slot %u -> %d\n", type, port, slot, found);
             break;
         }
+        case 0x8000131A: {   // query {socket, command, length} -> {.., length @+8, data @+0xC, .., result @+0x8C}
+            // libpad2's actuator query (command code 2, 0x00183CB8): the game's pad update copies
+            // the data into its pad record (+0x24) and vibrates only when that is non-zero. A
+            // DualShock 2: one profile byte (the game only passes it back with each command).
+            uint32_t sock = rd(in, size, 0), cmd = rd(in, size, 4);
+            auto it = dbc_sockets.find(sock);
+            if (it != dbc_sockets.end() && it->second.type == 1 && (cmd & 0x3FFF) == 2) {
+                put32(8, 1);
+                if (out.size() > 0x0C) out[0x0C] = 0x03;   // (two motors)
+            }
+            put32(0x8C, 0);
+            break;
+        }
         case 0x80001363: put32(0, 0x320); break;   // dbcman version 3.20
         default: break;                            // pad configuration etc.: zero = success
     }
@@ -273,4 +286,26 @@ void Iop::pad_vblank(uint64_t vblank) {
         for (uint32_t k = 0; k < sizeof profile; k++) emu.mem.write8(rec + 0x1C + sizeof data + k, profile[k]);
         emu.mem.write32(rec + 0x7C, ++pad_seq);
     }
+}
+
+// Pad actuators: libpad2's 0x00183D38 sends {socket, command, 0x28, buffer} to the dbcman
+// servers 0x8000131E / 0x8000131F (fn 1). Command code 0x0B = set actuators; buffer
+// {u32 count, u32 data length, data, profile}. The game's vibration routine (0x001233E0)
+// sends two data bytes each frame: bit 0 the small motor (on / off), bits 1-8 the large
+// motor's strength (0-255).
+void Iop::dbc_actuator(const uint8_t* in, uint32_t size) {
+    uint32_t sock = rd(in, size, 0), cmd = rd(in, size, 4);
+    auto it = dbc_sockets.find(sock);
+    if (it == dbc_sockets.end() || it->second.type != 1 || (cmd & 0x3FFF) != 0x0B || size < 12 + 10) return;
+    const uint8_t* b = in + 12;
+    uint32_t len = (uint32_t)(b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24);
+    if (len < 1) return;
+    uint8_t d0 = b[8], d1 = len > 1 ? b[9] : 0;
+    uint8_t small = d0 & 1, large = (uint8_t)((d0 >> 1) | (d1 << 7));
+    act_commands++;
+    if (it->second.a != 0) return;   // (controller port 1 only)
+    if (trace && (small != rumble_small || large != rumble_large))
+        std::printf("[pad] vibration: small %s, large %u\n", small ? "on" : "off", large);
+    rumble_small = small;
+    rumble_large = large;
 }

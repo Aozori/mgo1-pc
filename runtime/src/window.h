@@ -9,6 +9,10 @@
 
 struct KbReport;
 
+// The picture's display aspect, width : height (4 : 3, or 16 : 9 with --widescreen): the
+// window and the GPU present letterbox to it.
+extern int g_display_aspect_w, g_display_aspect_h;
+
 struct PadInput {
     uint32_t buttons = 0;                         // libpad2 bit order (see pad_button_bit): 1 = held
     uint8_t sticks[4] = {0x80, 0x80, 0x80, 0x80}; // RX RY LX LY, 0x80 = centre
@@ -26,6 +30,8 @@ public:
     using FrameSource = std::function<void(std::vector<uint32_t>& px, uint32_t& w, uint32_t& h)>;
     bool vblank(const FrameSource& frame);   // the frame is read only when it will be shown
     PadInput input() const;
+    // The game's vibration for controller port 1 (small motor on / off, large 0-255).
+    void set_rumble(bool small, uint8_t large);
     // USB keyboard reports typed since the last call (typing mode, F2), appended to out.
     void take_keyboard(std::vector<KbReport>& out);
     // Optional: show frames another way (the Vulkan renderer presents from the GPU);

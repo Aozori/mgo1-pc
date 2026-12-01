@@ -27,6 +27,7 @@
 // MGO_GS_THREAD=0 runs every command immediately on the emulation thread (A/B);
 // MGO_GS_THREADS=N picks the number of workers.
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -424,10 +425,36 @@ const Gs::DrawCtx* Gs::cring_ref() {
     return &e;
 }
 
-void Gs::submit_draw(int kind, const Vertex& a, const Vertex& b, const Vertex& c, uint64_t* ta, uint64_t* tb, uint64_t* tc) {
+void Gs::submit_draw(int kind, const Vertex& a_in, const Vertex& b_in, const Vertex& c_in, uint64_t* ta, uint64_t* tb, uint64_t* tc) {
     if (skip_source && skip_source == source_id()) return;   // debugging (replay)
     flush_stage();
     if (dctx_dirty) { dctx_cache = draw_ctx(); dctx_dirty = false; ctag = 0; }
+    // Widescreen HUD: the game draws its 2D overlay (HUD, menus) as UV-addressed sprites
+    // and triangles at depth 0xFFF000, Z-tested (GEQUAL) and written, plus some text at
+    // depth 0 without Z (ALWAYS, no writes); screen effects use 0xFFF000 without Z. The
+    // 16:9 picture would stretch the overlay, so it is narrowed toward the centre (kept in
+    // the middle 4:3). Full-width or full-height ones (fades, backgrounds) stay as they are.
+    Vertex hq[3];
+    bool squeeze = false;
+    const DrawCtx& hd = dctx_cache;
+    uint32_t hz = hud_squeeze == 0 || kind == 0 || !hd.fst || !hd.zte ? 1u
+                : hd.ztst == 2 && hd.zwrite ? 0xFFF000u : hd.ztst == 1 && !hd.zwrite && hd.tme ? 0u : 1u;
+    if (hz != 1 && a_in.z == hz && b_in.z == hz && (kind == 1 || c_in.z == hz)) {
+        int x0 = std::min(a_in.x, b_in.x), x1 = std::max(a_in.x, b_in.x), y0 = std::min(a_in.y, b_in.y), y1 = std::max(a_in.y, b_in.y);
+        if (kind == 2) { x0 = std::min(x0, c_in.x); x1 = std::max(x1, c_in.x); y0 = std::min(y0, c_in.y); y1 = std::max(y1, c_in.y); }
+        int sx0 = hd.ofx16 + hd.scax0 * 16, sx1 = hd.ofx16 + (hd.scax1 + 1) * 16;
+        int sy0 = hd.ofy16 + hd.scay0 * 16, sy1 = hd.ofy16 + (hd.scay1 + 1) * 16;
+        if (!((x0 <= sx0 && x1 >= sx1) || (y0 <= sy0 && y1 >= sy1))) {
+            squeeze = true;
+            int cx = (sx0 + sx1) / 2;
+            hq[0] = a_in; hq[1] = b_in; hq[2] = c_in;
+            for (Vertex& v : hq)   // (a corner on (within 2 pixels of) the screen's edge stays there: menu bars reach the sides)
+                if (v.x > sx0 + 32 && v.x < sx1 - 32) v.x = cx + (int)std::lround((v.x - cx) * hud_squeeze);
+        }
+    }
+    const Vertex& a = squeeze ? hq[0] : a_in;
+    const Vertex& b = squeeze ? hq[1] : b_in;
+    const Vertex& c = squeeze ? hq[2] : c_in;
     if (dctx_cache.fge) fog_prims++;   // PRIM.FGE (report)
     bool cmd_excl = false;
     if ((threaded && nworkers > 1) || gpu) {

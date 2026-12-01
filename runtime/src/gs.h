@@ -55,6 +55,7 @@ struct Gs {
     GsGpu* gpu = nullptr;
     int gpu_mode = 0;
     static inline bool prefer_gpu = false;   // without MGO_GS_GPU: use Vulkan when available (set for the live window)
+    static inline float hud_squeeze = 0;     // widescreen: the 2D HUD narrowed toward the centre by this (0: off)
     uint64_t gpu_syncs = 0, gpu_diff_words = 0, gpu_diff_syncs = 0;   // (mode 2)
     friend struct ::GsGpu;
 

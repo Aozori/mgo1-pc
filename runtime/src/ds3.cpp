@@ -18,7 +18,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -31,7 +33,18 @@ struct Ds3Reader::Impl {
     std::atomic<bool> quit{false};
     bool started = false;
     HANDLE dev = INVALID_HANDLE_VALUE;
-    size_t feat_len = 64;
+    size_t feat_len = 64, out_len = 49, out_caps = 0;   // (out_caps: the output report length the device declares)
+    // Rumble runs on its own thread with its own handle: a HID handle opened for synchronous
+    // I/O serialises its requests, so an output report the driver is slow to take (or never
+    // takes) must not sit in front of the state reads (the pad would freeze, buttons held).
+    // Nothing is sent until the game asks for vibration; one refused report turns it off.
+    std::mutex rm;
+    std::condition_variable rcv;
+    int rumble_want = 0;                  // small | large << 8 (under rm)
+    std::wstring rumble_path;             // the device in use, empty while none (under rm)
+    bool rumble_failed = false;
+    std::thread rth;
+    void rumble_run();
 
     bool open_device();
     bool poll();
@@ -72,6 +85,8 @@ bool Ds3Reader::Impl::open_device() {
         if (HidD_GetPreparsedData(h, &pp)) {
             HIDP_CAPS caps{};
             if (HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS && caps.FeatureReportByteLength >= 27) len = caps.FeatureReportByteLength;
+            out_caps = caps.OutputReportByteLength;
+            if (caps.OutputReportByteLength >= 36) out_len = caps.OutputReportByteLength;
             HidD_FreePreparsedData(pp);
         }
         // It must answer the state request (a DS3 in another DsHidMini mode doesn't).
@@ -88,6 +103,10 @@ bool Ds3Reader::Impl::open_device() {
         HidD_GetProductString(h, prod, sizeof prod);
         dev = h;
         feat_len = len;
+        {
+            std::lock_guard<std::mutex> rl(rm);
+            rumble_path = det->DevicePath;
+        }
         std::lock_guard<std::mutex> l(mtx);
         name.clear();
         for (wchar_t c : std::wstring(prod)) name.push_back(c < 128 ? (char)c : '?');
@@ -101,7 +120,13 @@ bool Ds3Reader::Impl::open_device() {
 bool Ds3Reader::Impl::poll() {
     uint8_t rep[256] = {};
     rep[0] = 0;
+    auto t0 = std::chrono::steady_clock::now();
     if (!HidD_GetFeature(dev, rep, (ULONG)std::min<size_t>(feat_len, sizeof rep)) || rep[0] != 0) return false;
+    {   // (diagnostics for DS3 vibration: a slow state read means something queued in front of it)
+        static int told = 0;
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (ms > 50 && told < 20) { told++; std::printf("[pad] DualShock 3 state read took %lld ms\n", (long long)ms); }
+    }
     Ds3State s;
     s.connected = true;
     s.buttons = (uint16_t)(rep[3] | rep[4] << 8);
@@ -118,6 +143,85 @@ bool Ds3Reader::Impl::poll() {
     return true;
 }
 
+// The DS3 output report (id 1, as the Linux / SDL sixaxis drivers send it): rumble
+// {0, right (small) duration, right on, left (large) duration, left force}, 4 bytes, the
+// LED bitmap (LED 1 = 0x02), four LED blocks {0xFF, 0x27, 0x10, 0x00, 0x32} and a fifth.
+void Ds3Reader::Impl::rumble_run() {
+    HANDLE out = INVALID_HANDLE_VALUE;
+    std::wstring opened;
+    int sent = 0;   // (the motors are off until something is sent)
+    bool told = false;
+    auto send = [&](int v) {
+        std::vector<uint8_t> r(std::max<size_t>(out_len, 49), 0);
+        r[0] = 0x01;
+        r[2] = 0xFF; r[3] = (uint8_t)(v & 1);
+        r[4] = 0xFF; r[5] = (uint8_t)(v >> 8);
+        r[10] = 0x02;
+        for (int k = 0; k < 4; k++) { uint8_t* l = &r[11 + 5 * k]; l[0] = 0xFF; l[1] = 0x27; l[2] = 0x10; l[3] = 0x00; l[4] = 0x32; }
+        // As SDL / hidapi send it (what PCSX2 uses with DsHidMini): a write on the interrupt
+        // channel, overlapped, given up after half a second; DsHidMini (SXS) rejects
+        // HidD_SetOutputReport (a control transfer, error 1), so that is only the fallback.
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD wr = 0;
+        bool ok = WriteFile(out, r.data(), (DWORD)out_len, nullptr, &ov) != 0;
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ov.hEvent, 500) == WAIT_OBJECT_0) ok = GetOverlappedResult(out, &ov, &wr, FALSE) != 0;
+            else { CancelIoEx(out, &ov); GetOverlappedResult(out, &ov, &wr, TRUE); SetLastError(WAIT_TIMEOUT); }
+        }
+        DWORD werr = ok ? 0 : GetLastError();
+        CloseHandle(ov.hEvent);
+        if (!ok) ok = HidD_SetOutputReport(out, r.data(), (ULONG)out_len) != 0;
+        if (!ok) SetLastError(werr);   // (report the write's error)
+        return ok;
+    };
+    // At most one report per MIN_GAP, and only for a change the motors would show (small on /
+    // off, large on / off or by 16+): the game changes the large motor's strength every frame.
+    const auto MIN_GAP = std::chrono::milliseconds(50);
+    auto last = std::chrono::steady_clock::now() - MIN_GAP;
+    int slow_told = 0;
+    std::unique_lock<std::mutex> l(rm);
+    while (!quit) {
+        rcv.wait_for(l, std::chrono::milliseconds(20));
+        if (quit) break;
+        std::wstring path = rumble_path;
+        int v = rumble_want;
+        if (path != opened) {   // (re)connected or gone: a new handle, motors assumed off
+            if (out != INVALID_HANDLE_VALUE) { CloseHandle(out); out = INVALID_HANDLE_VALUE; }
+            opened = path;
+            sent = 0;
+        }
+        if (path.empty() || rumble_failed || v == sent) continue;
+        int sl = v >> 8, ol = sent >> 8;
+        bool visible = (v & 1) != (sent & 1) || (sl == 0) != (ol == 0) || std::abs(sl - ol) >= 16;
+        if (!visible) continue;
+        auto now = std::chrono::steady_clock::now();
+        if (now - last < MIN_GAP) continue;   // (tried again on the next wake-up)
+        last = now;
+        l.unlock();
+        if (out == INVALID_HANDLE_VALUE)
+            out = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        auto t0 = std::chrono::steady_clock::now();
+        bool ok = out != INVALID_HANDLE_VALUE && send(v);
+        DWORD err = ok ? 0 : GetLastError();
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (ms > 20 && slow_told < 20) { slow_told++; std::printf("[pad] DualShock 3 vibration report took %lld ms\n", (long long)ms); }
+        l.lock();
+        if (!ok) {
+            rumble_failed = true;
+            std::printf("[pad] the DualShock 3 didn't take a vibration report (error %lu, output report %zu bytes): vibration off for it\n", err, out_caps);
+        } else {
+            if (!told) { told = true; std::printf("[pad] DualShock 3 vibration in use\n"); }
+            sent = v;
+        }
+    }
+    l.unlock();
+    if (out != INVALID_HANDLE_VALUE) {
+        if (sent > 0 && !rumble_failed) send(0);   // (motors off when leaving)
+        CloseHandle(out);
+    }
+}
+
 void Ds3Reader::Impl::run() {
     auto last_scan = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     while (!quit) {
@@ -132,6 +236,10 @@ void Ds3Reader::Impl::run() {
         if (!poll()) {   // unplugged / switched off
             CloseHandle(dev);
             dev = INVALID_HANDLE_VALUE;
+            {
+                std::lock_guard<std::mutex> rl(rm);
+                rumble_path.clear();
+            }
             std::lock_guard<std::mutex> l(mtx);
             st = Ds3State{};
             std::printf("[pad] DualShock 3 disconnected\n");
@@ -145,12 +253,18 @@ void Ds3Reader::Impl::run() {
 Ds3Reader::Ds3Reader() : impl(new Impl) {}
 Ds3Reader::~Ds3Reader() {
     impl->quit = true;
+    impl->rcv.notify_all();
+    if (impl->rth.joinable()) {
+        CancelSynchronousIo((HANDLE)impl->rth.native_handle());   // (a report the driver never took)
+        impl->rth.join();
+    }
     if (impl->th.joinable()) impl->th.join();
 }
 void Ds3Reader::start() {
     if (impl->started) return;
     impl->started = true;
     impl->th = std::thread([this] { impl->run(); });
+    impl->rth = std::thread([this] { impl->rumble_run(); });
 }
 Ds3State Ds3Reader::state() const {
     std::lock_guard<std::mutex> l(impl->mtx);
@@ -159,4 +273,11 @@ Ds3State Ds3Reader::state() const {
 std::string Ds3Reader::name() const {
     std::lock_guard<std::mutex> l(impl->mtx);
     return impl->name;
+}
+void Ds3Reader::set_rumble(bool small, uint8_t large) {
+    int v = (small ? 1 : 0) | large << 8;
+    std::lock_guard<std::mutex> l(impl->rm);
+    if (v == impl->rumble_want) return;
+    impl->rumble_want = v;
+    impl->rcv.notify_one();
 }
