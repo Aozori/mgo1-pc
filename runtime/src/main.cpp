@@ -515,6 +515,7 @@ int main(int argc, char** argv) {
         std::printf("  Vulkan: %llu segments, %llu primitives, %llu tile passes, %llu submits, %llu frames presented, %.1f ms GPU time",
                     (unsigned long long)st.segments, (unsigned long long)st.prims, (unsigned long long)st.tiles, (unsigned long long)st.submits,
                     (unsigned long long)st.presents, st.gpu_ns / 1e6);
+        std::printf(" (waited %.1f ms for it)", st.fence_wait_ns / 1e6);
         std::printf("; whole-primitive: %llu (%llu reading own output), %llu snapshot segments, splits %llu read-after-write %llu write-after-read",
                     (unsigned long long)st.excl_prims, (unsigned long long)st.excl_self, (unsigned long long)st.snap_segments,
                     (unsigned long long)st.split_raw, (unsigned long long)st.split_war);

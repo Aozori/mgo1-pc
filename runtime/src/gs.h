@@ -294,7 +294,7 @@ struct Gs {
     uint32_t source_id() const { return cur_path == 1 ? 0x10000 | last_mscal : cur_path << 24; }   // path1: program; path2/3: 0x2000000/0x3000000
 
   private:
-    static constexpr uint64_t RING_SIZE = 8192;
+    static constexpr uint64_t RING_SIZE = 32768;   // (bursts of whole-primitive commands, e.g. thermal goggles: a small queue stalls the emulation thread)
     static constexpr int MAX_WORKERS = 16;
     struct alignas(64) Tail { std::atomic<uint64_t> v{0}; };
     mutable std::vector<GsCmd> ring;
@@ -341,7 +341,7 @@ struct Gs {
     // n - SIZE can be overwritten once the oldest command still queued was built at
     // sequence > n - SIZE/2 (ring_vfloor / ring_cfloor: per ring slot, the sequence numbers
     // when it was built; producer side only).
-    static constexpr uint64_t VRING = 1 << 16, CRING = 1 << 12;
+    static constexpr uint64_t VRING = 1 << 18, CRING = 1 << 14;   // (VRING / 2 >= 3 vertices per queued command; contexts change often too)
     std::vector<Vertex> vring;
     std::vector<DrawCtx> cring;
     mutable std::vector<uint64_t> ring_vfloor, ring_cfloor;

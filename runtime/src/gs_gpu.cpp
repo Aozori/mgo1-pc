@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <vector>
 #include <immintrin.h>
@@ -134,7 +135,9 @@ struct GsGpu {
     void use_ring(int i) { cur = i; up = rings[i].up; dset = rings[i].dset; cmd = rings[i].cmd; fence = rings[i].fence; }
     void wait_ring(int i) {
         if (!rings[i].busy) return;
+        auto t0 = std::chrono::steady_clock::now();
         VkResult wr = vkWaitForFences(dev, 1, &rings[i].fence, VK_TRUE, UINT64_MAX);
+        stats.fence_wait_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         if (wr != VK_SUCCESS) vk_error("vkWaitForFences", wr);
         rings[i].busy = false;
         if (rings[i].timed) {

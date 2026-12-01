@@ -30,6 +30,7 @@ void gs_gpu_upload(GsGpu& g, const uint32_t* vram); // GS memory replaced on the
 struct GsGpuStats {
     uint64_t segments = 0, prims = 0, tiles = 0, flushes = 0, submits = 0, gpu_ns = 0, presents = 0;
     uint64_t snap_segments = 0, excl_prims = 0, excl_self = 0, split_raw = 0, split_war = 0;   // whole-primitive commands
+    uint64_t fence_wait_ns = 0;   // time the CPU waited for submits to finish (GPU behind)
 };
 GsGpuStats gs_gpu_stats(const GsGpu& g);
 void gs_gpu_seg_report(const GsGpu& g);   // MGO_GPU_SEGTIME=1: GPU time by kind of segment
