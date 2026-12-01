@@ -242,16 +242,8 @@ void Vu1::jit_land(Vu1* u, Slot* s) { u->apply_slot(*s); }
 
 void Vu1::xgkick(uint32_t addr) {
     kicks++;
-    GifPath& path = gs.path[0];
-    path = GifPath{};
-    for (uint32_t n = 0; n < 65536; n++) {
-        uint8_t* q = &data_mem[(addr & data_qw_mask) * 16];
-        bool tag = !path.in_packet;
-        bool eop = tag && ((q[1] >> 7) & 1);   // EOP = bit 15 of the tag
-        gs.gif_qword(0, q);
-        addr++;
-        if (!path.in_packet && (eop || (!tag && path.eop))) break;
-    }
+    gs.path[0] = GifPath{};
+    gs.gif_kick(data_mem, addr, data_qw_mask);
 }
 
 void Vu1::settle(bool all) {

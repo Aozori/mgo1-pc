@@ -233,6 +233,9 @@ struct Gs {
     // --- GIF ---
     GifPath path[3];                    // PATH1 (VU1), PATH2 (VIF1 DIRECT), PATH3 (GIF DMA / FIFO)
     void gif_qword(int p, const uint8_t* q);
+    // XGKICK: PATH1 packets from VU memory (mem, quadword address and mask) until the end
+    // of the packet with EOP (Vu1::xgkick; here so gif_qword inlines into the loop).
+    void gif_kick(const uint8_t* mem, uint32_t addr, uint32_t qw_mask);
     void gs_write(uint32_t addr, uint64_t data);   // a GS general register write
     uint32_t gif_mode = 0;
 

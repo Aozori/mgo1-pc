@@ -20,6 +20,10 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) coherent buffer Vram { uint vram[]; };
 layout(std430, binding = 1) readonly buffer Snap { uint snap[]; };   // sources of whole-primitive commands
 layout(std430, binding = 2) readonly buffer Up { uint up[]; };       // primitives, contexts, tile lists, IMAGE data
+// The same buffer as 16-byte vectors: primitive records and contexts start at multiples of
+// four words (the CPU aligns every allocation), so they're read four words per load (load
+// instructions per pixel are a large part of the cost).
+layout(std430, binding = 2) readonly buffer Up4 { uvec4 up4[]; };
 
 layout(push_constant) uniform PC {
     uint tiles;     // word offset of the tile records (tile id, first, count)
@@ -91,18 +95,21 @@ struct Ctx {
 };
 
 Ctx load_ctx(uint o) {
+    uvec4 q0 = up4[o >> 2], q1 = up4[(o >> 2) + 1u], q2 = up4[(o >> 2) + 2u], q3 = up4[(o >> 2) + 3u];
+    uvec4 q4 = up4[(o >> 2) + 4u], q5 = up4[(o >> 2) + 5u], q6 = up4[(o >> 2) + 6u], q7 = up4[(o >> 2) + 7u];
+    uvec4 q8 = up4[(o >> 2) + 8u], q9 = up4[(o >> 2) + 9u], q10 = up4[(o >> 2) + 10u], q11 = up4[(o >> 2) + 11u];
     Ctx c;
-    c.scax0 = int(up[o + 0]); c.scax1 = int(up[o + 1]); c.scay0 = int(up[o + 2]); c.scay1 = int(up[o + 3]);
-    c.ate = up[o + 4]; c.atst = up[o + 5]; c.aref = up[o + 6]; c.afail = up[o + 7]; c.zte = up[o + 8]; c.ztst = up[o + 9];
-    c.fbp = up[o + 10]; c.fbw = up[o + 11]; c.psm = up[o + 12]; c.fbmsk = up[o + 13]; c.fb16 = up[o + 14];
-    c.zbp = up[o + 15]; c.zpsm = up[o + 16]; c.zmax = up[o + 17]; c.zwrite = up[o + 18];
-    c.abe = up[o + 19]; c.sa = up[o + 20]; c.sb = up[o + 21]; c.sc = up[o + 22]; c.sd = up[o + 23]; c.fix = up[o + 24];
-    c.tme = up[o + 25]; c.tbp = up[o + 26]; c.tbw = up[o + 27]; c.tpsm = up[o + 28]; c.tw = up[o + 29]; c.th = up[o + 30];
-    c.wms = up[o + 31]; c.wmt = up[o + 32]; c.cbp = up[o + 33]; c.cpsm = up[o + 34]; c.csa = up[o + 35]; c.tfx = up[o + 36];
-    c.tcc = up[o + 37]; c.four = up[o + 38]; c.texa_lo = up[o + 39]; c.texa_hi = up[o + 40];
-    c.minu = up[o + 41]; c.maxu = up[o + 42]; c.minv = up[o + 43]; c.maxv = up[o + 44];
-    c.linear = up[o + 45];
-    c.fge = up[o + 46]; c.fogcol = up[o + 47];
+    c.scax0 = int(q0.x); c.scax1 = int(q0.y); c.scay0 = int(q0.z); c.scay1 = int(q0.w);
+    c.ate = q1.x; c.atst = q1.y; c.aref = q1.z; c.afail = q1.w; c.zte = q2.x; c.ztst = q2.y;
+    c.fbp = q2.z; c.fbw = q2.w; c.psm = q3.x; c.fbmsk = q3.y; c.fb16 = q3.z;
+    c.zbp = q3.w; c.zpsm = q4.x; c.zmax = q4.y; c.zwrite = q4.z;
+    c.abe = q4.w; c.sa = q5.x; c.sb = q5.y; c.sc = q5.z; c.sd = q5.w; c.fix = q6.x;
+    c.tme = q6.y; c.tbp = q6.z; c.tbw = q6.w; c.tpsm = q7.x; c.tw = q7.y; c.th = q7.z;
+    c.wms = q7.w; c.wmt = q8.x; c.cbp = q8.y; c.cpsm = q8.z; c.csa = q8.w; c.tfx = q9.x;
+    c.tcc = q9.y; c.four = q9.z; c.texa_lo = q9.w; c.texa_hi = q10.x;
+    c.minu = q10.y; c.maxu = q10.z; c.minv = q10.w; c.maxv = q11.x;
+    c.linear = q11.y;
+    c.fge = q11.z; c.fogcol = q11.w;
     return c;
 }
 
@@ -162,8 +169,9 @@ uint sample_texture(Ctx d, float u, float v) {   // (as Gs::sample_texture)
     return outc;
 }
 
+// (Called by shade after its early test, which already decided the scissor and the depth
+// test with the same values: they aren't repeated here.)
 void put_pixel(Ctx d, int x, int y, uint r, uint g, uint b, uint a, uint zin) {
-    if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return;
     bool write_fb = true, write_z = d.zte != 0u && d.zwrite != 0u;
     uint msk = d.fbmsk;
     if (d.ate != 0u) {
@@ -186,13 +194,6 @@ void put_pixel(Ctx d, int x, int y, uint r, uint g, uint b, uint a, uint zin) {
         }
     }
     uint z = min(zin, d.zmax);
-    if (d.zte != 0u) {
-        if (d.ztst == 0u) return;
-        if (d.ztst >= 2u) {
-            uint zd = read_pixel(d.zbp, d.fbw, d.zpsm, uint(x), uint(y), false);
-            if (d.ztst == 2u ? z < zd : z <= zd) return;
-        }
-    }
     if (!write_fb) {   // (ZB_ONLY)
         if (write_z) write_pixel(d.zbp, d.fbw, d.zpsm, uint(x), uint(y), z);
         return;
@@ -278,23 +279,25 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
     // (Coverage is decided before the context and the rest are loaded: most pixels of a
     // tile list's large primitives are outside them.)
     if (kind == 1u) {
-        int x0 = int(up[o + 2]), y0 = int(up[o + 3]), x1 = int(up[o + 4]), y1 = int(up[o + 5]);
-        float u0 = uf(up[o + 6]), v0 = uf(up[o + 7]), u1 = uf(up[o + 8]), v1 = uf(up[o + 9]);
+        uvec4 r0 = up4[o >> 2], r1 = up4[(o >> 2) + 1u], r2 = up4[(o >> 2) + 2u];   // (words 0-11)
+        int x0 = int(r0.z), y0 = int(r0.w), x1 = int(r1.x), y1 = int(r1.y);
+        float u0 = uf(r1.z), v0 = uf(r1.w), u1 = uf(r2.x), v1 = uf(r2.y);
         // Covered: the pixel's (plane-offset) corner within [x0, x1) x [y0, y1), in 1/(16 S).
         int S = int(g_S), sx = x * 16 * S + 16 * int(g_i), sy = y * 16 * S + 16 * int(g_j);
         if (sx < x0 * S || sx >= x1 * S || sy < y0 * S || sy >= y1 * S) return 0u;
-        Ctx d = load_ctx(up[o + 1]);
-        bool rt = (up[o] & 0x200u) != 0u;   // (a rendered texture: no offset on its coordinates)
+        Ctx d = load_ctx(r0.y);
+        bool rt = (r0.x & 0x200u) != 0u;   // (a rendered texture: no offset on its coordinates)
         float jx = rt ? 0.0 : float(g_i) / float(g_S), jy = rt ? 0.0 : float(g_j) / float(g_S);
         float dx = float(x1 - x0) / 16.0, dy = float(y1 - y0) / 16.0;
         float fy = dy > 0.0 ? (float(y) + jy - float(y0) / 16.0) / dy : 0.0;
         float fx = dx > 0.0 ? (float(x) + jx - float(x0) / 16.0) / dx : 0.0;
-        uint c = up[o + 10];
+        uint c = r2.z;
         return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
-                     u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy, up[o + 11], phase, texel, float(up[o + 12]));
+                     u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy, r2.w, phase, texel, float(up[o + 12]));
     } else if (kind == 2u) {
-        float X0 = uf(up[o + 2]), X1 = uf(up[o + 3]), X2 = uf(up[o + 4]);
-        float Y0 = uf(up[o + 5]), Y1 = uf(up[o + 6]), Y2 = uf(up[o + 7]);
+        uvec4 r0 = up4[o >> 2], r1 = up4[(o >> 2) + 1u];   // (words 0-7: kind, ctx, X0-X2, Y0-Y2)
+        float X0 = uf(r0.z), X1 = uf(r0.w), X2 = uf(r1.x);
+        float Y0 = uf(r1.y), Y1 = uf(r1.z), Y2 = uf(r1.w);
         // Coverage on exact edge values in 1/16 pixel (as Gs::draw_triangle): sample
         // points on an edge belong to the triangle for which it is a left/top edge.
         {
@@ -310,8 +313,9 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
             int64_t s = (b2 * a1 - a2 * b1) > 0 ? int64_t(1) : int64_t(-1);   // orientation (sign of e0+e1+e2)
             if (!covers(e0 * s, a0 * s, b0 * s) || !covers(e1 * s, a1 * s, b1 * s) || !covers(e2 * s, a2 * s, b2 * s)) return 0u;
         }
-        Ctx d = load_ctx(up[o + 1]);
-        float inv_area = uf(up[o + 8]);
+        Ctx d = load_ctx(r0.y);
+        uvec4 r2 = up4[(o >> 2) + 2u], r3 = up4[(o >> 2) + 3u], r4 = up4[(o >> 2) + 4u], r5 = up4[(o >> 2) + 5u], r6 = up4[(o >> 2) + 6u];
+        float inv_area = uf(r2.x);
         float qx = float(x) + float(g_i) / float(g_S), qy = float(y) + float(g_j) / float(g_S);   // (this plane's sample; the GS samples at integer pixel positions)
         // Edge functions relative to a vertex of the edge (small terms near the triangle).
         float w0 = ((Y1 - Y2) * (qx - X1) + (X2 - X1) * (qy - Y1)) * inv_area;
@@ -319,15 +323,15 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         float w2 = 1.0 - w0 - w1;
         // Texture coordinates of a rendered texture: at the pixel's own position without the offset.
         float t0 = w0, t1 = w1, t2 = w2;
-        if ((up[o] & 0x200u) != 0u && (g_i | g_j) != 0u) {
+        if ((r0.x & 0x200u) != 0u && (g_i | g_j) != 0u) {
             float cx = float(x), cy = float(y);
             t0 = ((Y1 - Y2) * (cx - X1) + (X2 - X1) * (cy - Y1)) * inv_area;
             t1 = ((Y2 - Y0) * (cx - X2) + (X0 - X2) * (cy - Y2)) * inv_area;
             t2 = 1.0 - t0 - t1;
         }
-        uint ca = up[o + 15], cb = up[o + 16], cc = up[o + 17];
+        uint ca = r3.w, cb = r4.x, cc = r4.y;
         float r, g, bb, al;
-        uint flags = up[o + 21];
+        uint flags = r5.y;
         if ((flags & 1u) != 0u) {
             r = w0 * float(ca & 0xFFu) + w1 * float(cb & 0xFFu) + w2 * float(cc & 0xFFu);
             g = w0 * float((ca >> 8) & 0xFFu) + w1 * float((cb >> 8) & 0xFFu) + w2 * float((cc >> 8) & 0xFFu);
@@ -337,16 +341,16 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
             r = float(cc & 0xFFu); g = float((cc >> 8) & 0xFFu); bb = float((cc >> 16) & 0xFFu); al = float(cc >> 24);
         }
         // Depth relative to vertex 2 (float differences, integer base).
-        int64_t za = int64_t(up[o + 18]), zb = int64_t(up[o + 19]), zc = int64_t(up[o + 20]);
+        int64_t za = int64_t(r4.z), zb = int64_t(r4.w), zc = int64_t(r5.x);
         float zf = w0 * float(za - zc) + w1 * float(zb - zc);
         int64_t z = clamp(zc + int64_t(floor(zf)), int64_t(0), int64_t(4294967295L));
-        float uu = t0 * uf(up[o + 9]) + t1 * uf(up[o + 10]) + t2 * uf(up[o + 11]);
-        float tt = t0 * uf(up[o + 12]) + t1 * uf(up[o + 13]) + t2 * uf(up[o + 14]);
+        float uu = t0 * uf(r2.y) + t1 * uf(r2.z) + t2 * uf(r2.w);
+        float tt = t0 * uf(r3.x) + t1 * uf(r3.y) + t2 * uf(r3.z);
         if ((flags & 2u) != 0u) {   // perspective: S, T, Q interpolated, divided per pixel
-            float iq = 1.0 / (t0 * uf(up[o + 22]) + t1 * uf(up[o + 23]) + t2 * uf(up[o + 24]));
+            float iq = 1.0 / (t0 * uf(r5.z) + t1 * uf(r5.w) + t2 * uf(r6.x));
             uu *= iq; tt *= iq;
         }
-        uint fw = up[o + 25];   // fog, interpolated whatever the shading mode
+        uint fw = r6.y;   // fog, interpolated whatever the shading mode
         float ff = d.fge != 0u ? w0 * float(fw & 0xFFu) + w1 * float((fw >> 8) & 0xFFu) + w2 * float((fw >> 16) & 0xFFu) : 255.0;
         return shade(d, x, y, r, g, bb, al, uu, tt, uint(z), phase, texel, ff);
     } else if (kind == 0u) {

@@ -87,6 +87,34 @@ void Gs::gs_write(uint32_t addr, uint64_t data) {
 // ---------------------------------------------------------------------------
 // GIF
 
+// The vertex registers from a PACKED GIF loop, as gs_write does them (they aren't part of
+// the draw context, so no dctx_dirty), without its general dispatch: this runs for every
+// vertex. RGBAQ / ST / UV only store.
+inline void Gs_vertex_reg(Gs& g, uint32_t addr, uint64_t data) {
+    g.reg[addr] = data;
+    g.gs_writes[addr]++;
+}
+inline void Gs_xyz_reg(Gs& g, uint32_t addr, uint64_t data) {   // XYZF2 / XYZ2 / XYZF3 / XYZ3
+    g.reg[addr] = data;
+    g.gs_writes[addr]++;
+    g.vertex_kicks++;
+    g.last_xyz_reg = addr;
+    if (addr == 0x04 || addr == 0x0C) g.reg[0x0A] = data & 0xFF00000000000000ull;   // XYZF sets the current fog (FOG.F)
+    g.vertex_kick(addr == 0x04 || addr == 0x05);                                    // the *3 forms queue without drawing
+}
+
+void Gs::gif_kick(const uint8_t* mem, uint32_t addr, uint32_t qw_mask) {
+    GifPath& g = path[0];
+    for (uint32_t n = 0; n < 65536; n++) {
+        const uint8_t* q = mem + (size_t)(addr & qw_mask) * 16;
+        bool tag = !g.in_packet;
+        bool eop = tag && ((q[1] >> 7) & 1);   // EOP = bit 15 of the tag
+        gif_qword(0, q);
+        addr++;
+        if (!g.in_packet && (eop || (!tag && g.eop))) break;
+    }
+}
+
 void Gs::gif_qword(int p, const uint8_t* q) {
     if (p == 2 && cap) capture_record(2, q, 16);   // PATH3 comes from the EE (DMA / FIFO); PATH1/2 are replayed
     cur_path = (uint32_t)p + 1;
@@ -119,19 +147,19 @@ void Gs::gif_qword(int p, const uint8_t* q) {
                 case 0x0: gs_write(0x00, lo & 0x7FF); break;   // PRIM
                 case 0x1: {   // RGBAQ (Q comes from the last ST)
                     uint64_t r = lo & 0xFF, gg = (lo >> 32) & 0xFF, b = hi & 0xFF, a = (hi >> 32) & 0xFF;
-                    gs_write(0x01, r | (gg << 8) | (b << 16) | (a << 24) | (rgbaq & 0xFFFFFFFF00000000ull));
+                    Gs_vertex_reg(*this, 0x01, r | (gg << 8) | (b << 16) | (a << 24) | (rgbaq & 0xFFFFFFFF00000000ull));
                     break;
                 }
-                case 0x2: gs_write(0x02, lo); rgbaq = (hi & 0xFFFFFFFFull) << 32; break;   // ST (+Q)
-                case 0x3: gs_write(0x03, (lo & 0x3FFF) | (((lo >> 32) & 0x3FFF) << 16)); break;   // UV
+                case 0x2: Gs_vertex_reg(*this, 0x02, lo); rgbaq = (hi & 0xFFFFFFFFull) << 32; break;   // ST (+Q)
+                case 0x3: Gs_vertex_reg(*this, 0x03, (lo & 0x3FFF) | (((lo >> 32) & 0x3FFF) << 16)); break;   // UV
                 case 0x4: case 0xC: {   // XYZF2 / XYZF3 (ADC bit -> no drawing kick)
                     uint64_t v = (lo & 0xFFFF) | (((lo >> 32) & 0xFFFF) << 16) | (((hi >> 4) & 0xFFFFFF) << 32) | (((hi >> 36) & 0xFF) << 56);
-                    gs_write(d == 0xC || ((hi >> 47) & 1) ? 0x0C : 0x04, v);
+                    Gs_xyz_reg(*this, d == 0xC || ((hi >> 47) & 1) ? 0x0C : 0x04, v);
                     break;
                 }
                 case 0x5: case 0xD: {   // XYZ2 / XYZ3
                     uint64_t v = (lo & 0xFFFF) | (((lo >> 32) & 0xFFFF) << 16) | ((hi & 0xFFFFFFFFull) << 32);
-                    gs_write(d == 0xD || ((hi >> 47) & 1) ? 0x0D : 0x05, v);
+                    Gs_xyz_reg(*this, d == 0xD || ((hi >> 47) & 1) ? 0x0D : 0x05, v);
                     break;
                 }
                 case 0x6: case 0x7: case 0x8: case 0x9: gs_write(d, lo); break;   // TEX0_1/2, CLAMP_1/2

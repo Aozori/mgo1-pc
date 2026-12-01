@@ -65,6 +65,8 @@ const size_t SEGS_PER_SUBMIT = [] { const char* v = std::getenv("MGO_GPU_SEGS");
 constexpr int RINGS = 6;                // submits in flight (the GPU works while emulation goes on; 3 left heavy 3x
                                         // frames waiting: a game frame of thermal goggles is ~8 submits)
 constexpr size_t VRAM_BYTES = 4u << 20;
+
+
 constexpr uint32_t TILES = 256 * 256;  // 8x8 tiles over 2048x2048
 
 struct Buffer { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void* map = nullptr; };
@@ -444,15 +446,28 @@ bool GsGpu::init(std::string& info) {
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.pEnabledFeatures = &feat;
-    static const char* dev_ext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    if (wsi) {
+    static const char* dev_ext[2];
+    // MGO_GPU_PIPESTATS=1: the driver's statistics for the rasterizer (registers, occupancy...).
+    const char* ps_env = std::getenv("MGO_GPU_PIPESTATS");
+    bool pipe_stats = ps_env && ps_env[0] == '1';
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pef{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
         std::vector<VkExtensionProperties> ex(ne);
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, ex.data());
-        wsi = false;
-        for (auto& e : ex) if (!std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) wsi = true;
-        if (wsi) { dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = dev_ext; }
+        bool has_sc = false, has_pe = false;
+        for (auto& e : ex) {
+            if (!std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) has_sc = true;
+            if (!std::strcmp(e.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) has_pe = true;
+        }
+        wsi = wsi && has_sc;
+        pipe_stats = pipe_stats && has_pe;
+        uint32_t n = 0;
+        if (wsi) dev_ext[n++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+        if (pipe_stats) { dev_ext[n++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME; pef.pipelineExecutableInfo = VK_TRUE; dci.pNext = &pef; }
+        dci.enabledExtensionCount = n;
+        dci.ppEnabledExtensionNames = n ? dev_ext : nullptr;
     }
     if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { info = "vkCreateDevice failed"; return false; }
 #define LOADD(f) f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
@@ -501,7 +516,35 @@ bool GsGpu::init(std::string& info) {
     cpi.stage.module = sm;
     cpi.stage.pName = "main";
     cpi.layout = layout;
+    if (pipe_stats) cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe) != VK_SUCCESS) { info = "pipeline failed"; return false; }
+    if (pipe_stats) {
+        auto props_fn = (PFN_vkGetPipelineExecutablePropertiesKHR)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutablePropertiesKHR");
+        auto stats_fn = (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR");
+        VkPipelineInfoKHR pinfo{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+        pinfo.pipeline = pipe;
+        uint32_t ne = 0;
+        if (props_fn && stats_fn && props_fn(dev, &pinfo, &ne, nullptr) == VK_SUCCESS) {
+            for (uint32_t e = 0; e < ne; e++) {
+                VkPipelineExecutableInfoKHR einfo{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+                einfo.pipeline = pipe;
+                einfo.executableIndex = e;
+                uint32_t ns = 0;
+                stats_fn(dev, &einfo, &ns, nullptr);
+                std::vector<VkPipelineExecutableStatisticKHR> st(ns, VkPipelineExecutableStatisticKHR{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+                stats_fn(dev, &einfo, &ns, st.data());
+                for (auto& s : st) {
+                    std::printf("[gpu] raster shader %s: ", s.name);
+                    switch (s.format) {
+                        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: std::printf("%s\n", s.value.b32 ? "yes" : "no"); break;
+                        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: std::printf("%lld\n", (long long)s.value.i64); break;
+                        case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: std::printf("%llu\n", (unsigned long long)s.value.u64); break;
+                        default: std::printf("%g\n", s.value.f64); break;
+                    }
+                }
+            }
+        }
+    }
     vkDestroyShaderModule(dev, sm, nullptr);
 
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * RINGS};
