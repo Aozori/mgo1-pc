@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 #include <immintrin.h>
 
@@ -98,7 +99,7 @@ struct GsGpu {
     VkFence fence = VK_NULL_HANDLE;
     // Each ring: an upload buffer, its descriptor set, a command buffer and a fence.
     // `up`, `dset`, `cmd` and `fence` above are the current ring's.
-    struct Ring { Buffer up; VkDescriptorSet dset = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; bool busy = false; bool timed = false; };
+    struct Ring { Buffer up; VkDescriptorSet dset = VK_NULL_HANDLE; VkCommandBuffer cmd = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; bool busy = false; bool timed = false; uint64_t serial = 0; };
     VkQueryPool queries = VK_NULL_HANDLE;   // two timestamps per ring: GPU time per submit
     // MGO_GPU_SEGTIME=1: a timestamp after each segment (up to SEGQ per submit), GPU time
     // per kind of segment in the report (seg_report).
@@ -246,9 +247,9 @@ struct GsGpu {
 
     struct Rect;
     void scale_rect(const Gs::DrawCtx& d, Rect& r);
-    // (scaled) the pages a draw writes now hold rendered, per-plane data
+    // The pages a draw writes now hold rendered data (per-plane when scaled). Kept at every
+    // scale: the texture cache leaves textures on rendered pages to the direct path.
     void mark_target(const Gs::DrawCtx& d) {
-        if (scale <= 1) return;
         const bool z = d.zte && d.zwrite;
         uint32_t k[8] = {d.fbp, d.fbw, d.psm, (uint32_t)d.scax1, (uint32_t)d.scay1, z, z ? d.zbp : 0, z ? d.zpsm : 0};
         if (tgt_gen == rendered_gen && std::memcmp(k, tgt_key, sizeof k) == 0) return;   // (already marked, nothing cleared since)
@@ -257,6 +258,81 @@ struct GsGpu {
         if (z) mark_pages(Gs::page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
         tgt_gen = rendered_gen;
     }
+    // ---- decoded-texture cache (MGO_TEX_CACHE=0: off) ----
+    // Textures on pages last written by uploads or copies (not by drawing) are decoded
+    // (swizzle, CLUT, 16/24-bit expansion: the shader's texel()) into linear RGBA regions of
+    // `tcache` by decode dispatches recorded before the segment that first needs them; their
+    // primitives then read one word per texel (words 26-28: offset + 1, region origin,
+    // region width). Only the part a primitive can sample is decoded (its texel rectangle
+    // from the vertices' coordinates, in 32-texel steps): the game declares textures at
+    // their largest size and refills a texture pool many times a frame. An entry (texture,
+    // CLUT, TEXA) keeps one region, decoded at a write generation: every upload / copy stamps
+    // the pages it writes with a new one, and a primitive uses the entry while no page of
+    // its own rectangle (or the CLUT) is newer and none holds rendered data (drawing sets
+    // that bit; only an upload or copy, which stamps, clears it). A rectangle outside the
+    // region grows it (decoded again whole). The cache is a ring of chunks; a chunk is reused
+    // once the submits that read it have finished.
+    static constexpr uint32_t TC_CHUNKS = 8, TC_CHUNK_WORDS = 2u << 20;   // 8 x 8 MB
+    static constexpr uint32_t TC_MAX_TEXELS = 512 * 512;                  // (larger regions: sampled directly)
+    Buffer tcache;
+    bool tc_on = true;
+    struct TcKey {
+        uint32_t k[11];
+        bool operator==(const TcKey& o) const { return std::memcmp(k, o.k, sizeof k) == 0; }
+    };
+    struct TcHash {
+        size_t operator()(const TcKey& t) const {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t v : t.k) h = (h ^ v) * 1099511628211ull;
+            return (size_t)h;
+        }
+    };
+    struct TcEntry { uint32_t off = 0, gen = 0, chunk = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0; };   // region (inclusive) decoded at gen
+    std::unordered_map<TcKey, TcEntry, TcHash> tc_map;
+    uint32_t page_gen[512] = {};
+    uint32_t wgen = 1;          // last write generation handed out
+    uint32_t seg_wgen = 0;      // wgen when the open segment started (newer pages were written in it)
+    uint64_t seg_epoch = 0;     // close_segment calls (a primitive's context index is per segment)
+    uint32_t tc_cur = 0, tc_used = 0;   // chunk being filled, words used in it
+    uint64_t tc_chunk_use[TC_CHUNKS] = {};   // last submit serial that reads each chunk
+    // Last lookup (consecutive primitives mostly share a texture): its key and entry, while
+    // the map is unchanged (tc_ver counts inserts / erases).
+    TcKey tc_last{};
+    TcEntry* tc_last_e = nullptr;
+    uint64_t tc_ver = 0, tc_last_ver = ~0ull;
+    struct Decode { uint32_t ctx, off, x0, y0, w, h; };
+    std::vector<Decode> open_decodes;
+    uint64_t tc_hits = 0, tc_decodes = 0, tc_texels = 0, tc_direct = 0;
+    void tc_clear() { tc_map.clear(); tc_ver++; }
+    void stamp_pages(Gs::PageSpan s) {
+        if (++wgen == 0) {   // (wrapped: everything is older than every entry)
+            std::memset(page_gen, 0, sizeof page_gen);
+            tc_clear(); wgen = 1;
+        }
+        for (uint32_t p = s.first & 511, n = std::min<uint32_t>(s.count, 512); n; n--, p = (p + 1) & 511) page_gen[p] = wgen;
+    }
+    // f(page) for the pages holding texels [x0, x1] x [y0, y1] of a layout (in its page grid;
+    // a rectangle past the buffer's width falls back to the span from the origin).
+    template <class F> static void rect_pages(uint32_t bp, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, F f) {
+        uint32_t pw = 64, ph = 32;
+        switch (psm) {
+            case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: ph = 64; break;
+            case PSMT8: pw = 128; ph = 64; break;
+            case PSMT4: pw = 128; ph = 128; break;
+            default: break;
+        }
+        uint32_t ppr = std::max(1u, (std::max(bw, 1u) * 64 + pw - 1) / pw);
+        if (x1 >= ppr * pw) {
+            Gs::PageSpan s = Gs::page_span(bp, bw, psm, x1 + 1, y1 + 1);
+            for (uint32_t p = s.first & 511, n = std::min<uint32_t>(s.count, 512); n; n--, p = (p + 1) & 511) f(p);
+            return;
+        }
+        uint32_t base = bp / 32, extra = bp % 32 ? 1 : 0;
+        for (uint32_t py = y0 / ph; py <= y1 / ph; py++)
+            for (uint32_t px = x0 / pw; px <= x1 / pw + extra; px++) f((base + py * ppr + px) & 511);
+    }
+    uint64_t pending_serial() const { return stats.submits + 1; }   // the submit the queued work goes into
+    bool tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& job);
     struct TriCull { double a[3] = {}, b[3] = {}, c[3] = {}; bool on = false; };   // close_segment: a triangle's edges (inside >= 0)
     std::vector<TriCull> cull;
     std::vector<uint32_t> bin_tmp;   // close_segment: tile records and indices before they're copied up
@@ -264,7 +340,7 @@ struct GsGpu {
 
     // ---- work queued since the last submit ----
     struct Region { uint32_t first, count; };   // 64-byte columns
-    struct Seg { uint32_t tiles_off = 0, ntiles = 0, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; uint32_t desc[4] = {}; };
+    struct Seg { uint32_t tiles_off = 0, ntiles = 0, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; uint32_t desc[4] = {}; std::vector<Decode> decodes; };
     std::vector<Seg> segs;
     size_t up_used = 0;
 
@@ -302,6 +378,7 @@ struct GsGpu {
 
     // Host->local transfer cursor (IMAGE data arrives in pieces).
     struct Trx { bool active = false; uint32_t bp = 0, bw = 0, psm = 0, x0 = 0, y0 = 0, w = 0, h = 0, next = 0; std::vector<uint8_t> pend; } trx;
+    Gs::PageSpan trx_pages{};
 
     GsGpuStats stats;
 
@@ -486,6 +563,11 @@ bool GsGpu::init(std::string& info) {
     bool ok = make_buffer(vram, VRAM_BYTES * planes, ssbo | src | dst, false) && make_buffer(snap, VRAM_BYTES * planes, ssbo | dst, false) &&
               make_buffer(readback, VRAM_BYTES, src | dst, true, false, true);
     for (int i = 0; i < RINGS && ok; i++) ok = make_buffer(rings[i].up, UP_BYTES, ssbo, true, true);
+    if (const char* v = std::getenv("MGO_TEX_CACHE")) tc_on = v[0] != '0';
+    if (ok && !(tc_on && make_buffer(tcache, (size_t)TC_CHUNKS * TC_CHUNK_WORDS * 4, ssbo, false))) {
+        tc_on = false;
+        ok = make_buffer(tcache, 4096, ssbo, false);   // (bound, never read)
+    }
     if (!ok) {
         info = "buffer allocation failed";
         return false;
@@ -496,15 +578,15 @@ bool GsGpu::init(std::string& info) {
     smi.pCode = gs_raster_spv;
     VkShaderModule sm;
     if (vkCreateShaderModule(dev, &smi, nullptr, &sm) != VK_SUCCESS) { info = "shader module failed"; return false; }
-    VkDescriptorSetLayoutBinding b[3]{};
-    for (uint32_t i = 0; i < 3; i++) {
+    VkDescriptorSetLayoutBinding b[4]{};
+    for (uint32_t i = 0; i < 4; i++) {
         b[i].binding = i;
         b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[i].descriptorCount = 1;
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dli.bindingCount = 3;
+    dli.bindingCount = 4;
     dli.pBindings = b;
     vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl);
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
@@ -551,7 +633,7 @@ bool GsGpu::init(std::string& info) {
     }
     vkDestroyShaderModule(dev, sm, nullptr);
 
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * RINGS};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * RINGS};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = RINGS;
     dpi.poolSizeCount = 1;
@@ -563,9 +645,10 @@ bool GsGpu::init(std::string& info) {
         dai.descriptorSetCount = 1;
         dai.pSetLayouts = &dsl;
         vkAllocateDescriptorSets(dev, &dai, &rings[r].dset);
-        VkDescriptorBufferInfo bufs[3] = {{vram.buf, 0, VK_WHOLE_SIZE}, {snap.buf, 0, VK_WHOLE_SIZE}, {rings[r].up.buf, 0, VK_WHOLE_SIZE}};
-        VkWriteDescriptorSet wr[3]{};
-        for (uint32_t i = 0; i < 3; i++) {
+        VkDescriptorBufferInfo bufs[4] = {{vram.buf, 0, VK_WHOLE_SIZE}, {snap.buf, 0, VK_WHOLE_SIZE}, {rings[r].up.buf, 0, VK_WHOLE_SIZE},
+                                          {tcache.buf, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet wr[4]{};
+        for (uint32_t i = 0; i < 4; i++) {
             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             wr[i].dstSet = rings[r].dset;
             wr[i].dstBinding = i;
@@ -573,7 +656,7 @@ bool GsGpu::init(std::string& info) {
             wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             wr[i].pBufferInfo = &bufs[i];
         }
-        vkUpdateDescriptorSets(dev, 3, wr, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 4, wr, 0, nullptr);
     }
 
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -604,6 +687,7 @@ bool GsGpu::init(std::string& info) {
     }
     info = name + (upload_local ? "" : " (uploads from host memory)");
     if (scale > 1) info += ", " + std::to_string(scale) + "x resolution";
+    if (!tc_on) info += ", texture cache off";
     return true;
 }
 
@@ -655,6 +739,10 @@ void GsGpu::close_segment() {
     batch_list.clear();
     for (uint32_t w : read_list) batch_read[w] = 0;
     read_list.clear();
+    seg_epoch++;
+    seg_wgen = wgen;
+    std::vector<Decode> decodes = std::move(open_decodes);
+    open_decodes.clear();
     if (rects.empty()) { seg_ctx.clear(); seg_data.clear(); return; }
     // Triangles over more than a few tiles go only to the tiles they can touch (bounding
     // boxes of big or thin triangles hold many tiles they miss, and every pixel of those
@@ -704,6 +792,7 @@ void GsGpu::close_segment() {
     Seg s;
     s.snap = snapshot;
     s.regions = std::move(regions);
+    s.decodes = std::move(decodes);
     s.ntiles = (uint32_t)touched.size();
     s.nprims = (uint32_t)rects.size();
     if (seg_log && !prims.empty()) {   // (first primitive: kind word, frame base / format, texture base, format)
@@ -731,6 +820,7 @@ void GsGpu::close_segment() {
         if ((w[0] & 0xFF) <= 2) w[1] = ctx_off + w[1] * CTX_WORDS;   // (bit 8: reads the snapshot)
         else if (w[0] == 3) w[10] += data_off * 4;
     }
+    for (Decode& dc : s.decodes) dc.ctx = ctx_off + dc.ctx * CTX_WORDS;
     std::memcpy(u + s.prims_off, prims.data(), prims.size() * 4);
     // Tile records (id, first, count); tile_count becomes the fill cursor. Built here and
     // copied in one piece: scattered stores into write-combined upload memory are slow.
@@ -875,11 +965,123 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
 void GsGpu::push_draw(const Gs::GsCmd& c) {
     uint32_t w[PRIM_WORDS];
     Rect r;
-    if (build_draw(c, w, r)) add_prim(w, r);
+    if (!build_draw(c, w, r)) return;
+    const Gs::DrawCtx& d = c.ctx();
+    if (tc_on && d.tme && (w[0] & 0x300) == 0) {
+        uint64_t ep = seg_epoch;
+        bool decode = false;
+        Decode job{};
+        tc_lookup(d, w, decode, job);
+        if (seg_epoch != ep) w[1] = ctx_index(d);   // (the lookup closed the segment)
+        if (decode) { job.ctx = w[1]; open_decodes.push_back(job); }
+    }
+    add_prim(w, r);
+}
+
+// A primitive's texture from the cache: words 26-28 set (else left 0: sampled directly).
+// decode: a decode job is needed (job set but for its context, which the caller adds). May
+// close the open segment (texels to decode were written in it) or submit (a chunk to reuse
+// is still queued).
+bool GsGpu::tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& job) {
+    // Only where texel() never reads past the texture's own tw x th.
+    auto fits = [](uint32_t mode, uint32_t size, uint32_t mn, uint32_t mx) {
+        return mode < 2 || (mode == 2 ? mn <= mx && mx < size : ((mn | mx) & 1023) < size);
+    };
+    if (d.tw > 1024 || d.th > 1024 || !fits(d.wms, d.tw, d.minu, d.maxu) || !fits(d.wmt, d.th, d.minv, d.maxv)) { tc_direct++; return false; }
+    // The texels it can sample: within the vertices' coordinates (sprites interpolate between
+    // them; triangles too, perspective included: Q has one sign), 1/64 texel for rounding,
+    // the next texel for bilinear, then the wrap mode.
+    float u[3], v[3];
+    int n = 0;
+    const uint32_t kind = w[0] & 0xFF;
+    if (kind == 1) { u[0] = uintBitsToFloat(w[6]); v[0] = uintBitsToFloat(w[7]); u[1] = uintBitsToFloat(w[8]); v[1] = uintBitsToFloat(w[9]); n = 2; }
+    else if (kind == 0) { u[0] = uintBitsToFloat(w[6]); v[0] = uintBitsToFloat(w[7]); n = 1; }
+    else {
+        const bool persp = (w[21] & 2) != 0;
+        for (int i = 0; i < 3; i++) {
+            float q = persp ? uintBitsToFloat(w[22 + i]) : 1.0f;
+            u[i] = uintBitsToFloat(w[9 + i]) / q; v[i] = uintBitsToFloat(w[12 + i]) / q;
+        }
+        n = 3;
+    }
+    auto range = [&](const float* c, uint32_t size, uint32_t mode, uint32_t mn, uint32_t mx, uint32_t& lo, uint32_t& hi) {
+        float a = c[0], b = c[0];
+        for (int i = 1; i < n; i++) { a = std::min(a, c[i]); b = std::max(b, c[i]); }
+        lo = 0; hi = size - 1;
+        if (!std::isfinite(a) || !std::isfinite(b) || b - a > 4096.0f || mode == 3) return;
+        const double h = d.linear ? 0.5 : 0.0, m = 1.0 / 64;
+        int64_t i0 = (int64_t)std::floor((double)a - h - m), i1 = (int64_t)std::floor((double)b - h + m) + (d.linear ? 1 : 0);
+        if (mode == 0) { if (i0 >= 0 && i1 < (int64_t)size) { lo = (uint32_t)i0; hi = (uint32_t)i1; } return; }
+        int64_t l = mode == 1 ? 0 : mn, r = mode == 1 ? (int64_t)size - 1 : mx;
+        lo = (uint32_t)std::clamp(i0, l, r); hi = (uint32_t)std::clamp(i1, l, r);
+    };
+    uint32_t x0, x1, y0, y1;
+    range(u, d.tw, d.wms, d.minu, d.maxu, x0, x1);
+    range(v, d.th, d.wmt, d.minv, d.maxv, y0, y1);
+    x0 &= ~31u; y0 &= ~31u; x1 = std::min(x1 | 31u, d.tw - 1); y1 = std::min(y1 | 31u, d.th - 1);
+    const bool clut = d.tpsm == PSMT8 || d.tpsm == PSMT8H || d.tpsm == PSMT4 || d.tpsm == PSMT4HL || d.tpsm == PSMT4HH;
+    const bool c16 = clut ? (d.cpsm != PSMCT32 && d.cpsm != PSMCT24) : (d.tpsm == PSMCT16 || d.tpsm == PSMCT16S);
+    // Newest stamp of these texels' pages (and the CLUT's); ~0u: rendered data (direct).
+    auto newest = [&](uint32_t a0, uint32_t b0, uint32_t a1, uint32_t b1) {
+        uint32_t g = 0;
+        bool drawn = false;
+        auto page = [&](uint32_t p) { g = std::max(g, page_gen[p]); drawn |= ((rendered[p >> 6] >> (p & 63)) & 1) != 0; };
+        rect_pages(d.tbp, d.tbw, d.tpsm, a0, b0, a1, b1, page);
+        if (clut) rect_pages(d.cbp, 1, c16 ? PSMCT16 : PSMCT32, 0, 0, 15, 15, page);
+        return drawn ? ~0u : g;
+    };
+    uint32_t g = newest(x0, y0, x1, y1);
+    if (g == ~0u) { tc_direct++; return false; }
+    const bool texa = c16 || (!clut && d.tpsm == PSMCT24);
+    TcKey key{{d.tbp, d.tbw, d.tpsm, d.tw, d.th, clut ? d.cbp : 0u, clut ? d.cpsm : 0u, clut ? d.csa : 0u, clut ? d.four : 0u,
+               texa ? (uint32_t)d.texa : 0u, texa ? (uint32_t)(d.texa >> 32) : 0u}};
+    TcEntry* e = nullptr;
+    if (tc_last_ver == tc_ver && key == tc_last) e = tc_last_e;
+    else {
+        auto it = tc_map.find(key);
+        e = it != tc_map.end() ? &it->second : nullptr;
+        tc_last = key; tc_last_e = e; tc_last_ver = tc_ver;
+    }
+    auto use = [&](const TcEntry& en) {
+        w[26] = en.off + 1; w[27] = en.x0 | en.y0 << 16; w[28] = en.x1 - en.x0 + 1;
+        tc_chunk_use[en.chunk] = pending_serial();
+        tc_hits++;
+        return true;
+    };
+    const bool fresh = e && g <= e->gen;
+    if (fresh && x0 >= e->x0 && x1 <= e->x1 && y0 >= e->y0 && y1 <= e->y1) return use(*e);
+    // Decode a region: this rectangle, or with the entry's region if that's still current.
+    uint32_t rx0 = x0, ry0 = y0, rx1 = x1, ry1 = y1;
+    if (fresh) {
+        uint32_t ux0 = std::min(x0, e->x0), uy0 = std::min(y0, e->y0), ux1 = std::max(x1, e->x1), uy1 = std::max(y1, e->y1);
+        if ((ux1 - ux0 + 1) * (uy1 - uy0 + 1) <= TC_MAX_TEXELS) { rx0 = ux0; ry0 = uy0; rx1 = ux1; ry1 = uy1; g = newest(rx0, ry0, rx1, ry1); }
+        if (g == ~0u) { rx0 = x0; ry0 = y0; rx1 = x1; ry1 = y1; g = newest(x0, y0, x1, y1); }
+    }
+    const uint32_t rw = rx1 - rx0 + 1, rh = ry1 - ry0 + 1, words = rw * rh;
+    if (words > TC_MAX_TEXELS) { tc_direct++; return false; }
+    if (g > seg_wgen) close_segment();   // (written in the open segment: decode after it)
+    if (tc_used + words > TC_CHUNK_WORDS) {   // next chunk: wait for the submits reading it
+        uint32_t c = (tc_cur + 1) % TC_CHUNKS;
+        if (tc_chunk_use[c] >= pending_serial()) { close_segment(); submit(nullptr, nullptr); }
+        for (int i = 0; i < RINGS; i++)
+            if (rings[i].busy && rings[i].serial <= tc_chunk_use[c]) wait_ring(i);
+        for (auto it = tc_map.begin(); it != tc_map.end();) it = it->second.chunk == c ? tc_map.erase(it) : std::next(it);
+        tc_ver++;
+        tc_cur = c; tc_used = 0;
+    }
+    TcEntry en{tc_cur * TC_CHUNK_WORDS + tc_used, wgen, tc_cur, rx0, ry0, rx1, ry1};
+    tc_used += (words + 15) & ~15u;
+    tc_map[key] = en;
+    tc_ver++;
+    tc_decodes++; tc_texels += words;
+    decode = true;
+    job = Decode{0, en.off, rx0, ry0, rw, rh};
+    return use(en);
 }
 
 void GsGpu::push_trx_data(const std::vector<uint8_t>& data) {
     if (!trx.active) return;
+    stamp_pages(trx_pages);   // (again as the data goes in: a segment may have closed since the transfer began)
     trx.pend.insert(trx.pend.end(), data.begin(), data.end() - (data.size() & 15));
     uint32_t bpp = trx_bits_per_pixel(trx.psm);
     uint64_t total = (uint64_t)trx.w * trx.h;
@@ -924,11 +1126,13 @@ void GsGpu::push(const Gs::GsCmd& c) {
             uint32_t dbp = (bb >> 32) & 0x3FFF, dbw = (bb >> 48) & 0x3F, dpsm = (bb >> 56) & 0x3F;
             uint32_t dsax = (pos >> 32) & 0x7FF, dsay = (pos >> 48) & 0x7FF;
             uint32_t w = rr & 0xFFF, h = (rr >> 32) & 0xFFF;
-            if (scale > 1 && w && h && (c.dir == 0 || c.dir == 2)) {
+            if (w && h && (c.dir == 0 || c.dir == 2)) {
                 Gs::PageSpan ds = Gs::page_span(dbp, dbw, dpsm, dsax + w, dsay + h);
                 bool src_rendered = false;
                 if (c.dir == 2) src_rendered = any_page(Gs::page_span(bb & 0x3FFF, (bb >> 16) & 0x3F, (bb >> 24) & 0x3F, (pos & 0x7FF) + w, ((pos >> 16) & 0x7FF) + h));
                 mark_pages(ds, src_rendered);
+                stamp_pages(ds);
+                if (c.dir == 0) trx_pages = ds;
             }
             if (c.dir == 0) {
                 trx = Trx{};
@@ -1020,8 +1224,9 @@ void GsGpu::push(const Gs::GsCmd& c) {
 
 void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_page, uint32_t pages, const PresentReq* pr) {
     if (segs.empty() && !vram_out && !vram_in && !pr) return;
-    if (vram_in) wait_all();   // (the readback buffer carries the new contents)
+    if (vram_in) { wait_all(); tc_clear(); }   // (the readback buffer carries the new contents)
     stats.submits++;
+    rings[cur].serial = stats.submits;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(cmd, 0);
@@ -1058,6 +1263,14 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
                 }
             vkCmdCopyBuffer(cmd, vram.buf, snap.buf, (uint32_t)cps.size(), cps.data());
             barrier(TR, TRW, CS, RW);
+        }
+        if (!s.decodes.empty()) {   // textures into the cache (they see everything before this segment)
+            for (const Decode& dc : s.decodes) {
+                uint32_t pcv[5] = {dc.ctx, dc.off, dc.x0 | dc.y0 << 16, 2u, dc.w | dc.h << 16};
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, pcv);
+                vkCmdDispatch(cmd, (dc.w + 7) / 8, (dc.h + 7) / 8, 1);
+            }
+            barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, CS, VK_ACCESS_SHADER_READ_BIT);
         }
         for (uint32_t done = 0; done < s.ntiles;) {
             uint32_t n = std::min<uint32_t>(s.ntiles - done, 65535);
@@ -1496,7 +1709,12 @@ void gs_gpu_take_counts(GsGpu& g, Gs& gs) {
     g.n_sprites = g.n_triangles = g.n_trx_pixels = g.n_local_copies = 0;
 }
 
-GsGpuStats gs_gpu_stats(const GsGpu& g) { return g.stats; }
+GsGpuStats gs_gpu_stats(const GsGpu& g) {
+    GsGpuStats s = g.stats;
+    s.tex_cache = g.tc_on;
+    s.tc_hits = g.tc_hits; s.tc_direct = g.tc_direct; s.tc_decodes = g.tc_decodes; s.tc_texels = g.tc_texels;
+    return s;
+}
 void gs_gpu_seg_report(const GsGpu& g) {
     if (!g.seg_q) return;
     static const char* names[7] = {"1 primitive", "2-8", "9-64", "65-512", "513+", "snapshot", "untimed"};

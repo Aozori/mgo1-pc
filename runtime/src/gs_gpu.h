@@ -31,6 +31,8 @@ struct GsGpuStats {
     uint64_t segments = 0, prims = 0, tiles = 0, flushes = 0, submits = 0, gpu_ns = 0, presents = 0;
     uint64_t snap_segments = 0, excl_prims = 0, excl_self = 0, split_raw = 0, split_war = 0;   // whole-primitive commands
     uint64_t fence_wait_ns = 0;   // time the CPU waited for submits to finish (GPU behind)
+    bool tex_cache = false;       // decoded-texture cache (MGO_TEX_CACHE): textured primitives served from it,
+    uint64_t tc_hits = 0, tc_direct = 0, tc_decodes = 0, tc_texels = 0;   // sampled directly, decodes, texels decoded
 };
 GsGpuStats gs_gpu_stats(const GsGpu& g);
 void gs_gpu_seg_report(const GsGpu& g);   // MGO_GPU_SEGTIME=1: GPU time by kind of segment

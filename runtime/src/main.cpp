@@ -543,6 +543,9 @@ int main(int argc, char** argv) {
         std::printf("; whole-primitive: %llu (%llu reading own output), %llu snapshot segments, splits %llu read-after-write %llu write-after-read",
                     (unsigned long long)st.excl_prims, (unsigned long long)st.excl_self, (unsigned long long)st.snap_segments,
                     (unsigned long long)st.split_raw, (unsigned long long)st.split_war);
+        if (st.tex_cache)
+            std::printf("; texture cache: %llu primitives from it, %llu sampled directly, %llu decodes (%.1f M texels)",
+                        (unsigned long long)st.tc_hits, (unsigned long long)st.tc_direct, (unsigned long long)st.tc_decodes, st.tc_texels / 1e6);
         if (gs.gpu_mode == 2) std::printf("; compared %llu syncs, %llu differed (%llu words in all)",
                                          (unsigned long long)gs.gpu_syncs, (unsigned long long)gs.gpu_diff_syncs, (unsigned long long)gs.gpu_diff_words);
         std::printf("\n");

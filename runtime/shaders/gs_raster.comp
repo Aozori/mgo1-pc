@@ -24,12 +24,17 @@ layout(std430, binding = 2) readonly buffer Up { uint up[]; };       // primitiv
 // four words (the CPU aligns every allocation), so they're read four words per load (load
 // instructions per pixel are a large part of the cost).
 layout(std430, binding = 2) readonly buffer Up4 { uvec4 up4[]; };
+// Decoded texture regions (linear RGBA; gs_gpu.cpp's texture cache), written by decode
+// dispatches (mode 2) and read by the primitives that carry one (words 26-28).
+layout(std430, binding = 3) buffer TCache { uint tcache[]; };
 
 layout(push_constant) uniform PC {
     uint tiles;     // word offset of the tile records (tile id, first, count)
     uint prims;     // word offset of the primitive records
     uint idx;       // word offset of the primitive index lists
-    uint mode;      // 1: texture/CLUT/copy-source reads come from the snapshot
+    uint mode;      // 1: texture/CLUT/copy-source reads come from the snapshot; 2: decode a texture
+                    // region (tiles = its context, prims = the cache word offset, idx = x0 | y0 << 16,
+                    // scale = width | height << 16)
     uint scale;     // S (resolution scale): planes = S * S
 } pc;
 
@@ -127,8 +132,11 @@ uint expand16(Ctx d, uint c) {
 }
 
 bool g_snap = false;   // the primitive being drawn reads its texture / CLUT from the snapshot (kind bit 8)
+uint g_toff = 0u;      // its texture region's place in the cache + 1 (word 26), 0: none
+uint g_torg = 0u, g_tstride = 0u;   // the region's first texel (x | y << 16, word 27) and width (word 28)
 
 uint texel(Ctx d, uint x, uint y) {   // (as Gs::texel)
+    if (g_toff != 0u) return tcache[g_toff - 1u + (y - (g_torg >> 16)) * g_tstride + (x - (g_torg & 0xFFFFu))];
     bool sn = g_snap;
     uint t = read_pixel(d.tbp, d.tbw, d.tpsm, x, y, sn);
     switch (d.tpsm) {
@@ -270,6 +278,7 @@ bool covers(int64_t e, int64_t a, int64_t b) { return e > 0 || (e == 0 && (a > 0
 // 1 sprite:   ctx, x0, y0, x1, y1 (12.4, window), u0, v0, u1, v1, rgba, z, fog
 // 2 triangle: ctx, X0..2, Y0..2, inv_area, U0..2, T0..2, rgba0..2, z0..2, flags (1 gouraud,
 //             2 perspective: U/T are S*w/T*h, divided per pixel by Q), Q0..2, fog0..2 (bytes)
+// (kinds 0-2: words 26-28 = the texture region's cache offset + 1 (0: none), its origin, its width)
 // 3 upload:   bp, bw, psm, x0, y0, w, h, first pixel, count, data byte offset, bpp
 // 4 copy:     sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, w, h (source from the snapshot)
 
@@ -286,6 +295,7 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         int S = int(g_S), sx = x * 16 * S + 16 * int(g_i), sy = y * 16 * S + 16 * int(g_j);
         if (sx < x0 * S || sx >= x1 * S || sy < y0 * S || sy >= y1 * S) return 0u;
         Ctx d = load_ctx(r0.y);
+        g_toff = up[o + 26u]; g_torg = up[o + 27u]; g_tstride = up[o + 28u];
         bool rt = (r0.x & 0x200u) != 0u;   // (a rendered texture: no offset on its coordinates)
         float jx = rt ? 0.0 : float(g_i) / float(g_S), jy = rt ? 0.0 : float(g_j) / float(g_S);
         float dx = float(x1 - x0) / 16.0, dy = float(y1 - y0) / 16.0;
@@ -350,12 +360,15 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
             float iq = 1.0 / (t0 * uf(r5.z) + t1 * uf(r5.w) + t2 * uf(r6.x));
             uu *= iq; tt *= iq;
         }
+        g_toff = r6.z; g_torg = r6.w;   // (words 26, 27)
+        g_tstride = up[o + 28u];
         uint fw = r6.y;   // fog, interpolated whatever the shading mode
         float ff = d.fge != 0u ? w0 * float(fw & 0xFFu) + w1 * float((fw >> 8) & 0xFFu) + w2 * float((fw >> 16) & 0xFFu) : 255.0;
         return shade(d, x, y, r, g, bb, al, uu, tt, uint(z), phase, texel, ff);
     } else if (kind == 0u) {
         if (x != int(up[o + 2]) || y != int(up[o + 3])) return 0u;
         Ctx d = load_ctx(up[o + 1]);
+        g_toff = up[o + 26u]; g_torg = up[o + 27u]; g_tstride = up[o + 28u];
         uint c = up[o + 4];
         return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
                      uf(up[o + 6]), uf(up[o + 7]), up[o + 5], phase, texel, float(up[o + 8]));
@@ -384,6 +397,12 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
 }
 
 void main() {
+    if (pc.mode == 2u) {   // decode a texture into the cache (from plane 0: unrendered pages are alike in every plane)
+        Ctx d = load_ctx(pc.tiles);
+        uint w = pc.scale & 0xFFFFu, h = pc.scale >> 16, x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+        if (x < w && y < h) tcache[pc.prims + y * w + x] = texel(d, (pc.idx & 0xFFFFu) + x, (pc.idx >> 16) + y);
+        return;
+    }
     g_S = max(pc.scale, 1u);
     uint plane = gl_WorkGroupID.y;
     g_i = plane % g_S; g_j = plane / g_S;
