@@ -51,12 +51,11 @@ struct Settings {
     int monitor = 0;
     int overlay = 0;     // 0 off, 1 FPS, 2 ping, 3 both
     std::wstring dns;
-    bool upnp = false;
     bool keyboard = true;
     bool vibration = true;
     bool operator==(const Settings& o) const {
         return iso == o.iso && renderer == o.renderer && scale == o.scale && aspect == o.aspect && display == o.display &&
-               monitor == o.monitor && overlay == o.overlay && dns == o.dns && upnp == o.upnp && keyboard == o.keyboard &&
+               monitor == o.monitor && overlay == o.overlay && dns == o.dns && keyboard == o.keyboard &&
                vibration == o.vibration;
     }
 };
@@ -82,7 +81,6 @@ Settings load_settings() {
     s.monitor = std::max(0, ini_int(L"picture", L"monitor", 0));
     s.overlay = std::clamp(ini_int(L"picture", L"overlay", 0), 0, 3);
     s.dns = ini_get(L"network", L"dns");
-    s.upnp = ini_int(L"network", L"upnp", 0) != 0;
     s.keyboard = ini_int(L"controls", L"keyboard", 1) != 0;
     s.vibration = ini_int(L"controls", L"vibration", 1) != 0;
     return s;
@@ -97,7 +95,6 @@ void save_settings(const Settings& s) {
     ini_set(L"picture", L"monitor", std::to_wstring(s.monitor));
     ini_set(L"picture", L"overlay", std::to_wstring(s.overlay));
     ini_set(L"network", L"dns", s.dns);
-    ini_set(L"network", L"upnp", s.upnp ? L"1" : L"0");
     ini_set(L"controls", L"keyboard", s.keyboard ? L"1" : L"0");
     ini_set(L"controls", L"vibration", s.vibration ? L"1" : L"0");
 }
@@ -327,6 +324,7 @@ struct Region { RECT r; std::function<void()> act; };
 
 struct App {
     HWND hwnd = nullptr, dns_edit = nullptr;
+    RECT dns_rect{};
     HINSTANCE inst = nullptr;
     int dpi = 96;
     HFONT f_title = nullptr, f_sub = nullptr, f_menu = nullptr, f_head = nullptr, f_body = nullptr, f_small = nullptr, f_big = nullptr, f_sym = nullptr;
@@ -589,7 +587,7 @@ void App::play() {
                                    L"--memcard", g_root + L"memcard\\memcard0.ps2", L"--log", log, L"--crash-dir", g_root,
                                    L"--title", L"Metal Gear Online"};
     if (!cur.dns.empty()) { a.push_back(L"--dns"); a.push_back(cur.dns); }
-    if (cur.upnp) a.push_back(L"--allow-upnp");
+    a.push_back(L"--allow-upnp");   // (the game's own AUTO ROUTER SETTING decides)
     a.push_back(L"--renderer");
     a.push_back(cur.renderer == 1 || !vulkan ? L"software" : L"vulkan");
     if (cur.renderer == 0 && vulkan && cur.scale > 1) { a.push_back(L"--scale"); a.push_back(std::to_wstring(cur.scale)); }
@@ -721,7 +719,10 @@ void App::page_play(int x, int y, int w, int bottom) {
         else if (built()) { st = L"Ready to play."; sc = C_GOOD; }
         else { st = L"Not built yet: press BUILD GAME. It checks the disc image and builds the game's files from it (a few seconds)."; sc = C_DIM; }
     }
-    para(x, y, w, st, f_body, sc);
+    y = para(x, y, w, st, f_body, sc);
+    if (cur.dns.empty() && built() && !running)
+        para(x, y + S(8), w, L"No DNS server set: the game won't find the online servers (\"UDP port check failed\", 518:1024). Enter it in NETWORK SETTINGS.",
+             f_body, C_BAD);
     // PLAY.
     int ph = S(64);
     button(x, bottom - ph, w, ph, running ? L"RUNNING..." : L"PLAY", built() && task == T_NONE && !running, [this] { play(); }, true, f_big);
@@ -753,17 +754,23 @@ void App::page_network(int x, int y, int w) {
     RECT er{x, y + S(6), x + w, y + S(6) + h};
     fill(er, C_BG2);
     frame(er, GetFocus() == dns_edit ? C_ACCENT : C_LINE);
-    MoveWindow(dns_edit, er.left + S(10), er.top + (h - S(22)) / 2, w - S(20), S(22), TRUE);
+    // (moved only when the layout changes: moving it on every redraw made its text flicker)
+    const RECT want{er.left + S(10), er.top + (h - S(22)) / 2, er.right - S(10), er.top + (h - S(22)) / 2 + S(22)};
+    if (!EqualRect(&want, &dns_rect)) {
+        dns_rect = want;
+        MoveWindow(dns_edit, want.left, want.top, want.right - want.left, want.bottom - want.top, TRUE);
+    }
     y = er.bottom + S(10);
     y = para(x, y, w,
              L"The revival service's DNS server, as in its setup guide for PS2 and PCSX2 (the same address you'd put in the "
              L"console's network settings). It answers the game's old server names, so the game finds the servers. Change it here if "
              L"the service ever moves. It's saved with the launcher's settings and used each time the game starts: on the PC the game "
              L"looks names up through this setting, so the memory card's network settings don't need changing.") + S(20);
-    y = toggle(x, y, w, L"AUTOMATIC PORT FORWARDING (UPnP)", cur.upnp, [this](bool v) { cur.upnp = v; }) + S(10);
+    y = text(x, y, L"HOSTING A MATCH", f_head, C_ACCENT, DT_LEFT | DT_TOP | DT_SINGLELINE, w, S(30));
     para(x, y, w,
-         L"Hosting a match: other players connect to you on UDP port 5730. Forward it on your router to this PC, or turn this on "
-         L"to let the game ask your router to do it (UPnP, if the router allows it). Joining other players' matches doesn't need it.");
+         L"Other players connect to you on UDP port 5730. With AUTO ROUTER SETTING on in the game's network settings, the game "
+         L"asks your router to open a port (UPnP, if the router allows it); with it off, forward the port to this PC yourself. "
+         L"Joining other players' matches doesn't need either.");
 }
 
 void App::draw_pad(RECT box, const PadView& v) {
@@ -775,8 +782,9 @@ void App::draw_pad(RECT box, const PadView& v) {
     // PS2 buttons (libpad2 bit order): select L3 R3 start up right down left L2 R2 L1 R1 triangle circle cross square.
     auto pressed = [&](int b) { return (v.buttons >> b) & 1; };
     auto amount = [&](int b) { return !pressed(b) ? 0.0 : v.press[b] ? v.press[b] / 255.0 : 1.0; };
-    auto key = [&](int cx, int cy, int r, const wchar_t* label, int b) {
-        RECT k{cx - r, cy - r, cx + r, cy + r};
+    // A button, centred on (kx, ky), hw x hh half size; filled from the bottom with its pressure.
+    auto key = [&](int kx, int ky, int hw, int hh, const wchar_t* label, int b, HFONT f) {
+        RECT k{kx - hw, ky - hh, kx + hw, ky + hh};
         double a = amount(b);
         fill(k, RGB(30, 33, 27));
         if (a > 0) {
@@ -784,20 +792,22 @@ void App::draw_pad(RECT box, const PadView& v) {
             fill(RECT{k.left, k.bottom - fh, k.right, k.bottom}, a >= 0.99 ? C_ACCENT : C_ACCENT_DK);
         }
         frame(k, pressed(b) ? C_ACCENT : C_LINE);
-        text(k.left, k.top, label, f_sym, pressed(b) ? RGB(16, 16, 12) : C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE, 2 * r, 2 * r);
+        text(k.left, k.top, label, f, pressed(b) ? RGB(16, 16, 12) : C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE, 2 * hw, 2 * hh);
         if (v.source == 1 && pressed(b) && v.press[b])
-            text(k.left - S(10), k.bottom + S(2), std::to_wstring(v.press[b]), f_small, C_DIM, DT_CENTER | DT_TOP | DT_SINGLELINE, 2 * r + S(20), S(16));
+            text(k.left - S(10), k.bottom + S(1), std::to_wstring(v.press[b]), f_small, C_DIM, DT_CENTER | DT_TOP | DT_SINGLELINE, 2 * hw + S(20), S(16));
     };
-    int cy = y0 + S(110), lx = x0 + S(90), rx = box.right - S(90), r = S(15);
-    key(lx - S(68), y0 + S(46), S(20), L"L2", 8); key(lx - S(20), y0 + S(46), S(20), L"L1", 10);
-    key(rx + S(20), y0 + S(46), S(20), L"R1", 11); key(rx + S(68), y0 + S(46), S(20), L"R2", 9);
-    key(lx, cy - S(32), r, L"▲", 4); key(lx, cy + S(32), r, L"▼", 6);
-    key(lx - S(32), cy, r, L"◀", 7); key(lx + S(32), cy, r, L"▶", 5);
-    key(rx, cy - S(32), r, L"△", 12); key(rx, cy + S(32), r, L"✕", 14);
-    key(rx - S(32), cy, r, L"□", 15); key(rx + S(32), cy, r, L"○", 13);
-    int mx = (box.left + box.right) / 2;
-    key(mx - S(36), cy - S(10), S(14), L"SE", 0);
-    key(mx + S(36), cy - S(10), S(14), L"ST", 3);
+    // Three columns: directions, SELECT / START and the sticks, face buttons; each side's
+    // shoulder buttons sit centred above its cross, clear of it.
+    const int cy = y0 + S(142), lx = x0 + S(112), rx = box.right - S(112), mx = (box.left + box.right) / 2;
+    const int r = S(15), d = S(33), sy = y0 + S(54), shw = S(29), shh = S(13), sdx = S(33);
+    key(lx - sdx, sy, shw, shh, L"L2", 8, f_small); key(lx + sdx, sy, shw, shh, L"L1", 10, f_small);
+    key(rx - sdx, sy, shw, shh, L"R1", 11, f_small); key(rx + sdx, sy, shw, shh, L"R2", 9, f_small);
+    key(lx, cy - d, r, r, L"▲", 4, f_sym); key(lx, cy + d, r, r, L"▼", 6, f_sym);
+    key(lx - d, cy, r, r, L"◀", 7, f_sym); key(lx + d, cy, r, r, L"▶", 5, f_sym);
+    key(rx, cy - d, r, r, L"△", 12, f_sym); key(rx, cy + d, r, r, L"✕", 14, f_sym);
+    key(rx - d, cy, r, r, L"□", 15, f_sym); key(rx + d, cy, r, r, L"○", 13, f_sym);
+    key(mx - S(48), sy, S(32), shh, L"SELECT", 0, f_small);
+    key(mx + S(48), sy, S(32), shh, L"START", 3, f_small);
     auto stick = [&](int scx, int scy, uint8_t sx, uint8_t sy, int b) {
         int R = S(30);
         HBRUSH br = CreateSolidBrush(RGB(30, 33, 27));
@@ -813,8 +823,8 @@ void App::draw_pad(RECT box, const PadView& v) {
         DeleteObject(dot);
         text(scx - R, scy + R + S(2), b == 1 ? L"L3" : L"R3", f_small, pressed(b) ? C_ACCENT : C_DIM, DT_CENTER | DT_TOP | DT_SINGLELINE, 2 * R, S(16));
     };
-    stick(mx - S(70), cy + S(58), v.sticks[2], v.sticks[3], 1);
-    stick(mx + S(70), cy + S(58), v.sticks[0], v.sticks[1], 2);
+    stick(mx - S(48), cy - S(8), v.sticks[2], v.sticks[3], 1);
+    stick(mx + S(48), cy - S(8), v.sticks[0], v.sticks[1], 2);
 }
 
 void App::page_controls(int x, int y, int w, int bottom) {
@@ -824,7 +834,7 @@ void App::page_controls(int x, int y, int w, int bottom) {
     text(x, y, scheme, f_menu, C_ACCENT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, w - S(10), S(40));
     fill(RECT{x, y + S(39), x + w, y + S(40)}, C_LINE);
     y += S(48);
-    RECT box{x, y, x + w, y + S(230)};
+    RECT box{x, y, x + w, y + S(214)};
     draw_pad(box, v);
     y = box.bottom + S(10);
     y = para(x, y, w,
@@ -934,7 +944,7 @@ void App::draw(HDC target, int W, int H) {
     text(px, py, PAGE_NAMES[page], f_head, C_TEXT, DT_LEFT | DT_TOP | DT_SINGLELINE, pw, S(30));
     fill(RECT{px, py + S(36), px + pw, py + S(37)}, C_LINE);
     int top = py + S(54), bottom = H - S(80);
-    ShowWindow(dns_edit, page == P_NETWORK ? SW_SHOW : SW_HIDE);
+    if ((page == P_NETWORK) != (IsWindowVisible(dns_edit) != 0)) ShowWindow(dns_edit, page == P_NETWORK ? SW_SHOW : SW_HIDE);
     switch (page) {
         case P_PLAY: page_play(px, top, pw, bottom); break;
         case P_PICTURE: page_picture(px, top, pw); break;
@@ -968,7 +978,9 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (a.page == P_CONTROLS && !IsIconic(h)) InvalidateRect(h, nullptr, FALSE);   // (the pad tester)
             return 0;
         case WM_COMMAND:
-            if (LOWORD(w) == 100 && HIWORD(w) == EN_CHANGE) {
+            // (The box also reports a change while it's being created with the saved text, before
+            // dns_edit is set: reading it then emptied the setting.)
+            if (LOWORD(w) == 100 && HIWORD(w) == EN_CHANGE && a.dns_edit) {
                 wchar_t buf[300];
                 GetWindowTextW(a.dns_edit, buf, 300);
                 std::wstring s = buf;
@@ -1071,7 +1083,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     g.dpi = (int)dpi;
     RECT r{0, 0, g.S(1040), g.S(680)};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, dpi);
-    HWND h = CreateWindowExW(0, L"MGOLauncher", L"MGO Launcher", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT,
+    HWND h = CreateWindowExW(0, L"MGOLauncher", L"MGO Launcher", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT,
                              CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     if (!h) return 1;
     g.dpi = (int)GetDpiForWindow(h);

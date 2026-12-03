@@ -37,5 +37,12 @@ Needs Windows 10 or 11 (64-bit). A Vulkan-capable graphics driver is recommended
 '@ | Set-Content -Encoding utf8 (Join-Path $Out 'README.txt')
 $Zip = Join-Path $Root 'dist\MGO-Launcher.zip'
 if (Test-Path $Zip) { Remove-Item $Zip }
-Compress-Archive -Path $Out -DestinationPath $Zip
+# Only these three files: the folder itself may have been played in (memory card, settings,
+# logs and the game built from a disc, none of which may be handed out).
+$Stage = Join-Path ([IO.Path]::GetTempPath()) ('mgo-package-' + [guid]::NewGuid())
+$StageDir = Join-Path $Stage 'MGO-Launcher'
+New-Item -ItemType Directory $StageDir | Out-Null
+foreach ($f in 'MGOLauncher.exe', 'mgo1-run.exe', 'README.txt') { Copy-Item (Join-Path $Out $f) $StageDir }
+Compress-Archive -Path $StageDir -DestinationPath $Zip
+Remove-Item -Recurse -Force $Stage
 "packaged: $Out and $Zip"

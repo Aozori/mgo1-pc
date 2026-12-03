@@ -47,3 +47,6 @@ runtime/src/dev_local.cpp
 
 # Packaged launcher builds (tools/package_launcher.ps1)
 dist/
+
+# The launcher icon (a third-party logo: built in when present, see runtime/CMakeLists.txt)
+launcher/launcher.ico
