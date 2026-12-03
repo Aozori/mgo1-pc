@@ -14,6 +14,8 @@ Native PC port of the PS2 *Metal Gear Online* (from *Metal Gear Solid 3: Subsist
 | `ghidra/` | Ghidra scripts, launchers and `symbols.txt` (the project database and `out/` are ignored) |
 | `jdk/`, `ghidra_12.2_PUBLIC/` | *(ignored)* project-local JDK 25 and Ghidra 12.2 with the EE plugin |
 | `runtime/` | PC runtime (`mgo1-run`): EE interpreter + HLE kernel; boots into `GameThread` (see runtime/README.md) |
+| `launcher/` | `MGOLauncher.exe`: picks the disc image, checks it and builds the game's files from it, settings, starts `mgo1-run` (see runtime/README.md, "Launcher") |
+| `dist/` | *(ignored)* packaged launcher builds (`tools/package_launcher.ps1`) |
 | `toolchain/` | *(ignored)* project-local llvm-mingw (clang 23), CMake 4.5, Ninja 1.13 |
 | `recomp/` | *(later)* static-recompiler config and output |
 

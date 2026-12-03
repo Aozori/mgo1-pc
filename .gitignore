@@ -44,3 +44,6 @@ server/
 pad.ini
 # local, development-only experiments (see runtime/CMakeLists.txt)
 runtime/src/dev_local.cpp
+
+# Packaged launcher builds (tools/package_launcher.ps1)
+dist/
