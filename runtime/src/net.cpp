@@ -66,6 +66,7 @@ struct Sock {
     int type = 0;           // 1 stream, 2 datagram
     bool nonblocking = false;
     uint64_t last_rx = 0;   // GetTickCount64 of its last received data (the overlay's ping picks the busiest TCP link)
+    uint32_t stun_sent = 0, stun_got = 0;   // the UDP port check's packets (reported when it closes)
 };
 
 struct NetState {
@@ -235,6 +236,21 @@ bool park(Emu& e, int kind, uint32_t key, int ms) {
 }
 void done_waiting(Emu& e) { if (e.kernel) g_pending.erase(e.kernel->current); }
 
+bool stun_port(const sockaddr_in& a) { return ntohs(a.sin_port) == 3478 || ntohs(a.sin_port) == 3479; }
+
+// Printed also with --no-net-log (the launcher's log): what support needs to tell why the
+// game can't connect. Never any address.
+void report(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void report(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::printf("[net] ");
+    std::vprintf(fmt, ap);
+    std::putchar(10);
+    std::fflush(stdout);
+    va_end(ap);
+}
+
 void log(Emu& e, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void log(Emu& e, const char* fmt, ...) {
     if (!e.trace_net) return;
@@ -270,7 +286,7 @@ uint32_t local_ip() {   // the address of the interface the default route uses (
 }
 }  // namespace
 
-// One A-record lookup straight from a DNS server (UDP 53; two tries of 2 s): for names this
+// One A-record lookup straight from a DNS server (UDP 53; four tries of 1.5 s): for names this
 // PC's resolver doesn't know, as a PS2 asks the DNS server in its network settings.
 bool dns_query_a(const std::string& server, const std::string& name, uint32_t& addr) {
     uint32_t srv = 0;
@@ -302,9 +318,9 @@ bool dns_query_a(const std::string& server, const std::string& name, uint32_t& a
     to.sin_port = htons(53);
     to.sin_addr.s_addr = srv;
     bool ok = false;
-    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+    for (int attempt = 0; attempt < 4 && !ok; attempt++) {
         ::sendto(s, q.data(), (int)q.size(), 0, (sockaddr*)&to, sizeof to);
-        if (!wait_ready(s, false, 2000)) continue;
+        if (!wait_ready(s, false, 1500)) continue;
         uint8_t r[1500];
         int n = ::recv(s, (char*)r, sizeof r, 0);
         if (n < 12 || r[0] != head[0] || r[1] != head[1] || (r[3] & 15) != 0) continue;
@@ -453,6 +469,14 @@ void install_net_hooks(Emu& e, Hle& h) {
         if (s == INVALID_SOCKET) { set_errno(e, map_wsa(WSAGetLastError())); Hle::ret(e, (uint32_t)-1); return; }
         u_long nb = 1;
         ioctlsocket(s, FIONBIO, &nb);   // never block the emulation thread
+        if (type == 2) {
+            // Windows fails the next recvfrom with WSAECONNRESET after a packet to a closed
+            // port; on the PS2's stack an unconnected UDP socket never hears of it (the game
+            // would take it for a socket error: in the port check, or when a player leaves).
+            BOOL off = FALSE;
+            DWORD got = 0;
+            WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12) /* SIO_UDP_CONNRESET */, &off, sizeof off, nullptr, 0, &got, nullptr, nullptr);
+        }
         int fd = g.next_fd++;
         g.socks[fd] = Sock{s, (int)type, false};
         log(e, "socket(%s) -> %d", type == 1 ? "TCP" : "UDP", fd);
@@ -467,7 +491,12 @@ void install_net_hooks(Emu& e, Hle& h) {
         sockaddr_in a = read_sa(e, Hle::arg(e, 1));
         a.sin_addr.s_addr = INADDR_ANY;
         int r = ::bind(s->s, (sockaddr*)&a, sizeof a);
-        if (r != 0) set_errno(e, map_wsa(WSAGetLastError()));
+        if (r != 0) {
+            int w = WSAGetLastError();
+            set_errno(e, map_wsa(w));
+            report("%s port %u can't be opened (Winsock error %d%s)", s->type == 2 ? "UDP" : "TCP", ntohs(a.sin_port), w,
+                   w == WSAEADDRINUSE || w == WSAEACCES ? ": another program uses it" : "");
+        }
         log(e, "bind(%u, port %u) -> %d", Hle::arg(e, 0), ntohs(a.sin_port), r == 0 ? 0 : -1);
         Hle::ret(e, r == 0 ? 0 : (uint32_t)-1);
     });
@@ -521,7 +550,7 @@ void install_net_hooks(Emu& e, Hle& h) {
                 return;
             }
             r = ::sendto(s->s, data.data(), (int)len, 0, (sockaddr*)&a, sizeof a);
-            if (r > 0 && s->type == 2) note_peer(a);
+            if (r > 0 && s->type == 2) { note_peer(a); if (stun_port(a)) s->stun_sent++; }
         } else {
             r = ::send(s->s, data.data(), (int)len, 0);
             if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK && !s->nonblocking && wait_ready(s->s, true, 5000))
@@ -583,7 +612,7 @@ void install_net_hooks(Emu& e, Hle& h) {
         }
         g.received += (uint64_t)r;
         if (r > 0) s->last_rx = GetTickCount64();
-        if (r > 0 && from && s->type == 2) note_peer(a);
+        if (r > 0 && from && s->type == 2) { note_peer(a); if (stun_port(a)) s->stun_got++; }
         Hle::ret(e, (uint32_t)r);
     };
     h.install(0x001BD9D8u, "recv", [do_recv](Emu& e) { do_recv(e, false); });      // (fd, buf, len, flags)
@@ -652,6 +681,7 @@ void install_net_hooks(Emu& e, Hle& h) {
         auto it = g.socks.find((int)Hle::arg(e, 0));
         if (it == g.socks.end()) { set_errno(e, E_BADF); Hle::ret(e, (uint32_t)-1); return; }
         if (it->second.s != INVALID_SOCKET) closesocket(it->second.s);
+        if (it->second.stun_sent) report("UDP port check: %u packets sent, %u replies", it->second.stun_sent, it->second.stun_got);
         g.socks.erase(it);
         log(e, "close(%u)", Hle::arg(e, 0));
         Hle::ret(e, 0);
@@ -818,12 +848,17 @@ void install_net_hooks(Emu& e, Hle& h) {
                     Answer an;
                     addrinfo hints{}, *res = nullptr;
                     hints.ai_family = AF_INET;
+                    // Konami's names: the --dns server first, as on a PS2 (some providers' DNS
+                    // answers names that no longer exist with an address of their own).
+                    const std::string own = ".konamionline.com";
+                    const bool konami = name.size() > own.size() && name.compare(name.size() - own.size(), own.size(), own) == 0;
+                    if (konami && !dns.empty() && dns_query_a(dns, name, an.addr)) { an.ok = an.via_dns = true; return an; }
                     if (getaddrinfo(name.c_str(), nullptr, &hints, &res) == 0 && res) {
                         an.addr = ((sockaddr_in*)res->ai_addr)->sin_addr.s_addr;
                         an.ok = true;
                         freeaddrinfo(res);
                     }
-                    if (!an.ok && !dns.empty() && dns_query_a(dns, name, an.addr)) an.ok = an.via_dns = true;
+                    if (!an.ok && !konami && !dns.empty() && dns_query_a(dns, name, an.addr)) an.ok = an.via_dns = true;
                     return an;
                 }).share()).first;
             }
@@ -839,6 +874,7 @@ void install_net_hooks(Emu& e, Hle& h) {
         }
         log(e, "%s(\"%s\") -> %s%s", which, name.c_str(), ok ? "resolved" : "not found",
             !ip.empty() ? " (--resolve)" : via_dns ? " (--dns)" : "");
+        if (!ok) report("\"%s\" not found (%s)", name.c_str(), net_options.dns.empty() ? "no DNS server set" : "the DNS server didn't answer, or doesn't know it");
         if (!ok && net_options.dns.empty()) {
             static bool told = false;   // (once)
             if (!told) std::printf("[net] \"%s\" isn't known to this PC's DNS. Revival servers answer Konami's old names from their own DNS server: "

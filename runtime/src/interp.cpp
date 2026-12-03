@@ -1020,6 +1020,9 @@ inline bool block_current(const Block& b, uint32_t k, const uint8_t* code) {
     const uint32_t p = b.phys >> 12;
     if (b.phys < RAM_SIZE && g_watch.state[p] == 1 && b.seen == g_watch.ver[p]) return true;
     if (!same_words(b.words.data() + k, code, b.words.size() - k)) return false;
+    // Entered in the middle: `seen` speaks for the whole block, and the words before k may be
+    // another stage's (the rest can match by chance: one shared instruction is enough).
+    if (k && !same_words(b.words.data(), code - k * 4, k)) return true;
     if (g_watch.on && b.phys < RAM_SIZE && g_watch.state[p] != 2) {
         if (g_watch.state[p] == 0) {
             DWORD old;

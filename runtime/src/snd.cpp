@@ -612,6 +612,9 @@ struct SoundDriver {
     Reverb rev;
     int rev_drv_mode = 0, rev_sdlib_mode = -1, rev_pend_mode = -1, rev_pend_depth = 0;
     float rev_target = 0, rev_delta = 0, rev_tick = 0;
+    // EE command 0x04 sub 6 / 7: effects can't / can change the reverb depth. The game locks it at
+    // boot for good, so only its own command 0x06 sets the depth (the chaff's effect asks for 127).
+    bool rev_locked = false;
     void reverb_set(int mode, int depth);
     void load_builtins(Iso& iso);
 
@@ -808,10 +811,11 @@ void SoundDriver::apply(Cmd& c) {
             if (sd >= 0) reverb_set(sd, depth);
             break;
         }
-        case 8: {   // ducking mode (EE command 0x04 0x0C-0x12) or the pan mode (4 / 5)
+        case 8: {   // ducking mode (EE command 0x04 0x0C-0x12), the pan mode (4 / 5) or the reverb lock (6 / 7)
             static const int modes[7] = {4, 0, 0, 1, 2, 3, 4};
             uint32_t sub = c.a;
             if (sub == 4 || sub == 5) { pan_surround = pan_signed = sub == 4; break; }
+            if (sub == 6 || sub == 7) { rev_locked = sub == 6; break; }
             if (sub >= 0x0C && sub <= 0x12) duck_mode = modes[sub - 0x0C];
             if (sub == 0x0C || sub == 0x0D) { duck_t0 = clock_ms; duck_t1 = clock_ms + 501; }
             break;
@@ -1011,11 +1015,11 @@ void SoundDriver::seq_event(int si, Seq& s, Track& t) {
             case 0xB0:
                 switch (a) {
                     case 1: c.vib_depth = (int8_t)b; break;
-                    case 91:   // reverb send; a higher value also sets the reverb depth (sdlib, both cores)
+                    case 91:   // reverb send; a higher value also sets the reverb depth (sdlib, both cores), unless locked
                         if (b == 0) c.rev = 0;
                         else if (b > c.rev) {
                             c.rev = (uint8_t)b;
-                            if (!(s.hdr3 & 1)) reverb_set(rev_drv_mode, b);
+                            if (!(s.hdr3 & 1) && !rev_locked) reverb_set(rev_drv_mode, b);
                         }
                         break;
                     case 5: c.porta_time = (int8_t)b; break;
@@ -1728,8 +1732,8 @@ void snd_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, uint32_t 
         case 0x51: case 0x52:
             return;                     // (driver settings / loads / queries)
         case 0x54: x.kind = 10; break;  // global effects fade
-        case 0x04:                      // ducking mode (0x0C-0x12), surround on / off (4 / 5); (the others: pause modes, not yet)
-            if ((cmd & 0xFFFFFF) == 4 || (cmd & 0xFFFFFF) == 5) { x.kind = 8; break; }
+        case 0x04:                      // ducking mode (0x0C-0x12), surround on / off (4 / 5), reverb lock (6 / 7); (the others: pause modes, not yet)
+            if ((cmd & 0xFFFFFF) >= 4 && (cmd & 0xFFFFFF) <= 7) { x.kind = 8; break; }
             if ((cmd & 0xFFFFFF) < 0x0C || (cmd & 0xFFFFFF) > 0x12) return;
             x.kind = 8;
             break;
@@ -1761,12 +1765,17 @@ void snd_stop_all(SoundDriver* s) {
     Cmd x;
     x.kind = 2;
     s->pending.push_back(std::move(x));
-    // The reverb as the game always sets it (06000A0A: mode 10, depth 20; the only value it
-    // sends); a newer savestate's stream block then restores the saved modes.
+    // The reverb as the game sets it at first (06000A0A: mode 10, depth 20; indoor maps switch
+    // to mode 4) and its lock (04000006 at boot); a newer savestate's stream block then
+    // restores the saved modes.
     Cmd r;
     r.kind = 7;
     r.a = 0x0A0A;
     s->pending.push_back(std::move(r));
+    Cmd k;
+    k.kind = 8;
+    k.a = 6;
+    s->pending.push_back(std::move(k));
 }
 
 void snd_stream_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, const std::vector<uint8_t>& data) {
