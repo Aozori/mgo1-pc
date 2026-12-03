@@ -52,6 +52,7 @@ Debugging options:
 - `--screenshot PATH`: write the displayed frame (DISPFB/DISPLAY of the enabled circuit) as a PNG at the end.
 - `--vram-png PATH`: write all 4 MB of GS memory as a 1024x1024 PSMCT32 PNG (shows where buffers and textures are).
 - `--type VBLANK:TEXT`: type TEXT on the USB keyboard at that VBlank (a backslash-n is Enter; repeatable). `--key VBLANK:USAGE/FRAMES` holds one key (HID usage in hex, e.g. `04` = A).
+- `MGO_P2P_LOG=FILE` (environment): log every in-match packet in plain form, for `tools/p2p_decode.py` (docs/P2P_PROTOCOL.md). The file holds chat and player names, no addresses.
 - `--pad SCRIPT`: scripted controller-1 input, `"VBLANK:button[+button][/frames],..."` (buttons: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square; default hold 10 frames). Example: `--pad 900:circle`. In the game's NTSC-U menus **circle confirms**.
 - `--shots DIR:N`: write the displayed frame to `DIR/frame_NNNNNN.png` every N VBlanks (`tools/montage.py` tiles them into one image).
 - `MGO_CMD_LOG=FILE`: log every GS drawing command (buffers, rectangle, texture, tests, vertices) and the display registers at each VBlank; with `--replay` this shows what a captured frame draws.

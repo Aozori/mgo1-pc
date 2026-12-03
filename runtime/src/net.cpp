@@ -42,10 +42,12 @@
 #include <thread>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
 
+#include "devices.h"
 #include "emu.h"
 #include "hle.h"
 #include "kernel.h"
@@ -355,6 +357,25 @@ void net_add_resolve(const std::string& spec) {
 }
 
 void install_net_hooks(Emu& e, Hle& h) {
+    // MGO_P2P_LOG=file: every in-match packet before scrambling / after descrambling, one line
+    // "VBLANK S|R peer hex" (tools/p2p_decode.py reads it). The game passes each one to its
+    // developers' packet recorder (peer, data, length, received), which does nothing on a retail
+    // console; the guard only looks and lets that run. Holds chat and player names, no addresses.
+    if (const char* path = std::getenv("MGO_P2P_LOG")) {
+        if (FILE* f = std::fopen(path, "w")) {
+            h.install(0x00178928u, "Net_DevPacketLog", [](Emu&) {}, [f](Emu& e) {
+                uint32_t peer = Hle::arg(e, 0), p = Hle::arg(e, 1), n = Hle::arg(e, 2);
+                if (e.mem.read8(peer) != 8 || n > 0x4000) return false;   // (established peers only: no handshakes)
+                std::fprintf(f, "%llu %c %u ", (unsigned long long)e.dev->vblanks, Hle::arg(e, 3) ? 'R' : 'S',
+                             (peer - e.mem.read32(0x0023BFA8u)) / 0xA0);
+                for (uint32_t i = 0; i < n; i++) std::fprintf(f, "%02X", e.mem.read8(p + i));
+                std::fputc('\n', f);
+                std::fflush(f);
+                return false;
+            });
+        }
+    }
+
     // Net_WaitLinkEvent(mask, timeout_60ths, cancelable, ifindex) -> event flags
     h.install(0x0016CD50u, "Net_WaitLinkEvent", [](Emu& e) {
         uint32_t mask = Hle::arg(e, 0), timeout = Hle::arg(e, 1);

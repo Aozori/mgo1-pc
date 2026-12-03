@@ -309,11 +309,42 @@
 0016F050 P2P_Mac10 f                       # MD5(seed||pkt) -> MD5(seed||d) -> 10 bytes (d[0..9] ^ d[10..15] folded)
 0016F170 P2P_Shuffle f                     # LCG(len): XOR the 2 seq bytes with packet bytes, then 2 swaps
 0016F218 P2P_Unshuffle f
-0016EE70 P2P_Compress_maybe f              # used when peer flag 0x200; packet seq bit 15 marks compressed
-0016E928 P2P_OpenStream_maybe f            # reliable byte stream used for the handshake (peer+0x30)
+0016EE70 P2P_Compress f                     # LZSS of the packet after its seq -> 0x70000800; used when smaller (peer flag 0x200; flips seq bit 15)
+0016E928 P2P_OpenStream f                   # (type, peer) -> stream handle; types >= 0x40 get bit 0x800 on the wire
 00171A58 P2P_StreamWrite f
 00171E10 P2P_StreamRead f                  # (stream, dst, n) -> bytes read
 00171D20 P2P_StreamAvail_maybe f
+0016EEB8 P2P_Decompress f
+0016EFA8 P2P_Descramble f
+0016EAE8 P2P_FindStream f                   # (type, peer) -> handle / -1
+001818E0 Lzss_Compress f                    # (work, size, src, n, dst, cap, dictionary, its length) -> length / -1
+00181BC8 Lzss_Decompress f
+00178928 Net_DevPacketLog f                 # (peer, plain packet, length, received): ring at 0x06000000 / 0x06800000, only with 128 MB of RAM
+# --- channels on top of the streams (docs/P2P_PROTOCOL.md "Who talks to whom")
+00174790 Chan_Create f                      # (chan, id or -1 = next free from 0x400, mode, flags 1 reliable | 2 ordered | 0x10, owner player)
+00174890 Chan_Close f
+00174BA8 Chan_Write f                       # (chan, data, n): adds to the message being built
+00174C60 Chan_Send f                        # sends it to every peer in the mask
+00174998 Chan_FirstMsg_maybe f
+00174A58 Chan_NextMsg f
+00174B20 Chan_Read f                        # (chan, dst, n) -> bytes read
+00175108 Chan_InitHandlers_maybe f
+00175230 Chan_AddHandler f                  # (handlers, code, flags, fn, arg)
+00173840 Net_IsHost f
+00173850 Net_SendTick f                     # true once every 6 VBlanks
+00173888 Net_LocalPlayer f
+00173878 Net_HostPlayer f
+001738E8 Net_FindPlayer f                   # (player index) -> record (0x5C bytes, 0x0028B5F4)
+00173980 Net_CtlHandle f                    # (code, fn, arg): handler for a control-stream code
+001739D0 Net_CtlSend f                      # (code, data, n): client -> host, host -> all
+00173B60 NetObj_AddClass f                  # up to 32 (0x0028BC48)
+00173BB0 NetObj_SendNew f                   # control code 7
+00173E50 NetObj_PlayerLeft f
+00178300 Prop_Set f                         # (table data, offset, size, value*)
+00178490 Prop_Get f                         # (table data, offset, size, out*)
+00178658 Prop_Table f                       # (0 game, 1-16 players, 17 round) -> data
+00177C28 Prop_SendChanges f
+00177A78 Prop_Receive f
 0016EC00 P2P_AllocBuf_maybe f
 0016EC80 P2P_FreeBuf_maybe f
 
