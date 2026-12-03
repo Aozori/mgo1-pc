@@ -466,12 +466,14 @@ void Gs::submit_draw(int kind, const Vertex& a_in, const Vertex& b_in, const Ver
         if (kind == 2) { x0 = std::min(x0, c_in.x); x1 = std::max(x1, c_in.x); y0 = std::min(y0, c_in.y); y1 = std::max(y1, c_in.y); }
         int sx0 = hd.ofx16 + hd.scax0 * 16, sx1 = hd.ofx16 + (hd.scax1 + 1) * 16;
         int sy0 = hd.ofy16 + hd.scay0 * 16, sy1 = hd.ofy16 + (hd.scay1 + 1) * 16;
-        if (!((x0 <= sx0 && x1 >= sx1) || (y0 <= sy0 && y1 >= sy1))) {
+        if (!((x0 <= sx0 + 16 && x1 >= sx1 - 16) || (y0 <= sy0 + 16 && y1 >= sy1 - 16))) {   // (some fades end a fraction of a pixel short)
             squeeze = true;
             int cx = (sx0 + sx1) / 2;
             hq[0] = a_in; hq[1] = b_in; hq[2] = c_in;
-            for (Vertex& v : hq)   // (a corner on (within 2 pixels of) the screen's edge stays there: menu bars reach the sides)
-                if (v.x > sx0 + 32 && v.x < sx1 - 32) v.x = cx + (int)std::lround((v.x - cx) * hud_squeeze);
+            // A corner on (within 2 pixels of) the screen's edge stays there, so menu bars reach the
+            // sides. Only untextured ones: icons are drawn in strips, the last one cut off at the edge.
+            for (Vertex& v : hq)
+                if (hd.tme || (v.x > sx0 + 32 && v.x < sx1 - 32)) v.x = cx + (int)std::lround((v.x - cx) * hud_squeeze);
         }
     }
     const Vertex& a = squeeze ? hq[0] : a_in;
