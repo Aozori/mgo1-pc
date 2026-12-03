@@ -23,6 +23,8 @@ add_executable(mgo1-run
   src/gs_vif0.cpp
   src/gs_capture.cpp
   src/gs_worker.cpp
+  src/gs_gif.cpp
+  src/gs_vu.cpp
   src/gs_gpu.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/gs_raster.spv.h
   ${CMAKE_CURRENT_BINARY_DIR}/gs_display.spv.h
@@ -40,6 +42,8 @@ add_executable(mgo1-run
   src/ds3.cpp
   src/pad_map.cpp
   src/usbkb.cpp
+  src/disc.cpp
+  src/crash.cpp
 )
 target_include_directories(mgo1-run PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../toolchain/vulkan-headers/Vulkan-Headers-1.4.363/include)
@@ -61,4 +65,24 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/dev_local.cpp)
   target_sources(mgo1-run PRIVATE src/dev_local.cpp)
   target_compile_definitions(mgo1-run PRIVATE MGO_DEV_LOCAL)
 endif()
-target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm ole32 hid setupapi shell32 uuid msimg32 iphlpapi)
+target_link_libraries(mgo1-run PRIVATE ws2_32 gdi32 user32 winmm ole32 hid setupapi shell32 uuid msimg32 iphlpapi bcrypt)
+
+# Version shown by the launcher, the runtime (--version) and crash reports.
+set(MGO_VERSION_BASE "0.1.0")
+execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE MGO_GIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(MGO_GIT)
+  set(MGO_VERSION "${MGO_VERSION_BASE}-${MGO_GIT}")
+else()
+  set(MGO_VERSION "${MGO_VERSION_BASE}")
+endif()
+target_compile_definitions(mgo1-run PRIVATE MGO_VERSION="${MGO_VERSION}")
+
+# The launcher (../launcher): settings, disc check / build, starts mgo1-run. Shares the
+# controller readers with the runtime for its pad tester.
+add_executable(MGOLauncher WIN32 ../launcher/launcher.cpp src/ds3.cpp src/pad_map.cpp)
+target_include_directories(MGOLauncher PRIVATE src)
+target_compile_definitions(MGOLauncher PRIVATE MGO_VERSION="${MGO_VERSION}")
+target_compile_options(MGOLauncher PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+target_link_options(MGOLauncher PRIVATE -static -municode)
+target_link_libraries(MGOLauncher PRIVATE user32 gdi32 comdlg32 shell32 winmm hid setupapi ole32 uuid)

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "devices.h"
@@ -60,6 +61,7 @@ void Gs::gs_write(uint32_t addr, uint64_t data) {
             vertex_kick(addr == 0x04 || addr == 0x05);                        // the *3 forms queue without drawing
             break;
         case 0x60: {   // SIGNAL: SIGID = (SIGID & ~mask) | (id & mask)
+            if (gif_here()) break;   // (the emulation thread did this when it queued the data)
             uint32_t id = (uint32_t)data, mask = (uint32_t)(data >> 32);
             uint32_t sig = ((uint32_t)siglblid & ~mask) | (id & mask);
             siglblid = (siglblid & ~0xFFFFFFFFull) | sig;
@@ -67,7 +69,7 @@ void Gs::gs_write(uint32_t addr, uint64_t data) {
             event(0);
             break;
         }
-        case 0x61: finish_events++; event(1); break;   // FINISH: drawing is instant here
+        case 0x61: if (!gif_here()) { finish_events++; event(1); } break;   // FINISH: drawing is instant here
         case 0x53:   // TRXDIR: start a transfer (trace the first few)
             trx_start((uint32_t)(data & 3));
             if (trace && ++trace_trx <= 24)
@@ -75,6 +77,7 @@ void Gs::gs_write(uint32_t addr, uint64_t data) {
                             (unsigned long long)reg[0x50], (unsigned long long)reg[0x51], (unsigned long long)reg[0x52]);
             break;
         case 0x62: {   // LABEL
+            if (gif_here()) break;
             uint32_t id = (uint32_t)data, mask = (uint32_t)(data >> 32);
             uint32_t lbl = ((uint32_t)(siglblid >> 32) & ~mask) | (id & mask);
             siglblid = (siglblid & 0xFFFFFFFFull) | ((uint64_t)lbl << 32);
@@ -104,6 +107,23 @@ inline void Gs_xyz_reg(Gs& g, uint32_t addr, uint64_t data) {   // XYZF2 / XYZ2 
 }
 
 void Gs::gif_kick(const uint8_t* mem, uint32_t addr, uint32_t qw_mask) {
+    if (gif_async && !cap) {   // the same qwords (to the end of the packet with EOP), queued
+        scan_path[0] = GifPath{};
+        size_t left = 65536;
+        bool done = false, first = true;
+        while (left && !done) {
+            const uint32_t a = addr & qw_mask;
+            const size_t run = std::min<size_t>(left, (size_t)qw_mask + 1 - a);   // (to the end of VU memory)
+            const uint8_t* q = mem + (size_t)a * 16;
+            const size_t m = gif_scan(0, q, run, true, done);
+            gif_copy(0, q, m, first);
+            first = false;
+            addr += (uint32_t)m;
+            left -= m;
+        }
+        return;
+    }
+    path[0] = GifPath{};
     GifPath& g = path[0];
     for (uint32_t n = 0; n < 65536; n++) {
         const uint8_t* q = mem + (size_t)(addr & qw_mask) * 16;
@@ -196,12 +216,23 @@ void Gs::vif1_words(const uint8_t* data, size_t bytes) {
         // Bulk paths: whole DIRECT qwords straight to the GIF, UNPACK data in one copy.
         if (vif_left && (vif_cmd == 0x50 || vif_cmd == 0x51) && vif_buf.empty()) {
             bool any = false;
-            while (vif_left >= 4 && i + 16 <= bytes) {
-                vif_left -= 4;
-                vif_direct_qwords++;
-                gif_qword(1, data + i);
-                i += 16;
-                any = true;
+            if (gif_async && !cap) {
+                const size_t k = std::min<size_t>(vif_left / 4, (bytes - i) / 16);
+                if (k) {
+                    vif_left -= (uint32_t)k * 4;
+                    vif_direct_qwords += k;
+                    gif_put(1, data + i, k);
+                    i += k * 16;
+                    any = true;
+                }
+            } else {
+                while (vif_left >= 4 && i + 16 <= bytes) {
+                    vif_left -= 4;
+                    vif_direct_qwords++;
+                    gif_qword(1, data + i);
+                    i += 16;
+                    any = true;
+                }
             }
             if (any) continue;
         } else if (vif_left && vif_cmd >= 0x60) {
@@ -225,17 +256,23 @@ void Gs::vif1_words(const uint8_t* data, size_t bytes) {
         else vif_start(w);
         i += 4;
     }
+    // (Queued: MPG words that arrived so far reach VU1 memory now, as they did inline.)
+    if (vu_route() && vif_cmd == 0x4A && !vif_buf.empty()) vif_mpg_flush();
 }
 
 void Gs::vif_msc(uint32_t addr_bytes) {
     vif_mscal++;
     mscal_addrs[addr_bytes]++;
-    if (addr_bytes != 0xFFFFFFFFu) last_mscal = addr_bytes;
     vif_top = vif_tops;
     vif_itop = vif_itops;
     vif_dbf = !vif_dbf;
     vif_tops = vif_base + (vif_dbf ? vif_ofst : 0);
-    vu1.run(addr_bytes);   // 0xFFFFFFFF = MSCNT: continue after the last E-bit
+    if (vu_route()) {
+        const uint32_t f[6] = {addr_bytes, vif_top, vif_itop};
+        vu_send(V_MSC, f, nullptr, 0);
+        return;
+    }
+    vu_msc_run(addr_bytes, vif_top, vif_itop);
 }
 
 void Gs::vif_start(uint32_t code) {
@@ -291,9 +328,23 @@ void Gs::vif_data_word(uint32_t w) {
     vif_left--;
     switch (vif_cmd) {
         case 0x20: vif_mask = w; return;
-        case 0x30: vif_row[3 - vif_left] = w; return;
-        case 0x31: vif_col[3 - vif_left] = w; return;
+        case 0x30: case 0x31:   // STROW / STCOL
+            if (vu_route()) {
+                const uint32_t f[6] = {vif_cmd == 0x31 ? 1u : 0u, 3 - vif_left, w};
+                vu_send(V_ROWCOL, f, nullptr, 0);
+            } else {
+                (vif_cmd == 0x31 ? vif_col : vif_row)[3 - vif_left] = w;
+            }
+            return;
         case 0x4A:
+            if (vu_route()) {   // (collected; queued at the end of the command or of this data)
+                if (vif_buf.empty()) mpg_addr = vif_addr;
+                vif_buf.insert(vif_buf.end(), (uint8_t*)&w, (uint8_t*)&w + 4);
+                vif_addr += 4;
+                vif_mpg_bytes += 4;
+                if (!vif_left || vif_buf.size() >= 16384) vif_mpg_flush();
+                return;
+            }
             std::memcpy(&vu1_code[vif_addr & (vu1_code.size() - 4)], &w, 4);
             vu1.code_gen++;
             vif_addr += 4;
@@ -303,7 +354,8 @@ void Gs::vif_data_word(uint32_t w) {
             vif_buf.insert(vif_buf.end(), (uint8_t*)&w, (uint8_t*)&w + 4);
             if (vif_buf.size() == 16) {
                 vif_direct_qwords++;
-                gif_qword(1, vif_buf.data());
+                if (gif_async && !cap) gif_put(1, vif_buf.data(), 1);
+                else gif_qword(1, vif_buf.data());
                 vif_buf.clear();
             }
             return;
@@ -348,12 +400,23 @@ void Gs::vif_unpack_flush(bool) {
 }
 
 void Gs::vif_unpack(const uint8_t* buf, size_t buf_size) {
-    uint32_t cmd = vif_cmd, imm = vif_code & 0xFFFF;
+    const UnpackArgs u{vif_cmd, vif_code, vif_addr, vif_num, vif_cycle, vif_mode, vif_mask};
+    if (vu_route()) {   // (with the settings it was parsed with)
+        const uint32_t f[6] = {u.cmd, u.code, u.addr, u.num, (u.cycle & 0xFFFF) | (u.mode << 16), u.mask};
+        vu_send(V_UNPACK, f, buf, buf_size);
+        return;
+    }
+    vif_unpack_exec(u, buf, buf_size);
+}
+
+void Gs::vif_unpack_exec(const UnpackArgs& ua, const uint8_t* buf, size_t buf_size) {
+    const uint32_t vif_cycle = ua.cycle, vif_mode = ua.mode, vif_num = ua.num, vif_mask = ua.mask;   // (as parsed)
+    uint32_t cmd = ua.cmd, imm = ua.code & 0xFFFF;
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3, comps = vn + 1;
     bool masked = (cmd >> 4) & 1, usn = (imm >> 14) & 1;
     uint32_t cl = vif_cycle & 0xFF, wl = (vif_cycle >> 8) & 0xFF;
     if (!cl || !wl) cl = wl = 1;
-    uint32_t qaddr = vif_addr;
+    uint32_t qaddr = ua.addr;
     if (!masked && vif_mode <= 1 && wl <= cl && vl != 3 && buf_size >= (size_t)vif_num * comps * (4u >> vl)) {
         const uint8_t* src = buf;
         uint8_t* vu = vu1_data.data();
@@ -428,6 +491,7 @@ void Gs::vif_unpack(const uint8_t* buf, size_t buf_size) {
 // Registers
 
 bool Gs::hw_read(uint32_t phys, uint64_t& v) {
+    if ((phys >= 0x10003D00u && phys < 0x10003D80u) || (phys >= 0x11008000u && phys < 0x11010000u)) vu_drain();   // (ROW / COL, VU1 memory: the VU1 thread's)
     if ((phys & 0xFFFFFF00u) == 0x12000000u) { v = priv[(phys >> 4) & 0xF]; return true; }
     switch (phys) {
         case 0x12001000: v = csr | (1ull << 14) | (0x1Bull << 16) | (0x55ull << 24); return true;   // CSR: FIFO empty, REV/ID
@@ -463,6 +527,7 @@ bool Gs::hw_read(uint32_t phys, uint64_t& v) {
 }
 
 bool Gs::hw_write(uint32_t phys, uint64_t v) {
+    if (phys >= 0x11008000u && phys < 0x11010000u) vu_drain();   // (VU1 memory: after what's queued)
     // GS privileged registers and GIF/VIF registers (FIFO data is recorded where it lands)
     if (cap && ((phys & 0xFFFF0000u) == 0x12000000u || (phys >= 0x10003000u && phys < 0x10004000u))) {
         uint8_t rec[12];
@@ -474,12 +539,20 @@ bool Gs::hw_write(uint32_t phys, uint64_t v) {
     switch (phys) {
         case 0x12001000:   // CSR: 1 clears an event; bit 9 resets the GS
             csr &= ~(v & 0x1F);
-            if (v & 0x200) { for (auto& p : path) p = GifPath{}; }
+            if (v & 0x200) {
+                if (gif_async && !cap) gif_reset_paths();
+                else for (auto& p : path) p = GifPath{};
+            }
             return true;
         case 0x12001010: imr = v; return true;
         case 0x12001040: return true;
         case 0x12001080: siglblid = v; return true;
-        case 0x10003000: if (v & 1) for (auto& p : path) p = GifPath{}; return true;   // GIF_CTRL reset
+        case 0x10003000:   // GIF_CTRL reset
+            if (v & 1) {
+                if (gif_async && !cap) gif_reset_paths();
+                else for (auto& p : path) p = GifPath{};
+            }
+            return true;
         case 0x10003010: gif_mode = (uint32_t)v; return true;
         case 0x10003C10:   // VIF1_FBRST: bit 0 reset
             if (v & 1) { vif_left = 0; vif_buf.clear(); }
@@ -492,7 +565,14 @@ bool Gs::hw_write(uint32_t phys, uint64_t v) {
         case 0x10005000: fifo_lo[0] = v; return true;
         case 0x10005008: { uint8_t q[16]; std::memcpy(q, &fifo_lo[0], 8); std::memcpy(q + 8, &v, 8); vif1_words(q, 16); return true; }
         case 0x10006000: fifo_lo[1] = v; return true;
-        case 0x10006008: { uint8_t q[16]; std::memcpy(q, &fifo_lo[1], 8); std::memcpy(q + 8, &v, 8); gif_qword(2, q); return true; }
+        case 0x10006008: {
+            uint8_t q[16];
+            std::memcpy(q, &fifo_lo[1], 8);
+            std::memcpy(q + 8, &v, 8);
+            if (gif_async && !cap) gif_put(2, q, 1);
+            else gif_qword(2, q);
+            return true;
+        }
         default: break;
     }
     if (phys >= 0x10003C00u && phys < 0x10003D80u) return true;   // other VIF1 registers: read-only here

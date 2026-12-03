@@ -29,5 +29,12 @@ void exec_cop2(Emu& e, uint32_t word, uint32_t pc);
 // nullptr for every other COP2 word.
 using Cop2Arith = void (*)(Vu0& v, uint32_t word);
 Cop2Arith cop2_arith_fn(uint32_t word);
+// The shape of a plain macro arithmetic word, for the recompiler to generate the same
+// operation inline: src 0 = ft, 1 = ft broadcast (bc = word & 3), 2 = Q, 3 = I;
+// fn 0 add, 1 sub, 2 madd (ACC + fs * b), 3 msub (ACC - fs * b), 4 mul, 5 max, 6 min
+// (max / min set no flags); acc: the result goes to ACC instead of fd. False for every
+// other word (the specials that aren't ACC arithmetic included).
+struct Cop2Shape { int src, fn; bool acc; };
+bool cop2_arith_shape(uint32_t word, Cop2Shape& out);
 void exec_lqc2(Emu& e, uint32_t word, uint32_t pc);
 void exec_sqc2(Emu& e, uint32_t word, uint32_t pc);

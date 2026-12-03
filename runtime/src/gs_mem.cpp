@@ -1024,6 +1024,12 @@ bool Gs::snapshot_gpu(void* hwnd, int slot) const {
     uint32_t disp[7] = {(uint32_t)(dispfb & 0x1FF) * 32, fbw, (uint32_t)(dispfb >> 15) & 0x1F, (uint32_t)(dispfb >> 32) & 0x7FF,
                         (uint32_t)(dispfb >> 43) & 0x7FF, std::max(1u, std::min(dw / magh, fbw ? fbw * 64 : 640)),
                         std::max(1u, std::min(dh, 1024u))};
+    if (gif_async && !cap) {   // queued behind the GIF data so far: the GIF thread makes it a command there
+        snap_hwnd = hwnd;
+        snapshot_cmd(disp, slot);
+        slot_seq[slot % 3] = ++snaps_queued;
+        return !snap_failed.load();
+    }
     if (threaded) {   // a command in the worker's stream: it runs at this point of the drawing
         flush_stage();
         snap_hwnd = hwnd;

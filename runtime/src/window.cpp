@@ -4,6 +4,10 @@
 //   Q / E = L1 / R1       1 / 3 = L2 / R2        Z / C = L3 / R3
 //   Tab (hold) = run as fast as possible           F12 = screenshot   F11 = thread report   F10 = graphics capture   F5 = savestate
 //   F9 = FPS / ping overlay   F2 = typing mode (the keyboard types on the game's USB keyboard, for chat)
+//   While typing, F1-F12 go to the game (its chat shortcuts): the hotkeys are Ctrl+F-key then.
+//   Alt+Enter = borderless fullscreen on / off.
+// Public mode (the launcher): none of these hotkeys but Alt+Enter; the keyboard is only
+// the game's USB keyboard (or nothing), the controller plays.
 // Controllers: any connected XInput pad (Xbox layout: A cross, B circle, X square,
 // Y triangle, Back select, Start start, shoulders L1/R1, triggers L2/R2, sticks),
 // or else the first other game controller Windows knows (joystick API: generic
@@ -299,6 +303,12 @@ PadConfig load_pad_config() {
 
 struct Window::Impl {
     HWND hwnd = nullptr;
+    Window::Options opt;
+    // Borderless fullscreen (window thread): the windowed placement to go back to.
+    bool fs = false;
+    RECT windowed{};
+    RECT monitor_rect(int index) const;   // (index -1 or unknown: the primary / the window's own)
+    void set_fullscreen(bool on);
     // The window lives on its own thread (its message loop keeps running while the window
     // is dragged or resized, which blocks the thread that pumps it): what the window
     // procedure sets and the emulation thread reads is atomic.
@@ -378,6 +388,7 @@ struct Window::Impl {
     bool read_xinput_canon(CanonState& c);
     // Stats overlay: text drawn with GDI into a DIB section, redrawn when it changes.
     std::atomic<bool> overlay{false}, overlay_dirty{true};
+    std::atomic<int> ov_mode{3};      // lines shown: 1 FPS, 2 ping
     Window::StatsSource stats;
     uint64_t game_frames_at_title = 0;
     double game_fps = 0, speed = 0;
@@ -405,20 +416,32 @@ struct Window::Impl {
                 case WM_CLOSE: self->closed = true; return 0;
                 case WM_SETFOCUS: self->focused = true; break;
                 case WM_KILLFOCUS: self->focused = false; for (auto& k : self->keys) k = false; self->kb_release_all(); break;
-                case WM_KEYDOWN: case WM_SYSKEYDOWN:
-                    if (w == VK_F12 && !(l & (1 << 30))) self->shot = true;
-                    if (w == VK_F11 && !(l & (1 << 30))) self->report = true;
-                    if (w == VK_F10 && !(l & (1 << 30))) self->capture = true;
-                    if (w == VK_F5 && !(l & (1 << 30))) self->state = true;
-                    if (w == VK_F9 && !(l & (1 << 30))) { self->overlay = !self->overlay; self->overlay_dirty = true; }
-                    if (w == VK_F2 && !(l & (1 << 30))) {   // typing mode on / off
-                        self->typing = !self->typing;
-                        for (auto& k : self->keys) k = false;
-                        self->kb_release_all();
-                        self->title_dirty = true;
-                        std::printf("[kbd] typing mode %s\n", self->typing ? "on: the keyboard types (USB keyboard), F2 again for the pad" : "off");
-                        return 0;
+                case WM_SETCURSOR:
+                    if (self->fs && LOWORD(l) == HTCLIENT) { SetCursor(nullptr); return TRUE; }   // (no pointer over the fullscreen picture)
+                    break;
+                case WM_KEYDOWN: case WM_SYSKEYDOWN: {
+                    const bool first = !(l & (1 << 30)), alt = (l & (1 << 29)) != 0;
+                    if (w == VK_RETURN && alt) { if (first) self->set_fullscreen(!self->fs); return 0; }
+                    if (w == VK_F4 && alt) break;   // (Alt+F4 closes, also while typing)
+                    if (!self->opt.public_mode) {
+                        // Hotkeys; while typing the F-keys belong to the game, so Ctrl+F-key then.
+                        const bool hot = first && (!self->typing || (GetKeyState(VK_CONTROL) & 0x8000));
+                        bool used = hot;
+                        if (hot && w == VK_F12) self->shot = true;
+                        else if (hot && w == VK_F11) self->report = true;
+                        else if (hot && w == VK_F10) self->capture = true;
+                        else if (hot && w == VK_F5) self->state = true;
+                        else if (hot && w == VK_F9) { self->overlay = !self->overlay; self->overlay_dirty = true; }
+                        else if (hot && w == VK_F2 && self->opt.keyboard) {   // typing mode on / off
+                            self->typing = !self->typing;
+                            for (auto& k : self->keys) k = false;
+                            self->kb_release_all();
+                            self->title_dirty = true;
+                            std::printf("[kbd] typing mode %s\n", self->typing ? "on: the keyboard types (USB keyboard; F1-F12 go to the game), F2 or Ctrl+F2 for the pad" : "off");
+                        } else used = false;
+                        if (used) return 0;
                     }
+                    if (self->opt.public_mode && !self->opt.keyboard) return 0;   // (the keyboard isn't connected)
                     if (self->typing) {
                         bool shift;
                         uint8_t u = (l & (1 << 30)) ? 0 : kb_usage(w, l, shift);   // (auto-repeat: already held)
@@ -427,14 +450,14 @@ struct Window::Impl {
                             for (const HeldKey& k : self->kb_held) held |= k.vk == (int)w;
                             if (!held) { self->kb_held.push_back({(int)w, u, shift}); self->kb_emit(); }
                         }
-                        if (m == WM_SYSKEYDOWN && w != VK_F4) return 0;
                         return 0;   // (no WM_CHAR, no pad)
                     }
 
                     if (w < 256) self->keys[w] = true;
                     if (w == VK_SHIFT) self->keys[(GetKeyState(VK_RSHIFT) & 0x8000) ? VK_RSHIFT : VK_LSHIFT] = true;
-                    if (m == WM_SYSKEYDOWN && w != VK_F4) return 0;   // keep Alt from opening the menu
+                    if (m == WM_SYSKEYDOWN) return 0;   // keep Alt from opening the menu
                     break;
+                }
                 case WM_KEYUP: case WM_SYSKEYUP:
                     if (self->typing) {
                         auto& h = self->kb_held;
@@ -586,15 +609,22 @@ void Window::Impl::draw_overlay(int cw, int ch) {
         return x + sz.cx;
     };
     char line[64];
-    std::snprintf(line, sizeof line, "FPS %.0f", game_fps);
-    int x = text(ov_pad, 0, line, 0xF2F2F2);
-    if (speed > 0 && speed < 97) {   // (emulation below full speed)
-        std::snprintf(line, sizeof line, " %.0f%%", speed);
-        text(x, 0, line, speed >= 85 ? 0xF0C83C : 0xF05046);
+    const int mode = ov_mode;
+    int row = 0;
+    if (mode & 1) {
+        std::snprintf(line, sizeof line, "FPS %.0f", game_fps);
+        int x = text(ov_pad, row, line, 0xF2F2F2);
+        if (speed > 0 && speed < 97) {   // (emulation below full speed)
+            std::snprintf(line, sizeof line, " %.0f%%", speed);
+            text(x, row, line, speed >= 85 ? 0xF0C83C : 0xF05046);
+        }
+        row++;
     }
-    if (ping_ms < 0) std::snprintf(line, sizeof line, "PING --");
-    else std::snprintf(line, sizeof line, "PING %d ms", std::min(ping_ms, 9999));
-    text(ov_pad, 1, line, 0xF2F2F2);
+    if (mode & 2) {
+        if (ping_ms < 0) std::snprintf(line, sizeof line, "PING --");
+        else std::snprintf(line, sizeof line, "PING %d ms", std::min(ping_ms, 9999));
+        text(ov_pad, row, line, 0xF2F2F2);
+    }
     GdiFlush();
     // Coverage (scaled up by whole pixels for the bitmap font), then the shadow: the coverage
     // offset down-right and blurred (two box passes each way, close to a gaussian), black at
@@ -664,17 +694,29 @@ bool Window::open(const std::string& title, int client_w, int client_h) {
     RegisterClassW(&wc);
     RECT r{0, 0, client_w, client_h};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    impl->title = std::wstring(title.begin(), title.end());
+    const std::string& t = impl->opt.title.empty() ? title : impl->opt.title;
+    impl->title = std::wstring(t.begin(), t.end());
+    if (impl->opt.public_mode && impl->opt.keyboard) impl->typing = true;   // (the keyboard is the game's USB keyboard)
     // The window and its message loop on their own thread: a drag or resize (Windows' modal
     // move loop) then never stops emulation, presenting, sound or the network.
     std::atomic<int> made{0};   // 1 ok, -1 failed
     impl->ui = std::thread([this, inst, r, &made] {
         Impl* d = impl.get();
-        d->hwnd = CreateWindowExW(0, CLASS_NAME, d->title.c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                                  r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
+        // Centred on the chosen monitor (scaled down to fit it if needed).
+        RECT mon = d->monitor_rect(d->opt.monitor);
+        int ww = r.right - r.left, wh = r.bottom - r.top;
+        int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
+        if (ww > mw || wh > mh) { double k = std::min((double)mw / ww, (double)mh / wh) * 0.9; ww = (int)(ww * k); wh = (int)(wh * k); }
+        d->hwnd = CreateWindowExW(0, CLASS_NAME, d->title.c_str(), WS_OVERLAPPEDWINDOW, mon.left + (mw - ww) / 2, mon.top + (mh - wh) / 2,
+                                  ww, wh, nullptr, nullptr, inst, nullptr);
         if (!d->hwnd) { made = -1; return; }
         SetWindowLongPtrW(d->hwnd, GWLP_USERDATA, (LONG_PTR)d);
+        if (HICON icon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE)) {
+            SendMessageW(d->hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon);
+            SendMessageW(d->hwnd, WM_SETICON, ICON_SMALL, (LPARAM)icon);
+        }
         ShowWindow(d->hwnd, SW_SHOW);
+        if (d->opt.fullscreen) d->set_fullscreen(true);
         made = 1;
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -695,6 +737,8 @@ bool Window::open(const std::string& title, int client_w, int client_h) {
             if (impl->xinput) break;
         }
     impl->pad = load_pad_config();
+    if (!impl->opt.rumble) impl->pad.rumble = false;
+    if (impl->opt.public_mode) impl->pad.pcsx2 = "off";   // (public: the standard layouts, not another program's settings)
     impl->map = default_pad_mapping();
     if (impl->pad.pcsx2 != "off") {   // a controller set up for PCSX2 works the same here
         std::string info;
@@ -843,10 +887,12 @@ bool Window::vblank(const FrameSource& source) {
     if (since_title >= 1.0 || (d.title_dirty.exchange(false) && since_title >= 0.1)) {
         HostRounding nearest;   // ("59 VBlanks/s" for 59.94 otherwise)
         double fps = double(d.vblanks - d.vblanks_at_title) / since_title;
-        wchar_t buf[256];
-        _snwprintf(buf, 256, L"%ls  -  %.0f VBlanks/s (%.0f%%)%ls%ls", d.title.c_str(), fps, fps / 59.94 * 100.0, fast ? L"  [fast]" : L"",
-                   d.typing ? L"  [typing: F2 for the pad]" : L"");
-        SetWindowTextW(d.hwnd, buf);
+        if (!d.opt.public_mode) {   // (public: the title stays the game's name)
+            wchar_t buf[256];
+            _snwprintf(buf, 256, L"%ls  -  %.0f VBlanks/s (%.0f%%)%ls%ls", d.title.c_str(), fps, fps / 59.94 * 100.0, fast ? L"  [fast]" : L"",
+                       d.typing ? L"  [typing: F1-F12 to the game, F2 for the pad]" : L"");
+            SetWindowTextW(d.hwnd, buf);
+        }
         if (d.stats) {   // (the overlay's numbers, once a second)
             Window::Stats st = d.stats();
             d.game_fps = double(st.game_frames - std::min(st.game_frames, d.game_frames_at_title)) / since_title;
@@ -975,6 +1021,47 @@ bool Window::Impl::read_joystick(PadInput& in) {
 void Window::set_gpu(GpuSnapshot snapshot, GpuShow show) { impl->gpu_snapshot = std::move(snapshot); impl->gpu_show = std::move(show); }
 void Window::set_stats_source(StatsSource s) { impl->stats = std::move(s); }
 void Window::set_overlay(bool on) { impl->overlay = on; impl->overlay_dirty = true; }
+void Window::set_overlay_mode(int mode) {
+    impl->ov_mode = mode & 3;
+    impl->overlay = (mode & 3) != 0;
+    impl->overlay_dirty = true;
+}
+void Window::set_options(const Options& o) { impl->opt = o; }
+
+// The monitors in EnumDisplayMonitors order (the launcher lists them the same way).
+RECT Window::Impl::monitor_rect(int index) const {
+    struct Ctx { int want, at = 0; RECT r{}; bool found = false; } c{index};
+    if (index >= 0)
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT r, LPARAM p) -> BOOL {
+            Ctx& c = *(Ctx*)p;
+            if (c.at++ == c.want) { c.r = *r; c.found = true; return FALSE; }
+            return TRUE;
+        }, (LPARAM)&c);
+    if (c.found) return c.r;
+    MONITORINFO mi{}; mi.cbSize = sizeof mi;
+    HMONITOR m = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    GetMonitorInfoW(m, &mi);
+    return mi.rcMonitor;
+}
+
+// Borderless fullscreen on the window's monitor (window thread: from Alt+Enter, or open()).
+void Window::Impl::set_fullscreen(bool on) {
+    if (on == fs || !hwnd) return;
+    if (on) {
+        GetWindowRect(hwnd, &windowed);
+        MONITORINFO mi{}; mi.cbSize = sizeof mi;
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        RECT m = mi.rcMonitor;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(hwnd, HWND_TOP, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        SetWindowPos(hwnd, nullptr, windowed.left, windowed.top, windowed.right - windowed.left, windowed.bottom - windowed.top,
+                     SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    }
+    fs = on;
+    overlay_dirty = true;
+}
 
 void Window::take_keyboard(std::vector<KbReport>& out) {
     std::lock_guard<std::mutex> l(impl->kb_mtx);

@@ -159,6 +159,12 @@ struct VuJit {
     uint8_t* arena = nullptr;
     size_t size = 0, used = 0;
     std::vector<Block*> map;                       // by pc / 8
+    // Earlier versions of the code at each pc (by pc / 8, newest last): games swap
+    // microprograms in and out of the same addresses (MPG) many times a frame, so a block
+    // that went stale often matches again a little later; it's taken back instead of
+    // compiled again.
+    static constexpr size_t MAX_ALTS = 8;
+    std::vector<std::vector<Block*>> alts;
     std::vector<std::unique_ptr<Block>> blocks;
     Off o{};
     VuJitStats stats;
@@ -184,6 +190,7 @@ struct VuJit {
 
     void flush() {
         map.assign((u.code_mask + 1) / 8, nullptr);
+        alts.assign(map.size(), {});
         mapp = map.data();
         blocks.clear();
         used = 0;
@@ -204,6 +211,24 @@ struct VuJit {
     }
 
     Block* compile(uint32_t pc0);
+
+    // The block to run at pc: the mapped one if the code is unchanged, else a kept version
+    // that matches the code now there, else a new one.
+    Block* find(uint32_t pc) {
+        Block*& slot = map[pc >> 3];
+        if (slot && (slot->gen == u.code_gen || still_valid(*slot, pc))) return slot;
+        std::vector<Block*>& v = alts[pc >> 3];
+        for (size_t k = v.size(); k-- > 0;) {
+            if (!still_valid(*v[k], pc)) continue;
+            Block* hit = v[k];
+            if (slot) v[k] = slot;
+            else v.erase(v.begin() + (ptrdiff_t)k);
+            slot = hit;
+            stats.reuses++;
+            return hit;
+        }
+        return compile(pc);
+    }
 };
 
 namespace {
@@ -317,10 +342,34 @@ struct Compiler {
         a.shl(R9, 4);
     }
 
+    // Vu1::apply_slot, generated (r9 = the slot's offset; uses rax, rcx, r8): MAC (and the
+    // status Z/S bits), clip, then FSSET, in that order.
     void call_land() {
-        a.lea64(RDX, at(RBX, R9, o.ring));
-        a.movrr64(RCX, RBX);
-        a.call((const void*)&Vu1::jit_land);
+        a.mov(RAX, at(RBX, R9, o.ring));                 // has
+        a.testi(RAX, 1);
+        uint8_t* no_mac = a.jcc(C_E);
+        a.mov(RCX, at(RBX, R9, o.ring + 4));
+        a.mov(at(RBX, o.mac), RCX);
+        a.movzx8r(RCX, RCX);                             // (MAC values are 8 bits)
+        a.movzx8(RCX, at(R15, RCX, KOFF(landst)));
+        a.mov(R8, at(RBX, o.status));
+        a.alui(4, R8, 0xFC0);
+        a.alu(0x09, R8, RCX);
+        a.mov(at(RBX, o.status), R8);
+        a.bind(no_mac);
+        a.testi(RAX, 2);
+        uint8_t* no_clip = a.jcc(C_E);
+        a.mov(RCX, at(RBX, R9, o.ring + 8));
+        a.mov(at(RBX, o.clip), RCX);
+        a.bind(no_clip);
+        a.testi(RAX, 4);
+        uint8_t* no_fs = a.jcc(C_E);
+        a.mov(R8, at(RBX, o.status));
+        a.alui(4, R8, 0x3F);
+        a.m(0, false, {0x0B}, R8, at(RBX, R9, o.ring + 12));   // or r8d, [slot.fsset]
+        a.mov(at(RBX, o.status), R8);
+        a.bind(no_fs);
+        a.movi(at(RBX, R9, o.ring), 0);
     }
 
     // Results landing at pair k (tick entry + k + 1), as Vu1::run does before the pair.
@@ -838,9 +887,14 @@ struct Compiler {
 Block* VuJit::compile(uint32_t pc0) {
     if (map.size() != (u.code_mask + 1) / 8 || size - used < 256 * 1024) flush();
     Block*& slot = map[pc0 >> 3];
-    if (!slot) { blocks.push_back(std::make_unique<Block>()); slot = blocks.back().get(); }
+    if (slot) {   // (another version of the code here: kept in case it comes back)
+        std::vector<Block*>& v = alts[pc0 >> 3];
+        if (v.size() >= MAX_ALTS) v.erase(v.begin());
+        v.push_back(slot);
+    }
+    blocks.push_back(std::make_unique<Block>());
+    slot = blocks.back().get();
     Block& b = *slot;
-    b = Block{};
     b.gen = u.code_gen;
 
     const uint32_t mask = u.code_mask;
@@ -897,7 +951,7 @@ Block* VuJit::compile(uint32_t pc0) {
     std::vector<uint8_t> dead(ps.size(), 0);
     uint16_t xsave = 0;   // xmm6-xmm15 the block uses (saved / restored)
     {
-        static std::vector<uint8_t> scratch(256 * 1024);
+        thread_local std::vector<uint8_t> scratch(256 * 1024);   // (VU0 and VU1 compile on different threads)
         Asm da{scratch.data(), scratch.data() + scratch.size()};
         Compiler dc{*this, da, o, mask, std::vector<uint8_t>(ps.size(), 0)};
         dc.cache_reset();
@@ -1053,7 +1107,7 @@ int vu_jit_step(VuJit& j, uint32_t& steps) {
         if (r != 2) return r;   // 1: E-bit end; 0: step limit (Vu1::run's loop ends)
         uint32_t pc = u.pc & u.code_mask;
         Block* b = j.map[pc >> 3];
-        if (!b || (b->gen != u.code_gen && !j.still_valid(*b, pc))) b = j.compile(pc);
+        if (!b || b->gen != u.code_gen) b = j.find(pc);
         if (b->interp) return -1;
     }
 }

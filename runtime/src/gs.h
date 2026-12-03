@@ -30,6 +30,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "spsc_ring.h"
 #include "vu1.h"
 
 struct Emu;
@@ -240,6 +241,45 @@ struct Gs {
     void gs_write(uint32_t addr, uint64_t data);   // a GS general register write
     uint32_t gif_mode = 0;
 
+    // --- GIF thread (gs_gif.cpp) ---
+    // GIF data is decoded on a thread of its own: the emulation thread copies the qwords
+    // of every path (PATH1 kicks, PATH2 DIRECT, PATH3 DMA / FIFO) into a ring, in order,
+    // and only scans their tags for what the EE can see (SIGNAL / FINISH / LABEL, applied
+    // right there as before); the GIF thread runs gif_qword on them (register writes,
+    // vertices, drawing commands, transfers), so it is the command ring's only producer.
+    // Whatever reads GS state from the emulation thread (sync, display, savestates, the
+    // report) first waits until the GIF thread has decoded everything queued (gif_drain).
+    // On with the drawing workers; MGO_GIF_THREAD=0 decodes inline as before.
+    bool gif_async = false;
+    void gif_put(int p, const uint8_t* q, size_t nqw);   // (emulation thread) qwords for path p
+    void gif_drain() const;                              // (emulation thread) wait until decoded
+    static inline thread_local bool gif_thread_flag = false;   // (set on the GIF thread)
+    bool gif_here() const { return gif_thread_flag; }    // running on the GIF thread
+    void gif_stop_thread();                              // (decode inline from now on: replay)
+    uint64_t gif_full_waits = 0, gif_drains = 0, gif_entries = 0;
+    mutable uint64_t gif_wakes = 0;
+
+    // --- VU1 thread (gs_vu.cpp) ---
+    // VU1 runs on a thread of its own too. The emulation thread keeps the VIF1 parser
+    // (registers, interrupt bits, TOP / ITOP double buffering, MSCAL bookkeeping) and the
+    // tag scan of PATH2 / PATH3 data, and queues what changes VU1 or reaches the GIF:
+    // UNPACK (with the settings it uses and its data), MPG, ROW / COL words, MSCAL (with
+    // TOP / ITOP), PATH2 / PATH3 qwords, path resets, window snapshots. The VU1 thread runs
+    // them in order (unpacking, VU1 programs, their XGKICKs) and is the GIF ring's only
+    // producer. Exact as long as VU1's own output (PATH1) writes no SIGNAL / FINISH /
+    // LABEL, which the EE would see (checked: never in this game; reported if it happens)
+    // and the EE reads VU1 memory or ROW / COL only after waiting for the thread
+    // (hw_read does). With the GIF thread; MGO_VU1_THREAD=0 runs VU1 on the emulation thread.
+    bool vu_async = false;
+    static inline thread_local bool vu_thread_flag = false;
+    bool vu_here() const { return vu_thread_flag; }
+    bool vu_route() const { return vu_async && !cap && !vu_thread_flag; }   // (emulation thread: queue it)
+    void vu_drain() const;                               // wait until the VU1 thread has done everything queued
+    void vu_stop_thread();                               // (run VU1 inline from now on: replay)
+    uint32_t vu1_top = 0, vu1_itop = 0;                  // what XTOP / XITOP read: VIF1 TOP / ITOP at the program's MSCAL
+    uint64_t vu_path1_events = 0;                        // SIGNAL / FINISH / LABEL in VU1 output (not supported threaded)
+    mutable SpscRing vq;                                 // the VU1 thread's queue
+
     // --- VIF1 ---
     std::vector<uint8_t> vu1_data = std::vector<uint8_t>(16 * 1024, 0);
     std::vector<uint8_t> vu1_code = std::vector<uint8_t>(16 * 1024, 0);
@@ -367,6 +407,46 @@ struct Gs {
     void vif_unpack_flush(bool final);
     void vif_unpack(const uint8_t* data, size_t bytes);   // UNPACK of the current command from data (bytes past it read as 0)
     void vif_msc(uint32_t addr_bytes);
+
+    // GIF thread (gs_gif.cpp). The ring holds entries of a 32-byte header and a payload:
+    // qwords for a path, a window snapshot, a path reset.
+    static constexpr size_t GIF_RING = 16u << 20;
+    std::vector<uint8_t> gring;
+    std::atomic<uint64_t> g_head{0};              // bytes queued (producer)
+    mutable std::atomic<uint64_t> g_tail{0};      // bytes decoded (GIF thread)
+    uint64_t g_head_local = 0;
+    std::thread gif_thread;
+    mutable std::mutex gif_mtx;
+    mutable std::condition_variable gif_cv;
+    mutable std::atomic<bool> gif_sleeping{false}, gif_wake_sent{false};
+    std::atomic<bool> gif_stop{false};
+    GifPath scan_path[3];                         // the paths as the emulation thread has scanned them
+    bool scan_ad[3]{};                            // the current PACKED packet has an A+D register
+    uint32_t gif_prog = 0; uint64_t gif_run = 0;  // (GIF thread) the VU1 program / run the data came from (traces)
+    void gif_start();
+    void gif_loop();
+    void gif_wake() const;
+    uint8_t* gif_reserve(size_t bytes);           // room for one entry (waits for the GIF thread)
+    void gif_commit(size_t bytes);
+    size_t gif_scan(int p, const uint8_t* q, size_t n, bool kick, bool& done);
+    void gif_copy(int p, const uint8_t* q, size_t nqw, bool reset = false);   // queue qwords already scanned (reset: path p starts afresh)
+    void gif_visible(uint32_t addr, uint64_t data);
+    void gif_reset_paths();                       // CSR.RESET / GIF_CTRL.RST
+    void snapshot_cmd(const uint32_t disp[7], int slot) const;
+    void gif_reset_entry();                       // the GIF ring's part of a path reset
+    // VU1 thread (gs_vu.cpp).
+    enum : uint32_t { V_UNPACK = 1, V_MPG, V_ROWCOL, V_MSC, V_GIF, V_GIFRESET, V_SNAP };   // queued actions
+    std::thread vu_thread;
+    void vu_start();
+    void vu_loop();
+    void vu_send(uint32_t type, const uint32_t (&f)[6], const void* payload, size_t bytes) const;
+    struct UnpackArgs { uint32_t cmd, code, addr, num, cycle, mode, mask; };
+    void vif_unpack_exec(const UnpackArgs& u, const uint8_t* data, size_t bytes);
+    void vu_msc_run(uint32_t addr_bytes, uint32_t top, uint32_t itop);
+    void vif_mpg_flush();                         // (queued) the MPG words collected in vif_buf so far
+    uint32_t mpg_addr = 0;                        // (queued) where they go
+    uint32_t src_prog() const { return gif_async ? gif_prog : last_mscal; }
+    uint64_t src_run() const { return gif_async ? gif_run : vu1.programs; }
 };
 
 // Replay a capture (gs_capture.cpp); writes replay_NNN.png per VBlank into out_dir.

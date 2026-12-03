@@ -383,6 +383,26 @@ void exec_mmi(Emu& e, Ins i, uint32_t pc) {
     }
 }
 
+// The PS2's FPU has no infinities or NaNs: an all-ones exponent is just a very large
+// number. x86 would turn such an operand (an integer read as a float, say) into a NaN
+// that fails every comparison and spreads, so arithmetic, compares and conversions take
+// it as the largest float of the same sign. Moves, loads and stores keep the bits.
+// (Results need no clamp: rounding toward zero, finite operands never overflow to Inf.)
+// MGO_FPU_IEEE=1: x86's rules, as before.
+bool fpu_ieee() {
+    static const bool on = std::getenv("MGO_FPU_IEEE") != nullptr;
+    return on;
+}
+inline float fpu_in(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7F800000u) == 0x7F800000u && !fpu_ieee()) {
+        u = (u & 0x80000000u) | 0x7F7FFFFFu;
+        std::memcpy(&f, &u, 4);
+    }
+    return f;
+}
+
 void exec_cop1(Emu& e, Ins i, uint32_t pc) {
     Cpu& c = e.cpu;
     uint32_t fmt = i.rs(), ft = i.rt(), fs = i.rd(), fd = i.sa();
@@ -401,17 +421,21 @@ void exec_cop1(Emu& e, Ins i, uint32_t pc) {
             return;
         }
         case 0x10: {  // S format
-            float a = c.fpr[fs], b = c.fpr[ft];
+            const uint32_t raw = bits(c.fpr[fs]);   // (ABS / MOV / NEG: the bits)
+            const float a = fpu_in(c.fpr[fs]), b = fpu_in(c.fpr[ft]);
             switch (i.fn()) {
                 case 0x00: c.fpr[fd] = a + b; return;
                 case 0x01: c.fpr[fd] = a - b; return;
                 case 0x02: c.fpr[fd] = a * b; return;
                 case 0x03: c.fpr[fd] = b != 0.0f ? a / b : (std::signbit(a) != std::signbit(b) ? -3.4028235e38f : 3.4028235e38f); return;
                 case 0x04: c.fpr[fd] = std::sqrt(std::fabs(b)); return;   // SQRT.S fd = sqrt(ft)
-                case 0x05: c.fpr[fd] = std::fabs(a); return;
-                case 0x06: c.fpr[fd] = a; return;
-                case 0x07: c.fpr[fd] = -a; return;
-                case 0x16: c.fpr[fd] = a / std::sqrt(std::fabs(b)); return;   // RSQRT.S
+                case 0x05: c.fpr[fd] = flt(raw & 0x7FFFFFFFu); return;
+                case 0x06: c.fpr[fd] = flt(raw); return;
+                case 0x07: c.fpr[fd] = flt(raw ^ 0x80000000u); return;
+                case 0x16:   // RSQRT.S (by zero: the largest float, as DIV.S)
+                    c.fpr[fd] = b != 0.0f || fpu_ieee() ? a / std::sqrt(std::fabs(b))
+                                                        : (std::signbit(a) != std::signbit(b) ? -3.4028235e38f : 3.4028235e38f);
+                    return;
                 case 0x18: c.acc = a + b; return;                          // ADDA.S
                 case 0x19: c.acc = a - b; return;                          // SUBA.S
                 case 0x1A: c.acc = a * b; return;                          // MULA.S
@@ -724,6 +748,8 @@ struct alignas(64) Block {
     uint32_t hits = 0;      // runs since built (compiled once hot)
     void* fn = nullptr;     // compiled code (x86), or none yet
     uint64_t gen = 0;       // code buffer generation fn belongs to
+    void* chain = nullptr;  // compiled code's checked entry for a block that jumps here directly (fn's generation)
+    uint32_t chain_id = 0;  // which compilation `chain` checks for (0: none; a rebuilt block's old code stops matching)
     std::vector<Op> ops;
     bool ends_in_branch = false;
     std::vector<uint32_t> words;
@@ -875,7 +901,7 @@ struct BlockCache {
     // so stopping at the budget doesn't start a new block at every resume point.
     struct Cover { uint32_t pc = 1; uint32_t k = 0; Block* b = nullptr; };
     std::vector<Cover> cover = std::vector<Cover>(1u << 16);
-    uint64_t built = 0, rebuilt = 0, compiled = 0, resets = 0, runs = 0, run_ops = 0, cover_hits = 0, misses = 0;
+    uint64_t built = 0, rebuilt = 0, compiled = 0, resets = 0, runs = 0, run_ops = 0, cover_hits = 0, misses = 0, links = 0;
 };
 BlockCache g_blocks;
 
@@ -886,6 +912,8 @@ void build(Emu& e, Block& b, uint32_t pc, const uint8_t* page) {
     b.ops.clear();
     b.ends_in_branch = false;
     b.fn = nullptr;
+    b.chain = nullptr;
+    b.chain_id = 0;
     b.hits = 0;
     b.seen = 0;
     const uint32_t page_end = (pc & ~0xFFFu) + 0x1000;
@@ -1039,16 +1067,17 @@ Block* block_at(Emu& e, Memory& m, uint32_t pc, uint32_t& k0) {
 
 // An OP_FPU operation (exec_cop1's S format).
 inline void fpu_op(Cpu& c, const Op& o) {
-    const float a = c.fpr[o.s], b = c.fpr[o.t];
+    const float ra = c.fpr[o.s], a = fpu_in(ra), b = fpu_in(c.fpr[o.t]);   // (ra: moves keep the bits)
     float& fd = c.fpr[o.d];
+    auto raw = [&](uint32_t keep, uint32_t flip) { uint32_t u; std::memcpy(&u, &ra, 4); u = (u & keep) ^ flip; std::memcpy(&fd, &u, 4); };
     auto setc = [&](bool v) { c.fcr31 = v ? (c.fcr31 | 0x00800000u) : (c.fcr31 & ~0x00800000u); };
     switch (o.imm) {
         case 0x00: fd = a + b; break;
         case 0x01: fd = a - b; break;
         case 0x02: fd = a * b; break;
-        case 0x05: fd = std::fabs(a); break;
-        case 0x06: fd = a; break;
-        case 0x07: fd = -a; break;
+        case 0x05: raw(0x7FFFFFFFu, 0); break;
+        case 0x06: raw(~0u, 0); break;
+        case 0x07: raw(~0u, 0x80000000u); break;
         case 0x18: c.acc = a + b; break;
         case 0x19: c.acc = a - b; break;
         case 0x1A: c.acc = a * b; break;
@@ -1272,6 +1301,20 @@ uint8_t* g_ram = nullptr;   // EE RAM (inline loads / stores of plain RAM addres
 uint8_t* g_spr = nullptr;   // scratchpad (inline loads / stores at 0x70000000-0x70003FEF)
 float* g_vf = nullptr;      // VU0 vf registers (LQC2 / SQC2)
 Vu0* g_vu0 = nullptr;       // VU0 (macro arithmetic called from compiled code)
+// Block linking: a compiled block whose next pc is known (fall-through, direct branch)
+// ends with `jmp [slot]`. A slot starts out pointing at a stub that leaves the slot's
+// address in g_link_slot and returns to ee_run, which then points it at the next block's
+// chain entry if that's the compiled block it runs next. The chain entry repeats ee_run's
+// checks between blocks (interrupt epoch, halt, code page version, budget) and returns to
+// ee_run through the same stub path when one fails. MGO_EE_LINK=0 turns it off.
+void** g_link_slot = nullptr;
+const uint64_t* g_epoch_addr = nullptr;   // &e.dev->irq_epoch
+const bool* g_halted_addr = nullptr;      // &e.halted
+uint32_t g_chain_ids = 0;
+bool use_link() {
+    static const bool on = [] { const char* v = std::getenv("MGO_EE_LINK"); return !(v && v[0] == '0'); }();
+    return on;
+}
 
 template <int K>
 int mem_helper(Emu* ep, Cpu* cp, const Block* bp, uint32_t k) {
@@ -1401,6 +1444,118 @@ bool use_jit() {
     return on;
 }
 
+// Operand limits for COP1 (fpu_in in generated code).
+struct alignas(16) FpuConsts { uint32_t pos[4], neg[4]; };
+const FpuConsts g_fpuk = {{0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu}, {0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu, 0xFF7FFFFFu}};
+
+// VU0 macro arithmetic generated inline (exactly arith<> + fmac_flags in vu0.cpp: the
+// same SSE operations in the same order under the same MXCSR). MGO_EE_VU0_INLINE=0 calls
+// the C++ functions instead.
+struct alignas(16) Vu0Consts {
+    uint32_t exp[4], sign[4], fmaxb[4], abs[4];
+    float fmin[4];
+    uint32_t mask[16][4];     // dest field -> lane mask (x = lane 0 = dest bit 3)
+    uint8_t rev8[256];        // lane bits (low nibble) | lane bits << 4 -> the same in MAC order (x = bit 3)
+    uint8_t st8[256];         // (any lane in the low nibble) | (any in the high nibble) << 1
+};
+const Vu0Consts g_vu0k = [] {
+    static const uint8_t REV4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    Vu0Consts c{};
+    for (int k = 0; k < 4; k++) {
+        c.exp[k] = 0x7F800000u; c.sign[k] = 0x80000000u; c.fmaxb[k] = 0x7F7FFFFFu; c.abs[k] = 0x7FFFFFFFu;
+        c.fmin[k] = 1.17549435e-38f;
+    }
+    for (int d = 0; d < 16; d++)
+        for (int k = 0; k < 4; k++) c.mask[d][k] = (d & (8 >> k)) ? 0xFFFFFFFFu : 0;
+    for (int i = 0; i < 256; i++) {
+        c.rev8[i] = (uint8_t)(REV4[i & 15] | REV4[i >> 4] << 4);
+        c.st8[i] = (uint8_t)(((i & 15) ? 1 : 0) | ((i >> 4) ? 2 : 0));
+    }
+    return c;
+}();
+
+bool vu0_inline() {
+    static const bool on = [] { const char* v = std::getenv("MGO_EE_VU0_INLINE"); return !(v && v[0] == '0'); }();
+    return on;
+}
+
+// Uses RAX, RCX, RDX, R8-R11 and XMM0-XMM5 (all volatile in the Windows x64 ABI, as
+// for the call it replaces). False: not a plain arithmetic word.
+bool emit_vu0_arith(x64::Asm& as, uint32_t w) {
+    using namespace x64;
+    Cop2Shape sh;
+    if (!vu0_inline() || !cop2_arith_shape(w, sh)) return false;
+    const uint32_t dest = (w >> 21) & 15, ft = (w >> 16) & 31, fs = (w >> 11) & 31, fd = (w >> 6) & 31;
+    const int32_t VF = (int32_t)offsetof(Vu0, vf), ACC = (int32_t)offsetof(Vu0, acc), Q = (int32_t)offsetof(Vu0, q),
+                  I = (int32_t)offsetof(Vu0, i), STATUS = (int32_t)offsetof(Vu0, status), MAC = (int32_t)offsetof(Vu0, mac);
+    const int32_t K_EXP = (int32_t)offsetof(Vu0Consts, exp), K_SIGN = (int32_t)offsetof(Vu0Consts, sign),
+                  K_FMAXB = (int32_t)offsetof(Vu0Consts, fmaxb), K_ABS = (int32_t)offsetof(Vu0Consts, abs),
+                  K_FMIN = (int32_t)offsetof(Vu0Consts, fmin), K_MASK = (int32_t)offsetof(Vu0Consts, mask) + (int32_t)dest * 16,
+                  K_REV8 = (int32_t)offsetof(Vu0Consts, rev8), K_ST8 = (int32_t)offsetof(Vu0Consts, st8);
+    as.movri64(R8, (uint64_t)g_vu0);
+    as.movri64(R9, (uint64_t)&g_vu0k);
+    as.movups(0, at(R8, VF + (int32_t)fs * 16));                        // a = fs
+    switch (sh.src) {                                                   // b
+        case 0: as.movups(1, at(R8, VF + (int32_t)ft * 16)); break;
+        case 1: as.movss(1, at(R8, VF + (int32_t)ft * 16 + (int32_t)(w & 3) * 4)); as.shufps(1, 1, 0); break;
+        case 2: as.movss(1, at(R8, Q)); as.shufps(1, 1, 0); break;
+        default: as.movss(1, at(R8, I)); as.shufps(1, 1, 0); break;
+    }
+    switch (sh.fn) {
+        case 0: as.ps(0x58, 0, 1); break;                               // a + b
+        case 1: as.ps(0x5C, 0, 1); break;                               // a - b
+        case 2: as.ps(0x59, 0, 1); as.movups(2, at(R8, ACC)); as.ps(0x58, 2, 0); as.movaps(0, 2); break;   // acc + a * b
+        case 3: as.ps(0x59, 0, 1); as.movups(2, at(R8, ACC)); as.ps(0x5C, 2, 0); as.movaps(0, 2); break;   // acc - a * b
+        case 4: as.ps(0x59, 0, 1); break;                               // a * b
+        case 5: as.ps(0x5F, 0, 1); break;                               // maxps a, b
+        default: as.ps(0x5D, 0, 1); break;                              // minps a, b
+    }
+    if (sh.fn <= 4) {   // fmac_flags: xmm0 = x
+        as.ps(0x28, 5, at(R9, K_MASK));                                 // m
+        as.movaps(1, 0); as.ps(0x54, 1, at(R9, K_SIGN));                // sign
+        as.movaps(2, 0); as.ps(0x54, 2, at(R9, K_EXP));
+        as.pi(0x76, 2, at(R9, K_EXP)); as.ps(0x54, 2, 5);               // over = exponent all ones, dest lanes
+        as.movaps(3, 0); as.ps(0x54, 3, at(R9, K_ABS));
+        as.ps(0x28, 4, at(R9, K_FMIN)); as.cmpps(3, 4, 1);              // |x| < FLT_MIN
+        as.pi(0xEF, 4, 4); as.cmpps(4, 0, 4);                           // x != 0
+        as.ps(0x54, 4, 3); as.ps(0x54, 4, 5);                           // under, dest lanes
+        as.movmskps(RDX, 4);                                            // um
+        as.movmskps(RCX, 2);                                            // om
+        as.movaps(3, 1); as.ps(0x56, 3, at(R9, K_FMAXB)); as.ps(0x54, 3, 2);   // over ? sign | FLT_MAX bits
+        as.ps(0x55, 2, 0); as.ps(0x56, 2, 3);                           // y = over ? .. : x
+        as.ps(0x54, 1, 4); as.ps(0x55, 4, 2); as.ps(0x56, 4, 1);        // y = under ? sign : y
+        as.movaps(0, 4);
+        as.pi(0xEF, 3, 3); as.cmpps(3, 0, 0); as.ps(0x54, 3, 5);        // zero lanes (dest)
+        as.movmskps(RAX, 3);                                            // zm
+        as.movaps(1, 0); as.ps(0x54, 1, 5); as.ps(0x55, 3, 1);          // sign of non-zero dest lanes
+        as.movmskps(R10, 3);                                            // sm
+        as.shl(R10, 4); as.alu(0x09, RAX, R10);                         // zm | sm << 4
+        as.shl(RCX, 4); as.alu(0x09, RDX, RCX);                         // um | om << 4
+        as.movzx8(R10, at(R9, RAX, K_REV8));
+        as.movzx8(R11, at(R9, RDX, K_REV8));
+        as.shl(R11, 8); as.alu(0x09, R10, R11);
+        as.mov(at(R8, MAC), R10);                                       // MAC
+        as.movzx8(RAX, at(R9, RAX, K_ST8));
+        as.movzx8(RDX, at(R9, RDX, K_ST8));
+        as.shl(RDX, 2); as.alu(0x09, RAX, RDX);                         // Z S U O
+        as.movrr(RCX, RAX); as.shl(RCX, 6); as.alu(0x09, RAX, RCX);     // and their sticky copies
+        as.mov(RCX, at(R8, STATUS)); as.alui(4, RCX, ~0xFu); as.alu(0x09, RCX, RAX);
+        as.mov(at(R8, STATUS), RCX);
+    }
+    if (sh.acc || fd != 0) {   // dest lanes of fd / ACC (vf0 is never written)
+        const int32_t dst = sh.acc ? ACC : VF + (int32_t)fd * 16;
+        if (dest == 15) {
+            as.movups(at(R8, dst), 0);
+        } else if (dest) {
+            as.ps(0x28, 5, at(R9, K_MASK));
+            as.movups(3, at(R8, dst));
+            as.ps(0x54, 0, 5); as.ps(0x55, 5, 3); as.ps(0x56, 0, 5);
+            as.movups(at(R8, dst), 0);
+        }
+    }
+    return true;
+}
+
 // x86 for block b; nullptr when out of code space (the caller resets and retries)
 // or without executable memory.
 void* compile(Block& b) {
@@ -1423,7 +1578,19 @@ void* compile(Block& b) {
     const int32_t FPRS = (int32_t)offsetof(Cpu, fpr), ACC = (int32_t)offsetof(Cpu, acc), FCR = (int32_t)offsetof(Cpu, fcr31);
     auto F = [&](int r) { return at(RBX, FPRS + r * 4); };
     auto ss = [&](uint8_t op, int x, Mem a) { as.m(0xF3, false, {0x0F, op}, x, a); };   // movss / addss / ... xmm, m32
-    auto ss_ucomi = [&](Mem a, Mem b2) { ss(0x10, 0, a); as.m(0, false, {0x0F, 0x2E}, 0, b2); };   // ucomiss xmm0(a), b
+    // xmm = an FPU operand as fpu_in gives it: movss, then signed min with +FLT_MAX's bits and
+    // unsigned min with -FLT_MAX's (SSE4.1: both leave every ordinary float alone). fk loads
+    // their address (r8) once per operation.
+    const bool ieee = fpu_ieee();
+    auto fk = [&] { if (!ieee) as.movri64(R8, (uint64_t)&g_fpuk); };
+    auto lf = [&](int x, Mem a) {
+        ss(0x10, x, a);
+        if (ieee) return;
+        as.m(0x66, false, {0x0F, 0x38, 0x39}, x, at(R8, 0));    // pminsd
+        as.m(0x66, false, {0x0F, 0x38, 0x3B}, x, at(R8, 16));   // pminud
+    };
+    auto sr = [&](uint8_t op, int dx, int sx) { as.r(0xF3, false, {0x0F, op}, dx, sx); };   // addss / ... xmm, xmm
+    auto ss_ucomi = [&](Mem a, Mem b2) { fk(); lf(0, a); lf(1, b2); as.r(0, false, {0x0F, 0x2E}, 0, 1); };   // ucomiss a, b
     auto set_pc_imm = [&](uint32_t v) { as.movi(at(RBX, PC), v); };
 
     // Prologue: 8 pushes + return address = 72 bytes; 40 (32 of shadow space) keep rsp aligned.
@@ -1607,7 +1774,7 @@ void* compile(Block& b) {
                 switch (o.imm) {
                     case 0x00: case 0x01: case 0x02: case 0x28: case 0x29: {
                         const uint8_t op = o.imm == 0 ? 0x58 : o.imm == 1 ? 0x5C : o.imm == 2 ? 0x59 : o.imm == 0x28 ? 0x5F : 0x5D;
-                        ss(0x10, 0, F(s)); ss(op, 0, F(t)); ss(0x11, 0, F(d));
+                        fk(); lf(0, F(s)); lf(1, F(t)); sr(op, 0, 1); ss(0x11, 0, F(d));
                         break;
                     }
                     case 0x05: as.mov(RAX, F(s)); as.alui(4, RAX, 0x7FFFFFFFu); as.mov(F(d), RAX); break;
@@ -1615,11 +1782,11 @@ void* compile(Block& b) {
                     case 0x07: as.mov(RAX, F(s)); as.alui(6, RAX, 0x80000000u); as.mov(F(d), RAX); break;
                     case 0x18: case 0x19: case 0x1A: {
                         const uint8_t op = o.imm == 0x18 ? 0x58 : o.imm == 0x19 ? 0x5C : 0x59;
-                        ss(0x10, 0, F(s)); ss(op, 0, F(t)); ss(0x11, 0, at(RBX, ACC));
+                        fk(); lf(0, F(s)); lf(1, F(t)); sr(op, 0, 1); ss(0x11, 0, at(RBX, ACC));
                         break;
                     }
                     case 0x1C: case 0x1D: case 0x1E: case 0x1F: {   // acc +/- a * b
-                        ss(0x10, 1, F(s)); ss(0x59, 1, F(t));
+                        fk(); lf(1, F(s)); lf(0, F(t)); sr(0x59, 1, 0);
                         ss(0x10, 0, at(RBX, ACC));
                         as.r(0xF3, false, {0x0F, (uint8_t)((o.imm & 1) ? 0x5C : 0x58)}, 0, 1);
                         ss(0x11, 0, o.imm >= 0x1E ? at(RBX, ACC) : F(d));
@@ -1694,6 +1861,7 @@ void* compile(Block& b) {
                         as.mov64(RCX, G(rt2)); as.mov64(at(R8, 0), RCX);
                         as.mov64(RCX, at(RBX, GPR + rt2 * 16 + 8)); as.mov64(at(R8, 8), RCX);
                     }
+                } else if (emit_vu0_arith(as, w)) {
                 } else if (Cop2Arith fn = cop2_arith_fn(w)) {   // (callee-saved registers hold the block's state)
                     as.movri64(RCX, (uint64_t)g_vu0);
                     as.movri(RDX, w);
@@ -1712,15 +1880,38 @@ void* compile(Block& b) {
         }
     }
     // End of the block: pc after the last operation (the branch target after a taken branch's slot).
-    if (b.ends_in_branch) {
+    const bool link = use_link() && g_watch.on && g_epoch_addr && b.phys < RAM_SIZE;
+    struct Slot { uint8_t* lea; uint8_t* jmp; };
+    std::vector<Slot> slots;
+    auto exit_to = [&](uint32_t next) {   // pc = next; lea r11, [rip + slot]; jmp [rip + slot]
+        set_pc_imm(next);
+        as.b(0x4C); as.b(0x8D); as.b(0x1D); uint8_t* l = as.p; as.d(0);
+        as.b(0xFF); as.b(0x25); uint8_t* j = as.p; as.d(0);
+        slots.push_back({l, j});
+    };
+    const Op* br = b.ends_in_branch && n >= 2 ? &b.ops[n - 2] : nullptr;
+    const bool direct = br && (br->k == OP_BEQ || br->k == OP_BNE || br->k == OP_BLEZ || br->k == OP_BGTZ || br->k == OP_BLTZ ||
+                               br->k == OP_BGEZ || br->k == OP_J || br->k == OP_BC1);
+    if (link && (!b.ends_in_branch || direct)) {
+        if (b.ends_in_branch) {
+            as.alu64(0x85, R14, R14);
+            uint8_t* taken = as.jcc(C_NE);
+            exit_to(b.pc + n * 4);
+            as.bind(taken);
+            exit_to(br->imm);
+        } else {
+            exit_to(b.pc + n * 4);
+        }
+    } else if (b.ends_in_branch) {
         as.movri(RAX, b.pc + n * 4);
         as.alu64(0x85, R14, R14);
         as.cmov(C_NE, RAX, R15);
         as.mov(at(RBX, PC), RAX);
+        to_epilogue.push_back(as.jmp());
     } else {
         set_pc_imm(b.pc + n * 4);
+        to_epilogue.push_back(as.jmp());
     }
-    to_epilogue.push_back(as.jmp());
     // Stubs.
     for (const Fix& f : budget_fix) {
         as.bind(f.at);
@@ -1753,12 +1944,58 @@ void* compile(Block& b) {
     }
     // Epilogue.
     for (uint8_t* j : to_epilogue) as.bind(j);
+    uint8_t* const epilogue = as.p;
     as.mov64(at(RDI, 0), R12);
     as.alui64(0, RSP, 40);
     for (int r : {RBP, R15, R14, R13, R12, RDI, RSI, RBX}) as.pop(r);
     as.ret();
+    auto jmp_back = [&](uint8_t* to) { as.b(0xE9); as.d((uint32_t)(to - (as.p + 4))); };
+    void* chain = nullptr;
+    const uint32_t id = ++g_chain_ids ? g_chain_ids : ++g_chain_ids;   // (never 0)
+    if (link) {
+        // Unlinked exit (r11 = the slot it went through): ee_run may link it.
+        uint8_t* const unlinked = as.p;
+        as.movri64(RCX, (uint64_t)&g_link_slot);
+        as.mov64(at(RCX, 0), R11);
+        jmp_back(epilogue);
+        // Chain entry: entered from another block's slot, with its frame (rbx, rsi, rdi,
+        // r12 = steps, r13 = target, rbp) and pc = this block's; r11 = that slot.
+        chain = as.p;
+        std::vector<uint8_t*> fail;
+        const uint32_t page = b.phys >> 12;
+        as.movri64(RAX, (uint64_t)&g_ep); as.mov64(RAX, at(RAX, 0));
+        as.movri64(RCX, (uint64_t)g_epoch_addr); as.cmp64(RAX, at(RCX, 0));
+        fail.push_back(as.jcc(C_NE));                                    // interrupt epoch moved
+        as.movri64(RCX, (uint64_t)g_halted_addr); as.cmp8i(at(RCX, 0), 0);
+        fail.push_back(as.jcc(C_NE));                                    // halted
+        as.movri64(RCX, (uint64_t)&g_watch.state[page]); as.cmp8i(at(RCX, 0), 1);
+        fail.push_back(as.jcc(C_NE));                                    // page not protected
+        as.movri64(RCX, (uint64_t)&g_watch.ver[page]); as.mov(RAX, at(RCX, 0));
+        as.movri64(RCX, (uint64_t)&b.seen); as.m(0, false, {0x3B}, RAX, at(RCX, 0));
+        fail.push_back(as.jcc(C_NE));                                    // page written since the block was checked
+        as.movri64(RCX, (uint64_t)&b.chain_id); as.m(0, false, {0x81}, 7, at(RCX, 0)); as.d(id);
+        fail.push_back(as.jcc(C_NE));                                    // block rebuilt / recompiled since
+        as.lea64(RAX, at(R12, (int32_t)n)); as.alu64(0x39, RAX, R13);
+        fail.push_back(as.jcc(7));                                       // ja: steps + n > target (budget)
+        as.alu64(0x31, R14, R14);
+        as.alu64(0x31, R15, R15);
+        jmp_back((uint8_t*)b.entries[0]);
+        for (uint8_t* f : fail) as.bind(f);
+        jmp_back(unlinked);
+        while ((uintptr_t)as.p & 7) as.b(0xCC);
+        for (const Slot& sl : slots) {
+            uint8_t* at8 = as.p;
+            as.q((uint64_t)unlinked);
+            if (as.full) break;
+            const int32_t dl = (int32_t)(at8 - (sl.lea + 4)), dj = (int32_t)(at8 - (sl.jmp + 4));
+            std::memcpy(sl.lea, &dl, 4);
+            std::memcpy(sl.jmp, &dj, 4);
+        }
+    }
     if (as.full) return nullptr;
     g_code.used = (size_t)(as.p - g_code.base + 15) & ~(size_t)15;
+    b.chain = chain;
+    b.chain_id = id;
     return start;
 }
 }  // namespace
@@ -1835,6 +2072,8 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
     g_spr = m.spr;
     g_vf = &e.vu0.vf[0][0];
     g_vu0 = &e.vu0;
+    g_epoch_addr = e.dev ? &e.dev->irq_epoch : nullptr;
+    g_halted_addr = &e.halted;
     while (!e.halted && e.steps < target) {
         const uint64_t s0 = e.steps;
         const uint64_t ep = e.dev ? e.dev->irq_epoch : 0;
@@ -1845,6 +2084,8 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
         if (!e.dev || !e.iop || e.dev->irq_epoch != ep || !e.iop->to_ee.empty()) continue;
         uint32_t page = 0xFFFFFFFFu;
         const uint8_t* base = nullptr;
+        void** link = nullptr;         // the slot the last compiled block left through (unlinked)
+        uint64_t link_gen = 0;
         while (e.steps < target) {
             const uint32_t pc = c.pc;
             if (pc & 3) break;
@@ -1873,16 +2114,25 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
                     g_blocks.runs++;
                     g_blocks.run_ops += b->ops.size() - k0;
                     if (jit && b->fn && target - e.steps >= b->ops.size() - k0) {   // (else the block runner stops at the budget)
+                        if (link && k0 == 0 && b->chain && link_gen == g_code.generation) {   // the previous block goes straight here next time
+                            *link = b->chain;
+                            g_blocks.links++;
+                        }
                         g_ep = ep;
                         g_entry_k = k0;
+                        g_link_slot = nullptr;
                         ((BlockFn)b->fn)(&c, &e, &e.steps, target);
+                        link = g_link_slot;
+                        link_gen = g_code.generation;
                     } else {
+                        link = nullptr;
                         run_block(e, c, m, *b, k0, target, ep);
                     }
                     if (e.halted || e.dev->irq_epoch != ep) break;
                     continue;
                 }
             }
+            link = nullptr;
             uint32_t iw;
             std::memcpy(&iw, base + (pc & 0xFFF), 4);
             execute(e, c, m, pc, iw);
@@ -1917,11 +2167,12 @@ void ee_code_release() {
 
 void ee_block_report() {
     if (!g_blocks.built) return;
-    std::printf("  EE blocks: %llu built, %llu rebuilt, %llu compiled (%llu code resets, %.1f MB used), %llu runs, %.1f ops per block\n",
+    std::printf("  EE blocks: %llu built, %llu rebuilt, %llu compiled (%llu code resets, %.1f MB used), %llu runs from the dispatcher, %.1f ops per block\n",
                 (unsigned long long)g_blocks.built, (unsigned long long)g_blocks.rebuilt, (unsigned long long)g_blocks.compiled,
                 (unsigned long long)g_blocks.resets, g_code.used / 1048576.0, (unsigned long long)g_blocks.runs,
                 g_blocks.runs ? (double)g_blocks.run_ops / (double)g_blocks.runs : 0.0);
-    std::printf("  EE block lookups: %llu mid-block entries, %llu table misses\n", (unsigned long long)g_blocks.cover_hits, (unsigned long long)g_blocks.misses);
+    std::printf("  EE block lookups: %llu mid-block entries, %llu table misses; %llu exits linked to the next block\n",
+                (unsigned long long)g_blocks.cover_hits, (unsigned long long)g_blocks.misses, (unsigned long long)g_blocks.links);
     if (g_watch.on)
         std::printf("  EE code pages: %llu protected, %llu writes caught, %llu left writable (code next to data)\n",
                     (unsigned long long)g_watch.protects, (unsigned long long)g_watch.total_faults, (unsigned long long)g_watch.hot);

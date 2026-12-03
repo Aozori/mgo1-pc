@@ -242,8 +242,7 @@ void Vu1::jit_land(Vu1* u, Slot* s) { u->apply_slot(*s); }
 
 void Vu1::xgkick(uint32_t addr) {
     kicks++;
-    gs.path[0] = GifPath{};
-    gs.gif_kick(data_mem, addr, data_qw_mask);
+    gs.gif_kick(data_mem, addr, data_qw_mask);   // (a kick starts PATH1 afresh)
 }
 
 void Vu1::settle(bool all) {
@@ -507,8 +506,8 @@ bool Vu1::exec_lower(uint32_t w, uint32_t pc_now, bool& branch, uint32_t& target
         case 0x42: r = bitsf(0x3F800000u | (fbits(vf[fsr][fsf]) & 0x7FFFFF)); return true;                       // RINIT
         case 0x43: r = bitsf(0x3F800000u | ((fbits(r) ^ fbits(vf[fsr][fsf])) & 0x7FFFFF)); return true;          // RXOR
         case 0x64: { float a[4] = {p, p, p, p}; wvf(ftr, a); return true; }                                      // MFP
-        case 0x68: setvi(it, is_vu0 ? 0 : gs.vif_top); return true;                                             // XTOP (VU1 only)
-        case 0x69: setvi(it, is_vu0 ? gs.vif0.itop : gs.vif_itop); return true;                                 // XITOP: this unit's VIF
+        case 0x68: setvi(it, is_vu0 ? 0 : gs.vu1_top); return true;                                              // XTOP (VU1 only)
+        case 0x69: setvi(it, is_vu0 ? gs.vif0.itop : gs.vu1_itop); return true;                                 // XITOP: this unit's VIF
         case 0x6C: if (!is_vu0) xgkick(vi[is]); return true;                                                                 // XGKICK
         case 0x70: case 0x71: case 0x72: case 0x73: {   // ESADD / ERSADD / ELENG / ERLENG
             const float* s = vf[fsr];

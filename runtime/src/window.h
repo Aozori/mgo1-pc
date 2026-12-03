@@ -23,6 +23,20 @@ class Window {
 public:
     Window();
     ~Window();
+    // Set before open().
+    struct Options {
+        // Public builds (the launcher, --public): no debug / development hotkeys (F5 savestate,
+        // F9 overlay, F10 capture, F11 report, F12 screenshot, Tab fast-forward, F2 typing
+        // mode), and the keyboard is only the game's USB keyboard (chat and its F1-F12
+        // shortcuts), as on the PS2, or nothing when `keyboard` is off.
+        bool public_mode = false;
+        bool keyboard = true;      // the game's USB keyboard (public: always typing; else F2 toggles)
+        bool fullscreen = false;   // borderless fullscreen (Alt+Enter toggles)
+        int monitor = -1;          // which monitor (EnumDisplayMonitors order), -1: the primary
+        bool rumble = true;        // controller vibration
+        std::string title;         // window title (public mode keeps it; development adds the speed)
+    };
+    void set_options(const Options& o);
     bool open(const std::string& title, int client_w, int client_h);
     // Once per VBlank: pump messages, present the frame (at most ~60 times per
     // real second), then wait so emulation doesn't run ahead of real time.
@@ -32,7 +46,9 @@ public:
     PadInput input() const;
     // The game's vibration for controller port 1 (small motor on / off, large 0-255).
     void set_rumble(bool small, uint8_t large);
-    // USB keyboard reports typed since the last call (typing mode, F2), appended to out.
+    // USB keyboard reports typed since the last call (typing mode: F2, or always in public mode),
+    // appended to out. While typing, F1-F12 go to the game (its chat shortcuts) and the
+    // development hotkeys move to Ctrl+F-key.
     void take_keyboard(std::vector<KbReport>& out);
     // Optional: show frames another way (the Vulkan renderer presents from the GPU);
     // when it returns false the frame is drawn from `frame` as before.
@@ -51,6 +67,7 @@ public:
     using StatsSource = std::function<Stats()>;
     void set_stats_source(StatsSource s);
     void set_overlay(bool on);
+    void set_overlay_mode(int mode);   // which lines: 1 FPS, 2 ping, 3 both (0: off)
     bool screenshot_requested();   // F12 pressed since the last call
     bool report_requested();       // F11 pressed since the last call (thread report)
     bool capture_requested();      // F10 pressed since the last call (graphics capture)

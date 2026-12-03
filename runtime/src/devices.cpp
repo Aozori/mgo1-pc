@@ -40,7 +40,18 @@ void Devices::dma_move(int ch, uint32_t addr, uint32_t qwc) {
     DmaChannel& c = dma[ch];
     c.qwords += qwc;
     if (emu.gs && (c.chcr & 1) && (ch == CH_VIF0 || ch == CH_VIF1 || ch == CH_GIF)) {   // to the peripheral (DIR = from memory)
-        if (ch == CH_GIF) {
+        if (ch == CH_GIF && emu.gs->gif_async && !emu.gs->cap) {   // (contiguous runs, as for the VIFs below)
+            for (uint32_t i = 0; i < qwc;) {
+                const uint32_t a = addr + i * 16;
+                uint8_t* q;
+                qword_ptr(a, q);
+                const uint32_t room = (a & 0x80000000u) ? (SPR_SIZE - (a & (SPR_SIZE - 16))) / 16
+                                                        : (RAM_SIZE - ((a & 0x1FFFFFF0u) & (RAM_SIZE - 1))) / 16;
+                const uint32_t n = std::min(qwc - i, room);
+                emu.gs->gif_put(2, q, n);
+                i += n;
+            }
+        } else if (ch == CH_GIF) {
             for (uint32_t i = 0; i < qwc; i++) {
                 uint8_t* q;
                 qword_ptr(addr + i * 16, q);

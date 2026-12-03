@@ -13,6 +13,20 @@
 //   --widescreen-hud 16:9 with the 2D HUD and menus kept 4:3 in the middle, not stretched (MGO_WIDESCREEN=2 too)
 //   --overlay        start the window with the FPS / ping overlay on (F9 toggles it; also MGO_OVERLAY=1)
 //                    (no step limit unless --max-steps is given; closing the window ends the run)
+//   --overlay-mode M FPS / ping overlay lines: fps, ping, both or off
+//   --public         public build (the launcher): no development hotkeys, the keyboard only as
+//                    the game's USB keyboard, a crash report if the emulator stops on an error
+//   --keyboard on|off  the game's USB keyboard (chat) in the window (default on)
+//   --renderer R     vulkan (default with the window; software if Vulkan isn't available) or software
+//   --scale N        render at N times the PS2's resolution (1-4, Vulkan; as MGO_SCALE)
+//   --fullscreen     borderless fullscreen (Alt+Enter toggles)   --monitor N  which monitor (0 = first)
+//   --no-rumble      no controller vibration
+//   --log FILE       console output to FILE (crash reports include its end)
+//   --crash-dir DIR  where crash reports go (default: the current folder)
+//   --title TEXT     the window's title
+// Launcher helpers (instead of an image):
+//   mgo1-run --verify-disc ISO            check the disc image against the manifest (progress lines)
+//   mgo1-run --build-game ISO OUT.bin     unpack the game's executable from the disc image
 //   --trace          print every executed pc
 //   --trace-hw       print hardware register accesses
 //   --quiet          don't print syscalls as they happen (network calls are still logged)
@@ -48,13 +62,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <io.h>
 #include <xmmintrin.h>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "crash.h"
 #include "devices.h"
+#include "disc.h"
+#include "iso.h"
 #include "gs.h"
 #include "vu_jit.h"
 #include "gs_gpu.h"
@@ -70,7 +88,61 @@ void dev_local_install(Emu& e, Hle& h);
 #include "iop.h"
 #include "kernel.h"
 
+#ifndef MGO_VERSION
+#define MGO_VERSION "dev"
+#endif
+
+namespace {
+// --verify-disc / --build-game: the launcher reads these lines from the output.
+//   progress DONE TOTAL / file PATH ok|missing|size|hash / result ok / result fail MESSAGE
+int disc_tool(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::string mode = argv[1];
+    if (argc < 3 || (mode == "--build-game" && argc < 4)) { std::printf("result fail missing arguments\n"); return 1; }
+    Iso iso;
+    std::string err;
+    if (!iso.open(argv[2])) { std::printf("result fail cannot open the disc image (not an ISO 9660 image?)\n"); return 1; }
+    if (!disc_identify(iso, err)) { std::printf("result fail %s\n", err.c_str()); return 1; }
+    if (mode == "--verify-disc") {
+        std::vector<DiscCheck> checks;
+        int last = -1;
+        bool ok = disc_verify(iso, checks, [&](uint64_t done, uint64_t total) {
+            int pct = total ? (int)(done * 1000 / total) : 1000;
+            if (pct != last) { last = pct; std::printf("progress %llu %llu\n", (unsigned long long)done, (unsigned long long)total); }
+        });
+        int bad = 0;
+        for (const DiscCheck& c : checks) {
+            const char* st = c.hash_ok ? "ok" : !c.found ? "missing" : !c.size_ok ? "size" : "hash";
+            if (!c.hash_ok) bad++;
+            std::printf("file %s %s\n", c.path.c_str(), st);
+        }
+        if (ok) std::printf("result ok all %zu files match\n", checks.size());
+        else std::printf("result fail %d of %zu files don't match the original disc\n", bad, checks.size());
+        return ok ? 0 : 1;
+    }
+    std::vector<uint8_t> img;
+    if (!disc_build_exe(iso, img, err)) { std::printf("result fail %s\n", err.c_str()); return 1; }
+    std::error_code ec;
+    std::filesystem::path out = argv[3];
+    if (out.has_parent_path()) std::filesystem::create_directories(out.parent_path(), ec);
+    std::string tmp = out.string() + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f || std::fwrite(img.data(), 1, img.size(), f) != img.size()) {
+        if (f) std::fclose(f);
+        std::printf("result fail cannot write %s\n", out.string().c_str());
+        return 1;
+    }
+    std::fclose(f);
+    std::filesystem::rename(tmp, out, ec);
+    if (ec) { std::printf("result fail cannot write %s\n", out.string().c_str()); return 1; }
+    std::printf("result ok %zu bytes\n", img.size());
+    return 0;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && (std::string(argv[1]) == "--verify-disc" || std::string(argv[1]) == "--build-game")) return disc_tool(argc, argv);
+    if (argc >= 2 && std::string(argv[1]) == "--version") { std::printf("mgo1-run %s\n", MGO_VERSION); return 0; }
     // PS2 float behaviour on the emulation thread (the EE FPU, VU0 and VU1 all run here;
     // the drawing threads keep their own state):
     // - Rounding toward zero (MXCSR RC = 11), as the EE FPU and the VUs do. Games rely on
@@ -111,6 +183,9 @@ int main(int argc, char** argv) {
     bool widescreen = false;   // --widescreen
     bool widescreen_hud = false;   // --widescreen-hud
     bool max_steps_given = false, use_window = false, no_sound = false, overlay = false, resolve_given = false;
+    int overlay_mode = -1;      // --overlay-mode (-1: --overlay / F9 decide)
+    Window::Options wopt;       // --public, --keyboard, --fullscreen, --monitor, --no-rumble, --title
+    std::string renderer, scale_arg, log_path, crash_dir;
     std::string server_mode;   // --server / MGO_SERVER: local | live
     uint64_t capture_at = 0;     // --capture-at VBLANK: start a graphics capture there (headless)
     uint64_t save_state_at = 0;  // --save-state-at VBLANK PATH
@@ -142,6 +217,21 @@ int main(int argc, char** argv) {
         else if (a == "--widescreen") widescreen = true;
         else if (a == "--widescreen-hud") widescreen = widescreen_hud = true;
         else if (a == "--overlay") overlay = true;
+        else if (a == "--overlay-mode" && i + 1 < argc) {
+            std::string m = argv[++i];
+            overlay_mode = m == "fps" ? 1 : m == "ping" ? 2 : m == "both" ? 3 : m == "off" ? 0 : -2;
+            if (overlay_mode == -2) { std::fprintf(stderr, "--overlay-mode: fps, ping, both or off\n"); return 1; }
+        }
+        else if (a == "--public") wopt.public_mode = true;
+        else if (a == "--keyboard" && i + 1 < argc) wopt.keyboard = std::string(argv[++i]) != "off";
+        else if (a == "--renderer" && i + 1 < argc) renderer = argv[++i];
+        else if (a == "--scale" && i + 1 < argc) scale_arg = argv[++i];
+        else if (a == "--fullscreen") wopt.fullscreen = true;
+        else if (a == "--monitor" && i + 1 < argc) wopt.monitor = std::atoi(argv[++i]);
+        else if (a == "--no-rumble") wopt.rumble = false;
+        else if (a == "--title" && i + 1 < argc) wopt.title = argv[++i];
+        else if (a == "--log" && i + 1 < argc) log_path = argv[++i];
+        else if (a == "--crash-dir" && i + 1 < argc) crash_dir = argv[++i];
         else if (a == "--load-state" && i + 1 < argc) load_state_path = argv[++i];
         else if (a == "--save-state-at" && i + 2 < argc) { save_state_at = std::strtoull(argv[++i], nullptr, 10); save_state_path = argv[++i]; }
         else if (a == "--capture-at" && i + 2 < argc) { capture_at = std::strtoull(argv[++i], nullptr, 10); capture_path = argv[++i]; }
@@ -203,6 +293,29 @@ int main(int argc, char** argv) {
         }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 1; }
     }
+    if (!log_path.empty()) {   // (the launcher: everything printed goes to the log file)
+        if (std::freopen(log_path.c_str(), "w", stdout)) {
+            std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
+            _dup2(_fileno(stdout), _fileno(stderr));
+        }
+    }
+    std::printf("mgo1-run %s\n", MGO_VERSION);
+    if (!std::getenv("MGO_ECOQOS")) no_power_throttling();   // (MGO_ECOQOS=1: leave it to Windows)
+    crash_install(crash_dir, log_path, [&emu] {
+        char b[256];
+        std::snprintf(b, sizeof b, "VBlank %llu, %llu instructions, EE pc 0x%08X ra 0x%08X%s%s",
+                      emu.dev ? (unsigned long long)emu.dev->vblanks : 0ull, (unsigned long long)emu.steps, emu.cpu.pc, emu.cpu.r32(31),
+                      emu.halted ? ", halted: " : "", emu.halted ? emu.halt_reason.c_str() : "");
+        return std::string(b);
+    });
+    if (const char* t = std::getenv("MGO_CRASH_TEST")) {   // (testing the crash reports: 1 = access violation, 2 = halt)
+        if (t[0] == '1') *(volatile int*)nullptr = 0;
+        if (t[0] == '2') emu.halt("crash report test");
+    }
+    // Renderer and scale (read by the GS when it starts).
+    if (renderer == "software") _putenv_s("MGO_GS_GPU", "0");
+    else if (!renderer.empty() && renderer != "vulkan") { std::fprintf(stderr, "--renderer: vulkan or software\n"); return 1; }
+    if (!scale_arg.empty()) _putenv_s("MGO_SCALE", scale_arg.c_str());
     // Which servers (--server / MGO_SERVER). The live revival service needs what its
     // PCSX2 cheat does: DNAS skipped and plain KMsg payloads (both already the default
     // here) and its web base; the game then downloads its config there, which names the
@@ -262,7 +375,7 @@ int main(int argc, char** argv) {
     if (widescreen_hud) Gs::hud_squeeze = 0.75f;   // (4:3 inside 16:9)
     {   // a USB keyboard for the game's chat: with the window (typing mode, F2) or a --type script
         const char* kb = std::getenv("MGO_USB_KEYBOARD");
-        iop.kb_attached = (use_window || !type_script.empty() || !key_script.empty()) && !(kb && kb[0] == '0');
+        iop.kb_attached = ((use_window && wopt.keyboard) || !type_script.empty() || !key_script.empty()) && !(kb && kb[0] == '0');
     }
     if (!shots_spec.empty()) {
         size_t colon = shots_spec.rfind(':');
@@ -317,6 +430,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<Window> window;
     if (use_window) {
         window.reset(new Window);
+        window->set_options(wopt);
         if (!window->open("mgo1-run", widescreen ? 1280 : 960, 720)) { std::fprintf(stderr, "cannot open the window\n"); return 1; }
         if (gs.gpu_mode == 1)
             window->set_gpu([&gs](void* hwnd, int slot) { return gs.snapshot_gpu(hwnd, slot); },
@@ -326,8 +440,9 @@ int main(int argc, char** argv) {
         window->set_stats_source([&gs] { return Window::Stats{gs.game_frames, net_ping_ms()}; });
         if (const char* v = std::getenv("MGO_OVERLAY")) overlay = overlay || (*v && *v != '0');
         window->set_overlay(overlay);
+        if (overlay_mode >= 0) window->set_overlay_mode(overlay_mode);
         if (!max_steps_given) max_steps = UINT64_MAX;   // run until the window is closed
-        std::printf("window: arrows = D-pad, I/J/K/L = triangle/square/cross/circle, Enter = START, Backspace = SELECT,\n"
+        if (!wopt.public_mode) std::printf("window: arrows = D-pad, I/J/K/L = triangle/square/cross/circle, Enter = START, Backspace = SELECT,\n"
                     "        Q/E = L1/R1, 1/3 = L2/R2, Z/C = L3/R3, hold Tab = fast, F9 = FPS / ping overlay, F12 = screenshot (disc/shots/)\n");
     }
     uint64_t window_vblank = 0, window_shots = 0, type_vblank = 0;
@@ -529,6 +644,11 @@ int main(int argc, char** argv) {
     if (gs.threaded) std::printf("  GS workers: %d, %llu barriers, %llu whole-primitive commands; waited %llu times for queue space, %llu at syncs, %llu for vertex / context entries\n",
                                  gs.gs_workers(), (unsigned long long)gs.barriers, (unsigned long long)gs.excl_cmds,
                                  (unsigned long long)gs.full_waits, (unsigned long long)gs.sync_waits, (unsigned long long)gs.ring_waits);
+    if (gs.gif_async) std::printf("  GIF thread: %llu entries queued; the emulation thread woke it %llu times, waited %llu times for room, %llu times for it to catch up\n",
+                                  (unsigned long long)gs.gif_entries, (unsigned long long)gs.gif_wakes, (unsigned long long)gs.gif_full_waits, (unsigned long long)gs.gif_drains);
+    if (gs.vu_async) std::printf("  VU1 thread: %llu actions queued; the emulation thread woke it %llu times, waited %llu times for room, %llu times for it to catch up; %llu SIGNAL / FINISH / LABEL in VU1 output%s\n",
+                                 (unsigned long long)gs.vq.entries, (unsigned long long)gs.vq.wakes, (unsigned long long)gs.vq.full_waits,
+                                 (unsigned long long)gs.vq.drains, (unsigned long long)gs.vu_path1_events, gs.vu_path1_events ? " (not timed exactly: MGO_VU1_THREAD=0)" : "");
     ee_block_report();
     if (iop.snd) { std::printf("  %s\n", snd_report(iop.snd).c_str()); snd_free(iop.snd); iop.snd = nullptr; }
     if (gs.fog_prims) std::printf("  fog (PRIM.FGE) on %llu primitives; FOGCOL %06llX\n",(unsigned long long)gs.fog_prims, (unsigned long long)(gs.reg[0x3D] & 0xFFFFFF));
@@ -560,12 +680,18 @@ int main(int argc, char** argv) {
     std::printf("\nVU0 micro: %llu programs (%llu instructions); VIF0: %llu MPG bytes, %llu unpacked qwords, %llu unknown commands",
                 (unsigned long long)gs.vu0_programs, (unsigned long long)gs.vu0_micro.instructions, (unsigned long long)gs.vif0_mpg_bytes,
                 (unsigned long long)gs.vif0_unpack_qwords, (unsigned long long)gs.vif0_errors);
-    std::printf("\nVU1: %llu microprograms, %llu instructions, %llu XGKICKs, %llu errors", (unsigned long long)gs.vu1.programs,
+    if (gs.vu0_micro.jit) {
+        VuJitStats js = vu_jit_stats(gs.vu0_micro.jit);
+        std::printf("\n  recompiler: %llu blocks compiled (%llu flushes, %llu reused), %llu block runs, %.1f%% of instructions compiled",
+                    (unsigned long long)js.blocks, (unsigned long long)js.flushes, (unsigned long long)js.reuses, (unsigned long long)js.runs,
+                    gs.vu0_micro.instructions ? 100.0 * (double)gs.vu0_micro.jit_pairs / (double)gs.vu0_micro.instructions : 0.0);
+    }
+    std::printf("\nVU1:%llu microprograms, %llu instructions, %llu XGKICKs, %llu errors", (unsigned long long)gs.vu1.programs,
                 (unsigned long long)gs.vu1.instructions, (unsigned long long)gs.vu1.kicks, (unsigned long long)gs.vu1.errors);
     if (gs.vu1.jit) {
         VuJitStats js = vu_jit_stats(gs.vu1.jit);
-        std::printf("\n  recompiler: %llu blocks compiled (%llu flushes), %llu block runs, %.1f%% of instructions compiled, %llu dead MAC results",
-                    (unsigned long long)js.blocks, (unsigned long long)js.flushes, (unsigned long long)js.runs,
+        std::printf("\n  recompiler: %llu blocks compiled (%llu flushes, %llu reused), %llu block runs, %.1f%% of instructions compiled, %llu dead MAC results",
+                    (unsigned long long)js.blocks, (unsigned long long)js.flushes, (unsigned long long)js.reuses, (unsigned long long)js.runs,
                     gs.vu1.instructions ? 100.0 * (double)gs.vu1.jit_pairs / (double)gs.vu1.instructions : 0.0,
                     (unsigned long long)js.dead_flags);
     }
@@ -624,5 +750,10 @@ int main(int argc, char** argv) {
         for (auto& [ra, n] : w.callers) std::printf(" %08X:%llu", ra, (unsigned long long)n);
         std::printf("\n");
     }
+    if (emu.halted && wopt.public_mode) {
+        std::string r = crash_report("the emulator stopped: " + emu.halt_reason);
+        if (!r.empty()) std::fprintf(stderr, "crash report: %s\n", r.c_str());
+    }
+    std::fflush(stdout);
     return emu.halted ? 2 : 0;
 }

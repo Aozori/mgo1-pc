@@ -45,7 +45,9 @@ uint8_t usbkb_vk(int vk) {
         case 0x25: return 0x50;   // Left
         case 0x28: return 0x51;   // Down
         case 0x26: return 0x52;   // Up
-        default: return 0;
+        default:
+            if (vk >= 0x70 && vk <= 0x7B) return (uint8_t)(0x3A + (vk - 0x70));   // F1-F12 (the game's chat shortcuts)
+            return 0;
     }
 }
 

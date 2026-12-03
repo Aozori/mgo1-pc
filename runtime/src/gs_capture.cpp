@@ -123,6 +123,8 @@ void Gs::capture_record(uint8_t type, const void* data, uint32_t bytes) {
 }
 
 int gs_replay(Gs& g, const std::string& path, const std::string& out_dir) {
+    g.vu_stop_thread();    // (the replay feeds gif_qword / vif1_words itself, in file order)
+    g.gif_stop_thread();
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); return 1; }
     Reader r{f};

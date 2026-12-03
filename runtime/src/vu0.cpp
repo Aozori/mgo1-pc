@@ -328,65 +328,99 @@ template <Src S, Fn F> void arith_acc_word(Vu0& v, uint32_t w) { Op o{w}; arith<
 void special2_word(Vu0& v, uint32_t w) { special2(v, Op{w}); }
 }  // namespace
 
-Cop2Arith cop2_arith_fn(uint32_t w) {
-    if (!(w & (1u << 25))) return nullptr;
-    if ((w & 63) >= 0x3C) {   // specials (as special2): the ACC forms directly, the rest through special2
+bool cop2_arith_shape(uint32_t w, Cop2Shape& o) {
+    constexpr int FT = 0, BC = 1, Q = 2, I = 3;
+    constexpr int ADD = 0, SUB = 1, MADD = 2, MSUB = 3, MUL = 4, MAX = 5, MIN = 6;
+    if (!(w & (1u << 25))) return false;
+    auto set = [&](int src, int fn, bool acc) { o = Cop2Shape{src, fn, acc}; return true; };
+    if ((w & 63) >= 0x3C) {   // specials: the ACC forms
         switch ((((w >> 6) & 0x1F) << 2) | (w & 3)) {
-            case 0x00: case 0x01: case 0x02: case 0x03: return arith_acc_word<Src::Bc, Fn::Add>;
-            case 0x04: case 0x05: case 0x06: case 0x07: return arith_acc_word<Src::Bc, Fn::Sub>;
-            case 0x08: case 0x09: case 0x0A: case 0x0B: return arith_acc_word<Src::Bc, Fn::Madd>;
-            case 0x0C: case 0x0D: case 0x0E: case 0x0F: return arith_acc_word<Src::Bc, Fn::Msub>;
-            case 0x18: case 0x19: case 0x1A: case 0x1B: return arith_acc_word<Src::Bc, Fn::Mul>;
-            case 0x1C: return arith_acc_word<Src::Q, Fn::Mul>;
-            case 0x1E: return arith_acc_word<Src::I, Fn::Mul>;
-            case 0x20: return arith_acc_word<Src::Q, Fn::Add>;
-            case 0x21: return arith_acc_word<Src::Q, Fn::Madd>;
-            case 0x22: return arith_acc_word<Src::I, Fn::Add>;
-            case 0x23: return arith_acc_word<Src::I, Fn::Madd>;
-            case 0x24: return arith_acc_word<Src::Q, Fn::Sub>;
-            case 0x25: return arith_acc_word<Src::Q, Fn::Msub>;
-            case 0x26: return arith_acc_word<Src::I, Fn::Sub>;
-            case 0x27: return arith_acc_word<Src::I, Fn::Msub>;
-            case 0x28: return arith_acc_word<Src::Ft, Fn::Add>;
-            case 0x29: return arith_acc_word<Src::Ft, Fn::Madd>;
-            case 0x2A: return arith_acc_word<Src::Ft, Fn::Mul>;
-            case 0x2C: return arith_acc_word<Src::Ft, Fn::Sub>;
-            case 0x2D: return arith_acc_word<Src::Ft, Fn::Msub>;
-            case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:   // ITOF / FTOI
-            case 0x1D: case 0x1F: case 0x2E: case 0x2F: case 0x30: case 0x31:                         // VABS VCLIP VOPMULA VNOP VMOVE VMR32
-            case 0x34: case 0x35: case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A: case 0x3B:   // VLQI.. VSQD, VDIV VSQRT VRSQRT VWAITQ
-            case 0x3C: case 0x3D: case 0x3E: case 0x3F: case 0x40: case 0x41: case 0x42: case 0x43:   // VMTIR VMFIR VILWR VISWR VR*
-                return special2_word;
-            default: return nullptr;
+            case 0x00: case 0x01: case 0x02: case 0x03: return set(BC, ADD, true);
+            case 0x04: case 0x05: case 0x06: case 0x07: return set(BC, SUB, true);
+            case 0x08: case 0x09: case 0x0A: case 0x0B: return set(BC, MADD, true);
+            case 0x0C: case 0x0D: case 0x0E: case 0x0F: return set(BC, MSUB, true);
+            case 0x18: case 0x19: case 0x1A: case 0x1B: return set(BC, MUL, true);
+            case 0x1C: return set(Q, MUL, true);
+            case 0x1E: return set(I, MUL, true);
+            case 0x20: return set(Q, ADD, true);
+            case 0x21: return set(Q, MADD, true);
+            case 0x22: return set(I, ADD, true);
+            case 0x23: return set(I, MADD, true);
+            case 0x24: return set(Q, SUB, true);
+            case 0x25: return set(Q, MSUB, true);
+            case 0x26: return set(I, SUB, true);
+            case 0x27: return set(I, MSUB, true);
+            case 0x28: return set(FT, ADD, true);
+            case 0x29: return set(FT, MADD, true);
+            case 0x2A: return set(FT, MUL, true);
+            case 0x2C: return set(FT, SUB, true);
+            case 0x2D: return set(FT, MSUB, true);
+            default: return false;
         }
     }
     switch (w & 63) {   // (the same table as exec_cop2's)
-        case 0x00: case 0x01: case 0x02: case 0x03: return arith_word<Src::Bc, Fn::Add>;
-        case 0x04: case 0x05: case 0x06: case 0x07: return arith_word<Src::Bc, Fn::Sub>;
-        case 0x08: case 0x09: case 0x0A: case 0x0B: return arith_word<Src::Bc, Fn::Madd>;
-        case 0x0C: case 0x0D: case 0x0E: case 0x0F: return arith_word<Src::Bc, Fn::Msub>;
-        case 0x10: case 0x11: case 0x12: case 0x13: return arith_word<Src::Bc, Fn::Max>;
-        case 0x14: case 0x15: case 0x16: case 0x17: return arith_word<Src::Bc, Fn::Min>;
-        case 0x18: case 0x19: case 0x1A: case 0x1B: return arith_word<Src::Bc, Fn::Mul>;
-        case 0x1C: return arith_word<Src::Q, Fn::Mul>;
-        case 0x1D: return arith_word<Src::I, Fn::Max>;
-        case 0x1E: return arith_word<Src::I, Fn::Mul>;
-        case 0x1F: return arith_word<Src::I, Fn::Min>;
-        case 0x20: return arith_word<Src::Q, Fn::Add>;
-        case 0x21: return arith_word<Src::Q, Fn::Madd>;
-        case 0x22: return arith_word<Src::I, Fn::Add>;
-        case 0x23: return arith_word<Src::I, Fn::Madd>;
-        case 0x24: return arith_word<Src::Q, Fn::Sub>;
-        case 0x25: return arith_word<Src::Q, Fn::Msub>;
-        case 0x26: return arith_word<Src::I, Fn::Sub>;
-        case 0x27: return arith_word<Src::I, Fn::Msub>;
-        case 0x28: return arith_word<Src::Ft, Fn::Add>;
-        case 0x29: return arith_word<Src::Ft, Fn::Madd>;
-        case 0x2A: return arith_word<Src::Ft, Fn::Mul>;
-        case 0x2B: return arith_word<Src::Ft, Fn::Max>;
-        case 0x2C: return arith_word<Src::Ft, Fn::Sub>;
-        case 0x2D: return arith_word<Src::Ft, Fn::Msub>;
-        case 0x2F: return arith_word<Src::Ft, Fn::Min>;
+        case 0x00: case 0x01: case 0x02: case 0x03: return set(BC, ADD, false);
+        case 0x04: case 0x05: case 0x06: case 0x07: return set(BC, SUB, false);
+        case 0x08: case 0x09: case 0x0A: case 0x0B: return set(BC, MADD, false);
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: return set(BC, MSUB, false);
+        case 0x10: case 0x11: case 0x12: case 0x13: return set(BC, MAX, false);
+        case 0x14: case 0x15: case 0x16: case 0x17: return set(BC, MIN, false);
+        case 0x18: case 0x19: case 0x1A: case 0x1B: return set(BC, MUL, false);
+        case 0x1C: return set(Q, MUL, false);
+        case 0x1D: return set(I, MAX, false);
+        case 0x1E: return set(I, MUL, false);
+        case 0x1F: return set(I, MIN, false);
+        case 0x20: return set(Q, ADD, false);
+        case 0x21: return set(Q, MADD, false);
+        case 0x22: return set(I, ADD, false);
+        case 0x23: return set(I, MADD, false);
+        case 0x24: return set(Q, SUB, false);
+        case 0x25: return set(Q, MSUB, false);
+        case 0x26: return set(I, SUB, false);
+        case 0x27: return set(I, MSUB, false);
+        case 0x28: return set(FT, ADD, false);
+        case 0x29: return set(FT, MADD, false);
+        case 0x2A: return set(FT, MUL, false);
+        case 0x2B: return set(FT, MAX, false);
+        case 0x2C: return set(FT, SUB, false);
+        case 0x2D: return set(FT, MSUB, false);
+        case 0x2F: return set(FT, MIN, false);
+        default: return false;
+    }
+}
+
+namespace {
+template <bool ACC, Src S> Cop2Arith arith_pick(int fn) {
+    switch (fn) {
+        case 0: return ACC ? arith_acc_word<S, Fn::Add> : arith_word<S, Fn::Add>;
+        case 1: return ACC ? arith_acc_word<S, Fn::Sub> : arith_word<S, Fn::Sub>;
+        case 2: return ACC ? arith_acc_word<S, Fn::Madd> : arith_word<S, Fn::Madd>;
+        case 3: return ACC ? arith_acc_word<S, Fn::Msub> : arith_word<S, Fn::Msub>;
+        case 4: return ACC ? arith_acc_word<S, Fn::Mul> : arith_word<S, Fn::Mul>;
+        case 5: return arith_word<S, Fn::Max>;   // (no ACC forms)
+        default: return arith_word<S, Fn::Min>;
+    }
+}
+template <bool ACC> Cop2Arith arith_pick(int src, int fn) {
+    switch (src) {
+        case 0: return arith_pick<ACC, Src::Ft>(fn);
+        case 1: return arith_pick<ACC, Src::Bc>(fn);
+        case 2: return arith_pick<ACC, Src::Q>(fn);
+        default: return arith_pick<ACC, Src::I>(fn);
+    }
+}
+}  // namespace
+
+Cop2Arith cop2_arith_fn(uint32_t w) {
+    Cop2Shape sh;
+    if (cop2_arith_shape(w, sh)) return sh.acc ? arith_pick<true>(sh.src, sh.fn) : arith_pick<false>(sh.src, sh.fn);
+    if (!(w & (1u << 25)) || (w & 63) < 0x3C) return nullptr;
+    switch ((((w >> 6) & 0x1F) << 2) | (w & 3)) {   // the other specials, through special2
+        case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:   // ITOF / FTOI
+        case 0x1D: case 0x1F: case 0x2E: case 0x2F: case 0x30: case 0x31:                         // VABS VCLIP VOPMULA VNOP VMOVE VMR32
+        case 0x34: case 0x35: case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A: case 0x3B:   // VLQI.. VSQD, VDIV VSQRT VRSQRT VWAITQ
+        case 0x3C: case 0x3D: case 0x3E: case 0x3F: case 0x40: case 0x41: case 0x42: case 0x43:   // VMTIR VMFIR VILWR VISWR VR*
+            return special2_word;
         default: return nullptr;
     }
 }

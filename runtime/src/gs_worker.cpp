@@ -98,6 +98,8 @@ void Gs::gs_start_worker() {
         rasters[k].nbands = nworkers;
         workers.emplace_back([this, k] { worker_loop(k); });
     }
+    gif_start();
+    vu_start();
 }
 
 Gs::~Gs() {
@@ -106,6 +108,15 @@ Gs::~Gs() {
 }
 
 void Gs::state_loaded() {
+    gif_drain();
+    vu1_top = vif_top;   // (as the last MSCAL left them)
+    vu1_itop = vif_itop;
+    for (int p = 0; p < 3; p++) {   // (the emulation thread's view of the paths: the loaded ones)
+        scan_path[p] = path[p];
+        scan_ad[p] = false;
+        if (path[p].flg == 0)
+            for (uint32_t k = 0; k < path[p].nreg && k < 16; k++) scan_ad[p] |= ((path[p].regs >> (k * 4)) & 0xF) == 0xE;
+    }
     trx_banded = false;
     dctx_dirty = true;
     ctag = 0; vtag[0] = vtag[1] = vtag[2] = 0; fan_tag = 0;   // (the vertices were replaced)
@@ -113,6 +124,8 @@ void Gs::state_loaded() {
 }
 
 void Gs::gs_stop_worker() {
+    vu_stop_thread();
+    gif_stop_thread();
     if (workers.empty()) return;
     gs_sync();
     {
@@ -270,6 +283,7 @@ void Gs::ring_commit() const {
 }
 
 void Gs::drain_workers() const {
+    gif_drain();
     gs_publish();
     if (min_tail() != head_local) {
         sync_waits++;
@@ -278,17 +292,24 @@ void Gs::drain_workers() const {
 }
 
 void Gs::gpu_drain() const {
+    gif_drain();
     flush_stage();
     if (threaded) drain_workers();
 }
 
 void Gs::gs_publish() const {
+    if (gif_async && !cap && !gif_here()) {   // (the GIF thread produces the commands; not while capturing)
+        if (vu_async) vq.wake();
+        gif_wake();
+        return;
+    }
     if (!threaded || head_local == head.load(std::memory_order_relaxed)) return;
     head.store(head_local, std::memory_order_seq_cst);
     if (sleepers.load(std::memory_order_seq_cst) > 0 && !wake_sent.exchange(true)) wake_cv.notify_all();
 }
 
 void Gs::flush_stage() const {
+    gif_drain();
     if (!trx_len) return;
     GsCmd c;
     c.kind = 4;
@@ -300,6 +321,7 @@ void Gs::flush_stage() const {
 }
 
 void Gs::gs_sync() const {
+    gif_drain();
     flush_stage();
     Gs& g = const_cast<Gs&>(*this);
     if (gpu_mode == 1) {
@@ -415,12 +437,12 @@ const Gs::Vertex* Gs::vring_ref(const Vertex& v, uint64_t* tag) {
 const Gs::DrawCtx* Gs::cring_ref() {
     if (ctag && cseq - ctag < CRING / 2) {
         const DrawCtx& e = cring[(ctag - 1) % CRING];
-        if (e.dbg_path == cur_path && e.dbg_prog == last_mscal && e.dbg_run == vu1.programs) return &e;
+        if (e.dbg_path == cur_path && e.dbg_prog == src_prog() && e.dbg_run == src_run()) return &e;
     }
     ring_room(cseq, c_floor, CRING, climit, ring_cfloor);
     DrawCtx& e = cring[cseq % CRING];
     e = dctx_cache;
-    e.dbg_path = cur_path; e.dbg_prog = last_mscal; e.dbg_run = vu1.programs;
+    e.dbg_path = cur_path; e.dbg_prog = src_prog(); e.dbg_run = src_run();
     ctag = ++cseq;
     return &e;
 }
@@ -502,7 +524,7 @@ void Gs::submit_draw(int kind, const Vertex& a_in, const Vertex& b_in, const Ver
     // (Any barrier above is queued before this command.)
     if (!threaded) {   // runs now: point at the caller's vertices and a context with the dbg fields
         DrawCtx d = dctx_cache;
-        d.dbg_path = cur_path; d.dbg_prog = last_mscal; d.dbg_run = vu1.programs;
+        d.dbg_path = cur_path; d.dbg_prog = src_prog(); d.dbg_run = src_run();
         GsCmd cmd;
         cmd.kind = (uint8_t)kind;
         cmd.excl = cmd_excl;

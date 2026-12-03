@@ -10,6 +10,7 @@
 // 0x1000F010 (write 1 toggles).
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 
 #include "memory.h"
 
@@ -64,7 +65,18 @@ struct Devices : HwHandler {
     // the next event below) and syncs afterwards; anything that can observe or change
     // device state (register accesses, syscalls, kernel entry, HLE calls) syncs first.
     uint64_t tick_steps = 0;
-    void sync() { const uint64_t t = emu_steps() & ~15ull; while (tick_steps < t) { advance(16); tick_steps += 16; } }
+    // Catch the devices up to the EE, in one step: the run loop stops wherever an event
+    // matters (an enabled interrupt, a VBlank edge, a kernel alarm), and advance() handles
+    // any span (timers count through compares and wraps; the same counts as 16 at a time).
+    // MGO_DEV_TICKS=1: 16 cycles at a time, as before.
+    void sync() {
+        const uint64_t t = emu_steps() & ~15ull;
+        if (tick_steps >= t) return;
+        static const bool ticks = std::getenv("MGO_DEV_TICKS") != nullptr;
+        if (ticks) { while (tick_steps < t) { advance(16); tick_steps += 16; } return; }
+        advance(t - tick_steps);
+        tick_steps = t;
+    }
     uint64_t emu_steps() const;
     // EE cycles until the next time-driven change that must not be skipped: an enabled
     // timer interrupt, VBlank start or end (UINT64_MAX if none).
