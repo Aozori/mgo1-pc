@@ -39,6 +39,7 @@ struct Hle {
 };
 
 void install_net_hooks(Emu& e, Hle& h);           // net.cpp
+void install_hud_hooks(Hle& h, bool edges);       // hud.cpp
 void net_add_resolve(const std::string& spec);    // --resolve HOST=IP
 void net_report();
 int net_ping_ms();                                // round trip to the match's host in ms (-1: none)

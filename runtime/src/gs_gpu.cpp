@@ -332,6 +332,8 @@ struct GsGpu {
             for (uint32_t px = x0 / pw; px <= x1 / pw + extra; px++) f((base + py * ppr + px) & 511);
     }
     uint64_t pending_serial() const { return stats.submits + 1; }   // the submit the queued work goes into
+    bool texel_rect(const Gs::DrawCtx& d, const uint32_t* w, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const;
+    bool samples_rendered(const Gs::DrawCtx& d, const uint32_t* w);
     bool tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& job);
     struct TriCull { double a[3] = {}, b[3] = {}, c[3] = {}; bool on = false; };   // close_segment: a triangle's edges (inside >= 0)
     std::vector<TriCull> cull;
@@ -918,7 +920,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[10] = rgba(b); w[11] = b.z; w[12] = b.f;
         out = rect_of(px0, py0, px1 - 1, py1 - 1);
         scale_rect(d, out);
-        if (scale > 1 && d.tme && tex_rendered(d)) w[0] |= 0x200; mark_target(d);
+        if (scale > 1 && d.tme && samples_rendered(d, w)) w[0] |= 0x200; mark_target(d);
         return true;
     } else if (c.kind == 2) {   // triangle (as Gs::draw_triangle)
         if (count_stats) n_triangles++;
@@ -946,7 +948,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[25] = (v[0]->f & 0xFF) | (v[1]->f & 0xFF) << 8 | (v[2]->f & 0xFF) << 16;
         out = rect_of(xs, ys, xe, ye);
         scale_rect(d, out);
-        if (scale > 1 && d.tme && tex_rendered(d)) w[0] |= 0x200; mark_target(d);
+        if (scale > 1 && d.tme && samples_rendered(d, w)) w[0] |= 0x200; mark_target(d);
         return true;
     } else if (c.kind == 0) {   // point
         const Gs::Vertex& p = c.vtx(0);
@@ -978,17 +980,14 @@ void GsGpu::push_draw(const Gs::GsCmd& c) {
     add_prim(w, r);
 }
 
-// A primitive's texture from the cache: words 26-28 set (else left 0: sampled directly).
-// decode: a decode job is needed (job set but for its context, which the caller adds). May
-// close the open segment (texels to decode were written in it) or submit (a chunk to reuse
-// is still queued).
-bool GsGpu::tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& job) {
+// The texels a primitive (its words set) can sample, in 32-texel steps; false: unknown.
+bool GsGpu::texel_rect(const Gs::DrawCtx& d, const uint32_t* w, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const {
     // Only where texel() never reads past the texture's own tw x th.
     auto fits = [](uint32_t mode, uint32_t size, uint32_t mn, uint32_t mx) {
         return mode < 2 || (mode == 2 ? mn <= mx && mx < size : ((mn | mx) & 1023) < size);
     };
-    if (d.tw > 1024 || d.th > 1024 || !fits(d.wms, d.tw, d.minu, d.maxu) || !fits(d.wmt, d.th, d.minv, d.maxv)) { tc_direct++; return false; }
-    // The texels it can sample: within the vertices' coordinates (sprites interpolate between
+    if (d.tw > 1024 || d.th > 1024 || !fits(d.wms, d.tw, d.minu, d.maxu) || !fits(d.wmt, d.th, d.minv, d.maxv)) return false;
+    // Within the vertices' coordinates (sprites interpolate between
     // them; triangles too, perspective included: Q has one sign), 1/64 texel for rounding,
     // the next texel for bilinear, then the wrap mode.
     float u[3], v[3];
@@ -1015,10 +1014,30 @@ bool GsGpu::tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& j
         int64_t l = mode == 1 ? 0 : mn, r = mode == 1 ? (int64_t)size - 1 : mx;
         lo = (uint32_t)std::clamp(i0, l, r); hi = (uint32_t)std::clamp(i1, l, r);
     };
-    uint32_t x0, x1, y0, y1;
     range(u, d.tw, d.wms, d.minu, d.maxu, x0, x1);
     range(v, d.th, d.wmt, d.minv, d.maxv, y0, y1);
     x0 &= ~31u; y0 &= ~31u; x1 = std::min(x1 | 31u, d.tw - 1); y1 = std::min(y1 | 31u, d.th - 1);
+    return true;
+}
+
+// (scaled) Does a primitive sample rendered data? Its texture's whole size is checked first; a
+// texture can be declared larger than what it holds (text canvases), with a buffer behind it.
+bool GsGpu::samples_rendered(const Gs::DrawCtx& d, const uint32_t* w) {
+    if (!tex_rendered(d)) return false;
+    uint32_t x0, y0, x1, y1;
+    if (!texel_rect(d, w, x0, y0, x1, y1)) return true;
+    bool drawn = false;
+    rect_pages(d.tbp, d.tbw, d.tpsm, x0, y0, x1, y1, [&](uint32_t p) { drawn |= ((rendered[p >> 6] >> (p & 63)) & 1) != 0; });
+    return drawn;
+}
+
+// A primitive's texture from the cache: words 26-28 set (else left 0: sampled directly).
+// decode: a decode job is needed (job set but for its context, which the caller adds). May
+// close the open segment (texels to decode were written in it) or submit (a chunk to reuse
+// is still queued).
+bool GsGpu::tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& job) {
+    uint32_t x0, x1, y0, y1;
+    if (!texel_rect(d, w, x0, y0, x1, y1)) { tc_direct++; return false; }
     const bool clut = d.tpsm == PSMT8 || d.tpsm == PSMT8H || d.tpsm == PSMT4 || d.tpsm == PSMT4HL || d.tpsm == PSMT4HH;
     const bool c16 = clut ? (d.cpsm != PSMCT32 && d.cpsm != PSMCT24) : (d.tpsm == PSMCT16 || d.tpsm == PSMCT16S);
     // Newest stamp of these texels' pages (and the CLUT's); ~0u: rendered data (direct).

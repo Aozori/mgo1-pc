@@ -519,3 +519,9 @@
 001BE3E8 getpeername f                      # PRU_PEERADDR (16)
 001BECB0 poll f                             # 8-byte pollfd, timeout in ms (-1 = forever)
 0018E168 eenetctl_GetStatus f                # (ifname, type, int* out); type 2 = link state (3 = up)
+
+# --- 2D library (docs/NOTES.md "Widescreen HUD at the picture's edges")
+00130008 Draw2D_RunLayer f                  # walks a layer's list objects
+00132348 Draw2D_RunList f                   # (commands, the object before was a list too); s0 = the list object
+00132410 Draw2D_Append f                    # (stream, packet, quadwords): adds a packet to the VIF1 chain
+0023B138 draw2d_command_table l

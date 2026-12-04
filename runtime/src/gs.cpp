@@ -47,7 +47,7 @@ void Gs::vblank() {
 }
 
 void Gs::gs_write(uint32_t addr, uint64_t data) {
-    if (addr >= reg.size()) return;
+    if (addr >= reg.size()) { if (addr == 0x7F) hud_tag = (uint32_t)data; return; }   // (0x7F: hud.cpp)
     reg[addr] = data;
     // RGBAQ, ST, UV, XYZF2/XYZ2, FOG, XYZF3/XYZ3: vertex data, not part of DrawCtx.
     if (addr > 0x0D || !((0x343Eu >> addr) & 1)) dctx_dirty = true;

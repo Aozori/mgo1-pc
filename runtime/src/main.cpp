@@ -11,6 +11,7 @@
 //   --window         live window: frame display, keyboard/controller as pad 1, real-time pacing
 //   --widescreen     16:9: the game's 3D view widened (patch) and the picture shown 16:9 (MGO_WIDESCREEN=1 too)
 //   --widescreen-hud 16:9 with the 2D HUD and menus kept 4:3 in the middle, not stretched (MGO_WIDESCREEN=2 too)
+//   --widescreen-edges 16:9 with the HUD unstretched and its elements at the picture's edges (MGO_WIDESCREEN=3 too)
 //   --overlay        start the window with the FPS / ping overlay on (F9 toggles it; also MGO_OVERLAY=1)
 //                    (no step limit unless --max-steps is given; closing the window ends the run)
 //   --overlay-mode M FPS / ping overlay lines: fps, ping, both or off
@@ -182,6 +183,7 @@ int main(int argc, char** argv) {
     uint64_t max_vblanks = 0;   // 0 = no frame limit
     bool widescreen = false;   // --widescreen
     bool widescreen_hud = false;   // --widescreen-hud
+    bool widescreen_edges = false; // --widescreen-edges
     bool max_steps_given = false, use_window = false, no_sound = false, overlay = false, resolve_given = false;
     int overlay_mode = -1;      // --overlay-mode (-1: --overlay / F9 decide)
     Window::Options wopt;       // --public, --keyboard, --fullscreen, --monitor, --no-rumble, --title
@@ -216,6 +218,7 @@ int main(int argc, char** argv) {
         else if (a == "--window") use_window = true;
         else if (a == "--widescreen") widescreen = true;
         else if (a == "--widescreen-hud") widescreen = widescreen_hud = true;
+        else if (a == "--widescreen-edges") widescreen = widescreen_hud = widescreen_edges = true;
         else if (a == "--overlay") overlay = true;
         else if (a == "--overlay-mode" && i + 1 < argc) {
             std::string m = argv[++i];
@@ -370,9 +373,12 @@ int main(int argc, char** argv) {
     gs.trace = emu.trace_syscalls;
     if (!pad_spec.empty() && !iop.parse_pad_script(pad_spec)) { std::fprintf(stderr, "bad --pad script\n"); return 1; }
     iop.kb_script = type_script;
-    if (const char* ws = std::getenv("MGO_WIDESCREEN"); ws && (ws[0] == '1' || ws[0] == '2')) { widescreen = true; widescreen_hud |= ws[0] == '2'; }
+    if (const char* ws = std::getenv("MGO_WIDESCREEN"); ws && ws[0] >= '1' && ws[0] <= '3') { widescreen = true; widescreen_hud |= ws[0] >= '2'; widescreen_edges |= ws[0] == '3'; }
     if (widescreen) { g_display_aspect_w = 16; g_display_aspect_h = 9; }
-    if (widescreen_hud) Gs::hud_squeeze = 0.75f;   // (4:3 inside 16:9)
+    if (widescreen_hud) {
+        Gs::hud_squeeze = 0.75f;   // (4:3 inside 16:9)
+        install_hud_hooks(hle, widescreen_edges);
+    }
     {   // a USB keyboard for the game's chat: with the window (typing mode, F2) or a --type script
         const char* kb = std::getenv("MGO_USB_KEYBOARD");
         iop.kb_attached = ((use_window && wopt.keyboard) || !type_script.empty() || !key_script.empty()) && !(kb && kb[0] == '0');

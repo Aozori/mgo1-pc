@@ -46,7 +46,7 @@ struct Settings {
     std::wstring iso;
     int renderer = 0;    // 0 Vulkan, 1 software
     int scale = 1;       // 1-4 (Vulkan)
-    int aspect = 0;      // 0 4:3, 1 16:9, 2 16:9 with the HUD kept 4:3
+    int aspect = 0;      // 0 4:3, 1 16:9, 2 16:9 with the HUD kept 4:3 in the middle, 3 the same at the picture's edges
     int display = 0;     // 0 windowed, 1 borderless fullscreen
     int monitor = 0;
     int overlay = 0;     // 0 off, 1 FPS, 2 ping, 3 both
@@ -76,7 +76,7 @@ Settings load_settings() {
     s.iso = ini_get(L"game", L"iso");
     s.renderer = std::clamp(ini_int(L"picture", L"renderer", 0), 0, 1);
     s.scale = std::clamp(ini_int(L"picture", L"scale", 1), 1, 4);
-    s.aspect = std::clamp(ini_int(L"picture", L"aspect", 0), 0, 2);
+    s.aspect = std::clamp(ini_int(L"picture", L"aspect", 0), 0, 3);
     s.display = std::clamp(ini_int(L"picture", L"display", 0), 0, 1);
     s.monitor = std::max(0, ini_int(L"picture", L"monitor", 0));
     s.overlay = std::clamp(ini_int(L"picture", L"overlay", 0), 0, 3);
@@ -593,6 +593,7 @@ void App::play() {
     if (cur.renderer == 0 && vulkan && cur.scale > 1) { a.push_back(L"--scale"); a.push_back(std::to_wstring(cur.scale)); }
     if (cur.aspect == 1) a.push_back(L"--widescreen");
     if (cur.aspect == 2) a.push_back(L"--widescreen-hud");
+    if (cur.aspect == 3) a.push_back(L"--widescreen-edges");
     if (cur.display == 1) a.push_back(L"--fullscreen");
     a.push_back(L"--monitor");
     a.push_back(std::to_wstring(monitors.size() > 1 ? std::min<int>(cur.monitor, (int)monitors.size() - 1) : 0));
@@ -734,7 +735,7 @@ void App::page_picture(int x, int y, int w) {
     bool gpu = cur.renderer == 0 && vulkan;
     y = option(x, y, w, L"RESOLUTION", {L"1x NATIVE (640x448)", L"2x (1280x896)", L"3x (1920x1344)", L"4x (2560x1792)"}, cur.scale - 1,
                [this](int v) { cur.scale = v + 1; }, gpu, L"1x (VULKAN ONLY)");
-    y = option(x, y, w, L"ASPECT RATIO", {L"4:3 (ORIGINAL)", L"16:9 WIDESCREEN", L"16:9, HUD KEPT 4:3"}, cur.aspect, [this](int v) { cur.aspect = v; });
+    y = option(x, y, w, L"ASPECT RATIO", {L"4:3 (ORIGINAL)", L"16:9 WIDESCREEN", L"16:9, HUD KEPT 4:3", L"16:9, HUD AT EDGES"}, cur.aspect, [this](int v) { cur.aspect = v; });
     y = option(x, y, w, L"DISPLAY MODE", {L"WINDOWED", L"BORDERLESS FULLSCREEN"}, cur.display, [this](int v) { cur.display = v; });
     if (monitors.size() > 1)
         y = option(x, y, w, L"MONITOR", monitors, std::min<int>(cur.monitor, (int)monitors.size() - 1), [this](int v) { cur.monitor = v; });
@@ -743,7 +744,7 @@ void App::page_picture(int x, int y, int w) {
     std::wstring notes;
     if (!vulkan) notes += L"Vulkan isn't available on this PC (update the graphics driver to use it): the software renderer is used. ";
     notes += L"Resolution: higher settings need a faster graphics card (each step multiplies the GPU work: 2x about 4 times, 4x about 16 times). "
-             L"\"16:9, HUD kept 4:3\" widens the 3D view and keeps the HUD and menus in their original shape in the middle. "
+             L"\"16:9, HUD kept 4:3\" widens the 3D view and keeps the HUD and menus in their original shape in the middle; \"HUD at edges\" also moves the HUD to the sides of the picture. "
              L"In the game, Alt+Enter switches between windowed and fullscreen.";
     para(x, y, w, notes);
 }

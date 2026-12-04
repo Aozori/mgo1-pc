@@ -35,6 +35,7 @@ add_executable(mgo1-run
   src/vu_jit.cpp
   src/hle.cpp
   src/net.cpp
+  src/hud.cpp
   src/mc.cpp
   src/dbc.cpp
   src/netcnf.cpp

@@ -35,6 +35,7 @@
 #include <intrin.h>
 
 #include "gs.h"
+#include "hud.h"
 #include "gs_gpu.h"
 #include "gs_psm.h"
 #include "profiler.h"
@@ -237,6 +238,7 @@ void Gs::log_cmd(const GsCmd& c) const {
                             d.minu, d.maxu, d.minv, d.maxv, d.tfx, d.tcc, d.cbp, d.cpsm, d.csa);
     if (d.abe) std::fprintf(f, " a=%u%u%u%u/%u", d.sa, d.sb, d.sc, d.sd, d.fix);
     if (d.ate) std::fprintf(f, " at=%u/%u/%u", d.atst, d.aref, d.afail);
+    std::fprintf(f, " src%u/%X/%llu", d.dbg_path, d.dbg_prog, (unsigned long long)d.dbg_run);   // GIF path; VU1 program and run
     std::fprintf(f, " of=(%d,%d) fst%u", d.ofx16, d.ofy16, d.fst);
     int nv = c.kind == 2 ? 3 : c.kind == 1 ? 2 : 1;
     for (int i = 0; i < nv; i++) {
@@ -459,9 +461,10 @@ void Gs::submit_draw(int kind, const Vertex& a_in, const Vertex& b_in, const Ver
     Vertex hq[3];
     bool squeeze = false;
     const DrawCtx& hd = dctx_cache;
+    bool text = (hud_tag & 0xFFFF) == HUD_BOXES;   // (tagged text: any depth, some of it has leftovers there)
     uint32_t hz = hud_squeeze == 0 || kind == 0 || !hd.fst || !hd.zte ? 1u
-                : hd.ztst == 2 && hd.zwrite ? 0xFFF000u : hd.ztst == 1 && !hd.zwrite && hd.tme ? 0u : 1u;
-    if (hz != 1 && a_in.z == hz && b_in.z == hz && (kind == 1 || c_in.z == hz)) {
+                : hd.ztst == 2 && hd.zwrite ? 0xFFF000u : hd.ztst == 1 && !hd.zwrite && (hd.tme || text) ? 0u : 1u;
+    if (hz != 1 && ((hz == 0 && text) || (a_in.z == hz && b_in.z == hz && (kind == 1 || c_in.z == hz)))) {
         int x0 = std::min(a_in.x, b_in.x), x1 = std::max(a_in.x, b_in.x), y0 = std::min(a_in.y, b_in.y), y1 = std::max(a_in.y, b_in.y);
         if (kind == 2) { x0 = std::min(x0, c_in.x); x1 = std::max(x1, c_in.x); y0 = std::min(y0, c_in.y); y1 = std::max(y1, c_in.y); }
         int sx0 = hd.ofx16 + hd.scax0 * 16, sx1 = hd.ofx16 + (hd.scax1 + 1) * 16;
@@ -472,8 +475,15 @@ void Gs::submit_draw(int kind, const Vertex& a_in, const Vertex& b_in, const Ver
             hq[0] = a_in; hq[1] = b_in; hq[2] = c_in;
             // A corner on (within 2 pixels of) the screen's edge stays there, so menu bars reach the
             // sides. Only untextured ones: icons are drawn in strips, the last one cut off at the edge.
+            // An element with a place of its own (hud.cpp) is narrowed around that instead.
+            uint32_t way = hud_tag & 0xFFFF;
+            if (way == HUD_ABOUT) cx = hd.ofx16 + (int16_t)(hud_tag >> 16);
+            if (way == HUD_SIDES || hud_tag == HUD_BOXES_SIDES) cx = x0 + x1 < 2 * cx ? sx0 : sx1;
+            bool help = y1 <= sy0 + 304 * 16;   // (the help window: between the open side's column and the other one)
+            if (hud_tag == HUD_BOXES_LEFT && !(help && x0 >= sx0 + 120 * 16)) cx = sx0;
+            if (hud_tag == HUD_BOXES_RIGHT && !(help && x1 <= sx0 + 400 * 16)) cx = sx1;
             for (Vertex& v : hq)
-                if (hd.tme || (v.x > sx0 + 32 && v.x < sx1 - 32)) v.x = cx + (int)std::lround((v.x - cx) * hud_squeeze);
+                if (way != HUD_CENTRE || hd.tme || (v.x > sx0 + 32 && v.x < sx1 - 32)) v.x = cx + (int)std::lround((v.x - cx) * hud_squeeze);
         }
     }
     const Vertex& a = squeeze ? hq[0] : a_in;
