@@ -11,4 +11,5 @@ inline uint32_t hud_about(float x) { return HUD_ABOUT | (uint32_t)(uint16_t)(int
 constexpr uint32_t HUD_BOXES = 3;    // the item and weapon boxes' text, and the open one's help window in the middle: | side << 16
 constexpr uint32_t HUD_BOXES_LEFT = HUD_BOXES, HUD_BOXES_RIGHT = HUD_BOXES | 1 << 16, HUD_BOXES_SIDES = HUD_BOXES | 2 << 16,
                    HUD_BOXES_CENTRE = HUD_BOXES | 3 << 16;
+constexpr uint32_t HUD_DONE = 4;     // narrowed already (hud.cpp, lens)
 constexpr uint32_t HUD_LEFT = HUD_ABOUT, HUD_RIGHT = HUD_ABOUT | 512 * 16 << 16;

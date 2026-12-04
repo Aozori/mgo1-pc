@@ -462,7 +462,7 @@ void Gs::submit_draw(int kind, const Vertex& a_in, const Vertex& b_in, const Ver
     bool squeeze = false;
     const DrawCtx& hd = dctx_cache;
     bool text = (hud_tag & 0xFFFF) == HUD_BOXES;   // (tagged text: any depth, some of it has leftovers there)
-    uint32_t hz = hud_squeeze == 0 || kind == 0 || !hd.fst || !hd.zte ? 1u
+    uint32_t hz = hud_squeeze == 0 || hud_tag == HUD_DONE || kind == 0 || !hd.fst || !hd.zte ? 1u
                 : hd.ztst == 2 && hd.zwrite ? 0xFFF000u : hd.ztst == 1 && !hd.zwrite && (hd.tme || text) ? 0u : 1u;
     if (hz != 1 && ((hz == 0 && text) || (a_in.z == hz && b_in.z == hz && (kind == 1 || c_in.z == hz)))) {
         int x0 = std::min(a_in.x, b_in.x), x1 = std::max(a_in.x, b_in.x), y0 = std::min(a_in.y, b_in.y), y1 = std::max(a_in.y, b_in.y);

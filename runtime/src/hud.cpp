@@ -23,7 +23,7 @@ namespace {
 constexpr uint32_t RUN_LIST = 0x00132348u;     // (commands, "the object before was a list too"); s0: the list object
 constexpr uint32_t APPEND = 0x00132410u;       // (stream, packet, quadwords): adds a packet to the VIF1 chain
 constexpr uint32_t PACKET = 0x70000030u;       // where the 2D code builds its packets (scratchpad)
-constexpr uint32_t TEXT_OBJECT = 0x00229F10u;  // a ready-made chain, not a list: the item and weapon boxes' text
+constexpr uint32_t TEXT_OBJECT = 0x00229F10u;  // a ready-made chain, not a list (strings)
 // Return addresses of APPEND calls that mean something.
 constexpr uint32_t RA_LIST_END = 0x001303F4u, RA_OBJECT = 0x001301E4u, RA_LAYER_END = 0x00130220u;
 
@@ -81,7 +81,10 @@ void patch(Emu& e, uint32_t st, uint32_t at, uint32_t tag) {
     if (e.mem.read32(p + 8) == 0x7Fu && e.mem.read32(p) == HUD_CENTRE) e.mem.write32(p, tag);   // (dropped when the buffer was full)
 }
 
+bool is_lens(const Element& b) { return b.layer == 2 && b.prio == 145 && b.pass == 0; }
+
 uint32_t place(const Element& b) {
+    if (is_lens(b)) return HUD_DONE;
     if (b.layer != 2 || b.empty() || !edges) return HUD_CENTRE;
     if (b.prio == 239) {
         if (b.column_right || b.column_left) return b.column_right ? HUD_RIGHT : HUD_LEFT;
@@ -118,8 +121,35 @@ void look(Emu& e) {   // the packet about to be added: coordinate system, group 
     }
 }
 
-// The sniper scope and the binoculars: a lens shape with markings, a dark surround and a tint, all
-// made for 4:3. Their view is narrowed here, not in Gs::submit_draw, so that the surround isn't
+// The text chain (per string a GIF packet with its font and colour, then one with its letters): the item
+// and weapon boxes' text, their help window, and names of items on the ground. Those follow the item, so
+// they are narrowed around their own middle. A string's tag replaces its PRIM write, which moves into the GIF tag.
+void strings(Emu& e) {
+    uint32_t at = (e.mem.read32(PACKET + 4) & 0x1FFFFFF) + 16, dma = e.mem.read32(at);   // (after the common settings)
+    if (dma >> 28 != 6) return;
+    uint32_t p = at + 16, end = p + (dma & 0xFFFF) * 16, set = 0;
+    while (p < end) {
+        uint32_t tag = p, n = e.mem.read32(p) & 0x7FFF, hi = e.mem.read32(p + 4), regs = hi >> 28;
+        p += 16;
+        if ((hi >> 26 & 3) == 0) {
+            if (n == 4 && (e.mem.read32(p + 56) & ~0x7Fu) == 0) set = tag;
+            p += n * 16;
+            continue;
+        }
+        if (set && n && regs == 4) {                        // letters: UV, XYZ, UV, XYZ
+            uint32_t prim = set + 64, font = e.mem.read32(set + 36) >> 24 & 31, colour = e.mem.read32(set + 48) & 0xFFFFFF;
+            float a = e.mem.read16(p + 8) / 16.0f - 1792, b = e.mem.read16(p + n * 32 - 8) / 16.0f - 1792;
+            uint32_t way = font == 1 && colour != 0x8CA0A0 ? hud_about((a + b) / 2) : boxes;   // (that colour: the help window's title)
+            if (e.mem.read32(prim + 8) == 0) e.mem.write32(set + 4, e.mem.read32(set + 4) | 1 << 14 | e.mem.read32(prim) << 15);
+            e.mem.write32(prim, way); e.mem.write32(prim + 8, 0x7F);
+        }
+        set = 0;
+        p += (n * regs + 1) / 2 * 16;
+    }
+}
+
+// The sniper scope, the binoculars and the thermal goggles in first person: a lens shape with markings,
+// a dark surround and a tint, all made for 4:3. Their view is narrowed here, not in Gs::submit_draw, so that the surround isn't
 // clipped too early; what reaches past the screen stays where it was, so it still covers the picture.
 void lens(Emu& e) {
     uint32_t v = e.mem.read32(PACKET + 12);
@@ -158,7 +188,8 @@ void install_hud_hooks(Hle& h, bool at_edges) {
         if (ra == RA_LAYER_END) { menu_up = false; boxes = 0; return false; }
         if (ra == RA_OBJECT && !el.open) {
             uint32_t o = e.cpu.r32(16);
-            uint32_t tag = o == TEXT_OBJECT ? boxes : e.mem.read32(o + 0x14) == (146u << 16 | 2) ? HUD_BOXES_CENTRE : 0;   // (146: the binoculars' digits)
+            if (o == TEXT_OBJECT) { strings(e); suffix(e, HUD_CENTRE); prefix(e, boxes); return false; }
+            uint32_t tag = e.mem.read32(o + 0x14) == (146u << 16 | 2) ? HUD_BOXES_CENTRE : 0;   // (146: the binoculars' digits)
             if (tag) { suffix(e, HUD_CENTRE); prefix(e, tag); }
             return false;
         }
@@ -174,7 +205,7 @@ void install_hud_hooks(Hle& h, bool at_edges) {
             return false;
         }
         look(e);
-        if (el.layer == 2 && el.prio == 145 && el.pass == 0) lens(e);
+        if (is_lens(el)) lens(e);
         if (el.layer == 1 && e.mem.read32(PACKET + 12) == 0x64038000u) {   // markers over 3D positions (name tags): around their own point
             if (float x = el.tx * el.unit) prefix(e, hud_about(x));
         } else if (el.starting) {
