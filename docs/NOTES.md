@@ -739,6 +739,11 @@ set MGO_PROG=stage_ntmenu2.bin & ghidra\run_script.cmd ApplyOverlayHeader.java
 **Blocky message font above 1x: fixed.** Titles, help lines, messages and the news were drawn in native-size blocks whenever the memory behind their canvas held a render target (in matches, and in the lobby after one). The scaled renderer reads textures on rendered pages at native positions, and it checked the texture's declared size: text canvases are declared 1024x512 but hold a few lines. It now checks the texels a primitive can sample (`GsGpu::samples_rendered`). Checked on nine states: 1x identical, 3x identical but for the message bar; no measurable speed difference.
 - The font's own pixels are only on or off (canvas levels 0 and 3; PCSX2's memory has the same palette). Smoothing the canvas on upload was tried and dropped: the user prefers the sharp letters.
 
+**Blocky icons and labels in the item / weapon boxes above 1x: fixed.** Their textures (PSMT4HH / PSMT4HL) are in the top 8 bits of the 24-bit depth buffer, which depth writes never touch, but the page counted as rendered, so they were read at native positions. "Rendered" is now kept per page for the low 24 bits and the top 8 separately (`GsGpu::word_parts`).
+- The font's transparent colour is green and its letters touch on the sheet: above 1x these textures are filtered with colours weighted by alpha, and letters stop at their own last texel (`hud_texture` in `gs_raster.comp`).
+- They stay out of the decoded-texture cache: decoding them cost 6% of the speed.
+- Checked on four states: 1x identical, 3x only the boxes and the binoculars' digits change; same speed.
+
 ## Decoded-texture cache
 
 **Done (`gs_gpu.cpp`, `gs_raster.comp`; `MGO_TEX_CACHE=0` turns it off).** Every texel a primitive sampled used to be decoded on the spot (swizzle address, CLUT read, 16/24-bit expansion), four times per bilinear sample, per plane. Now a texture on pages last written by uploads or copies is decoded once into a linear RGBA region of a 64 MB cache buffer, by a decode dispatch (the raster shader's `mode 2`, the same `texel()`) recorded before the segment that first needs it, after the previous segment's barrier plus one barrier of its own. Its primitives carry the region (words 26-28: offset + 1, origin, width) and `texel()` reads one word.

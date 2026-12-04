@@ -210,10 +210,22 @@ struct GsGpu {
     uint32_t scale = 1, planes = 1;
     uint32_t read_plane = 0;                   // the plane a readback copies (screenshots at scale)
     uint32_t slot_W = 2048, slot_H = 1024;     // a display snapshot slot (scaled pixels)
-    // Pages last written by drawing (their planes differ): kind bit 9. One bit per page;
-    // rendered_gen counts changes, so per-primitive checks of an unchanged target or
+    // Pages last written by drawing (their planes differ): kind bit 9. One bit per page, for
+    // the low 24 bits of its words ([0]) and the top 8 ([1]): 24-bit buffers never write the
+    // top ones, where the game keeps textures (the depth buffer's hold the item and weapon
+    // boxes' icons and labels). rendered_gen counts changes, so per-primitive checks of an unchanged target or
     // texture are answered from the last one (mark_target / tex_rendered).
-    uint64_t rendered[8] = {};
+    uint64_t rendered[2][8] = {};
+    // The parts of a word a format uses: bit 0 the low 24 bits, bit 1 the top 8.
+    static uint32_t word_parts(uint32_t psm) {
+        switch (psm) {
+            case PSMCT24: case PSMZ24: return 1;
+            case PSMT8H: case PSMT4HL: case PSMT4HH: return 2;
+            default: return 3;
+        }
+    }
+    uint64_t rendered_word(uint32_t w, uint32_t parts) const { return (parts & 1 ? rendered[0][w] : 0) | (parts & 2 ? rendered[1][w] : 0); }
+    bool page_rendered(uint32_t p, uint32_t parts) const { return ((rendered_word(p >> 6, parts) >> (p & 63)) & 1) != 0; }
     uint64_t rendered_gen = 1;
     // f(word, mask) for the pages of a span (wrapping at 512), word by word; stops when f returns true.
     template <class F> static bool span_words(Gs::PageSpan s, F f) {
@@ -225,22 +237,25 @@ struct GsGpu {
         }
         return false;
     }
-    void mark_pages(Gs::PageSpan s, bool v) {
+    void mark_pages(Gs::PageSpan s, bool v, uint32_t parts) {
         span_words(s, [&](uint32_t w, uint64_t m) {
-            uint64_t o = rendered[w], n = v ? (o | m) : (o & ~m);
-            if (n != o) { rendered[w] = n; rendered_gen++; }
+            for (uint32_t i = 0; i < 2; i++) {
+                if (!((parts >> i) & 1)) continue;
+                uint64_t o = rendered[i][w], n = v ? (o | m) : (o & ~m);
+                if (n != o) { rendered[i][w] = n; rendered_gen++; }
+            }
             return false;
         });
     }
-    bool any_page(Gs::PageSpan s) const { return span_words(s, [&](uint32_t w, uint64_t m) { return (rendered[w] & m) != 0; }); }
-    uint32_t tgt_key[8] = {}, tex_key[5] = {};
+    bool any_page(Gs::PageSpan s, uint32_t parts) const { return span_words(s, [&](uint32_t w, uint64_t m) { return (rendered_word(w, parts) & m) != 0; }); }
+    uint32_t tgt_key[9] = {}, tex_key[5] = {};
     uint64_t tgt_gen = 0, tex_gen = 0;
     bool tex_hit = false;
     // (scaled) the draw's texture pages hold rendered data (read without the plane offset)
     bool tex_rendered(const Gs::DrawCtx& d) {
         uint32_t k[5] = {d.tbp, d.tbw, d.tpsm, d.tw, d.th};
         if (tex_gen == rendered_gen && std::memcmp(k, tex_key, sizeof k) == 0) return tex_hit;
-        tex_hit = any_page(Gs::page_span(d.tbp, d.tbw, d.tpsm, d.tw, d.th));
+        tex_hit = any_page(Gs::page_span(d.tbp, d.tbw, d.tpsm, d.tw, d.th), word_parts(d.tpsm));
         std::memcpy(tex_key, k, sizeof k); tex_gen = rendered_gen;
         return tex_hit;
     }
@@ -251,11 +266,13 @@ struct GsGpu {
     // scale: the texture cache leaves textures on rendered pages to the direct path.
     void mark_target(const Gs::DrawCtx& d) {
         const bool z = d.zte && d.zwrite;
-        uint32_t k[8] = {d.fbp, d.fbw, d.psm, (uint32_t)d.scax1, (uint32_t)d.scay1, z, z ? d.zbp : 0, z ? d.zpsm : 0};
+        // (a 32-bit buffer whose top 8 bits are masked counts as a 24-bit one)
+        const uint32_t fparts = d.psm == PSMCT32 && (d.fbmsk >> 24) == 0xFF ? 1u : word_parts(d.psm);
+        uint32_t k[9] = {d.fbp, d.fbw, d.psm, (uint32_t)d.scax1, (uint32_t)d.scay1, z, z ? d.zbp : 0, z ? d.zpsm : 0, fparts};
         if (tgt_gen == rendered_gen && std::memcmp(k, tgt_key, sizeof k) == 0) return;   // (already marked, nothing cleared since)
         std::memcpy(tgt_key, k, sizeof k);
-        mark_pages(Gs::page_span(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
-        if (z) mark_pages(Gs::page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true);
+        mark_pages(Gs::page_span(d.fbp, d.fbw, d.psm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true, fparts);
+        if (z) mark_pages(Gs::page_span(d.zbp, d.fbw, d.zpsm, (uint32_t)d.scax1 + 1, (uint32_t)d.scay1 + 1), true, word_parts(d.zpsm));
         tgt_gen = rendered_gen;
     }
     // ---- decoded-texture cache (MGO_TEX_CACHE=0: off) ----
@@ -1027,7 +1044,7 @@ bool GsGpu::samples_rendered(const Gs::DrawCtx& d, const uint32_t* w) {
     uint32_t x0, y0, x1, y1;
     if (!texel_rect(d, w, x0, y0, x1, y1)) return true;
     bool drawn = false;
-    rect_pages(d.tbp, d.tbw, d.tpsm, x0, y0, x1, y1, [&](uint32_t p) { drawn |= ((rendered[p >> 6] >> (p & 63)) & 1) != 0; });
+    rect_pages(d.tbp, d.tbw, d.tpsm, x0, y0, x1, y1, [&](uint32_t p) { drawn |= page_rendered(p, word_parts(d.tpsm)); });
     return drawn;
 }
 
@@ -1037,15 +1054,17 @@ bool GsGpu::samples_rendered(const Gs::DrawCtx& d, const uint32_t* w) {
 // is still queued).
 bool GsGpu::tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& job) {
     uint32_t x0, x1, y0, y1;
-    if (!texel_rect(d, w, x0, y0, x1, y1)) { tc_direct++; return false; }
+    if (word_parts(d.tpsm) == 2 || !texel_rect(d, w, x0, y0, x1, y1)) { tc_direct++; return false; }   // (top bits of a buffer: few and small, not worth a decode)
     const bool clut = d.tpsm == PSMT8 || d.tpsm == PSMT8H || d.tpsm == PSMT4 || d.tpsm == PSMT4HL || d.tpsm == PSMT4HH;
     const bool c16 = clut ? (d.cpsm != PSMCT32 && d.cpsm != PSMCT24) : (d.tpsm == PSMCT16 || d.tpsm == PSMCT16S);
     // Newest stamp of these texels' pages (and the CLUT's); ~0u: rendered data (direct).
     auto newest = [&](uint32_t a0, uint32_t b0, uint32_t a1, uint32_t b1) {
         uint32_t g = 0;
         bool drawn = false;
-        auto page = [&](uint32_t p) { g = std::max(g, page_gen[p]); drawn |= ((rendered[p >> 6] >> (p & 63)) & 1) != 0; };
+        uint32_t parts = word_parts(d.tpsm);
+        auto page = [&](uint32_t p) { g = std::max(g, page_gen[p]); drawn |= page_rendered(p, parts); };
         rect_pages(d.tbp, d.tbw, d.tpsm, a0, b0, a1, b1, page);
+        parts = 3;
         if (clut) rect_pages(d.cbp, 1, c16 ? PSMCT16 : PSMCT32, 0, 0, 15, 15, page);
         return drawn ? ~0u : g;
     };
@@ -1148,8 +1167,8 @@ void GsGpu::push(const Gs::GsCmd& c) {
             if (w && h && (c.dir == 0 || c.dir == 2)) {
                 Gs::PageSpan ds = Gs::page_span(dbp, dbw, dpsm, dsax + w, dsay + h);
                 bool src_rendered = false;
-                if (c.dir == 2) src_rendered = any_page(Gs::page_span(bb & 0x3FFF, (bb >> 16) & 0x3F, (bb >> 24) & 0x3F, (pos & 0x7FF) + w, ((pos >> 16) & 0x7FF) + h));
-                mark_pages(ds, src_rendered);
+                if (c.dir == 2) src_rendered = any_page(Gs::page_span(bb & 0x3FFF, (bb >> 16) & 0x3F, (bb >> 24) & 0x3F, (pos & 0x7FF) + w, ((pos >> 16) & 0x7FF) + h), word_parts((bb >> 24) & 0x3F));
+                mark_pages(ds, src_rendered, word_parts(dpsm));
                 stamp_pages(ds);
                 if (c.dir == 0) trx_pages = ds;
             }

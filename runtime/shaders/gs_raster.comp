@@ -154,6 +154,9 @@ uint texel(Ctx d, uint x, uint y) {   // (as Gs::texel)
     }
 }
 
+// Textures in the top 8 bits of 24-bit buffers: the HUD's icons and labels.
+bool hud_texture(Ctx d) { return d.tpsm == PSMT8H || d.tpsm == PSMT4HL || d.tpsm == PSMT4HH; }
+
 uint sample_texture(Ctx d, float u, float v) {   // (as Gs::sample_texture)
     if (d.linear == 0u)
         return texel(d, wrap_coord(int(floor(u)), d.tw, d.wms, d.minu, d.maxu), wrap_coord(int(floor(v)), d.th, d.wmt, d.minv, d.maxv));
@@ -169,6 +172,18 @@ uint sample_texture(Ctx d, float u, float v) {   // (as Gs::sample_texture)
     uint c01 = fy != 0u ? texel(d, xa, yb) : 0u;
     uint c11 = fx != 0u && fy != 0u ? texel(d, xb, yb) : 0u;
     uint outc = 0u;
+    // (scaled) HUD icons and labels: colours weighted by alpha, so that a transparent texel's
+    // colour (green) doesn't show between texels. At native size they're sampled at texel centres.
+    if (g_S > 1u && (fx | fy) != 0u && d.tcc != 0u && hud_texture(d)) {
+        uvec4 wa = uvec4((16u - fx) * (16u - fy), fx * (16u - fy), (16u - fx) * fy, fx * fy) * uvec4(c00 >> 24, c10 >> 24, c01 >> 24, c11 >> 24);
+        uint sum = wa.x + wa.y + wa.z + wa.w;
+        if (sum == 0u) return c00 & 0xFFFFFFu;
+        for (int sh = 0; sh < 24; sh += 8) {
+            uvec4 c = (uvec4(c00, c10, c01, c11) >> sh) & 0xFFu;
+            outc |= ((wa.x * c.x + wa.y * c.y + wa.z * c.z + wa.w * c.w) / sum) << sh;
+        }
+        return outc | ((sum >> 8) << 24);
+    }
     for (int sh = 0; sh < 32; sh += 8) {
         uint top = ((c00 >> sh) & 0xFFu) * (16u - fx) + ((c10 >> sh) & 0xFFu) * fx;
         uint bot = ((c01 >> sh) & 0xFFu) * (16u - fx) + ((c11 >> sh) & 0xFFu) * fx;
@@ -302,8 +317,14 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         float fy = dy > 0.0 ? (float(y) + jy - float(y0) / 16.0) / dy : 0.0;
         float fx = dx > 0.0 ? (float(x) + jx - float(x0) / 16.0) / dx : 0.0;
         uint c = r2.z;
+        float u = u0 + (u1 - u0) * fx, v = v0 + (v1 - v0) * fy;
+        // (scaled) HUD letters (whole texels, centre to centre): not into the next one on the sheet
+        if (g_S > 1u && !rt && d.linear != 0u && hud_texture(d)) {
+            if (u1 > u0 && fract(u0) == 0.5 && fract(u1) == 0.5) u = min(u, u1 - 1.0);
+            if (v1 > v0 && fract(v0) == 0.5 && fract(v1) == 0.5) v = min(v, v1 - 1.0);
+        }
         return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
-                     u0 + (u1 - u0) * fx, v0 + (v1 - v0) * fy, r2.w, phase, texel, float(up[o + 12]));
+                     u, v, r2.w, phase, texel, float(up[o + 12]));
     } else if (kind == 2u) {
         uvec4 r0 = up4[o >> 2], r1 = up4[(o >> 2) + 1u];   // (words 0-7: kind, ctx, X0-X2, Y0-Y2)
         float X0 = uf(r0.z), X1 = uf(r0.w), X2 = uf(r1.x);
