@@ -59,8 +59,8 @@ VK_DEVICE_FNS(DECL)
 #undef DECL
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 
-constexpr uint32_t PRIM_WORDS = 32;    // (as in the shader)
-constexpr uint32_t CTX_WORDS = 48;
+constexpr uint32_t PRIM_WORDS = 28;    // (as in the shader)
+constexpr uint32_t CTX_WORDS = 16;
 constexpr size_t UP_BYTES = 16u << 20;  // upload buffer per ring
 // Segments queued before a submit (MGO_GPU_SEGS; 8 cost ~10% on effect-heavy frames: thermal
 // goggles make ~1,500 segments a frame, and each submit has driver and fence costs).
@@ -91,7 +91,7 @@ struct GsGpu {
     Buffer vram, snap, up, readback;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipe = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE, lean_pipe = VK_NULL_HANDLE;   // the rasterizer, whole and LEAN (see the shader)
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     VkDescriptorSet dset = VK_NULL_HANDLE;
     VkCommandPool cpool = VK_NULL_HANDLE;
@@ -279,8 +279,8 @@ struct GsGpu {
     // Textures on pages last written by uploads or copies (not by drawing) are decoded
     // (swizzle, CLUT, 16/24-bit expansion: the shader's texel()) into linear RGBA regions of
     // `tcache` by decode dispatches recorded before the segment that first needs them; their
-    // primitives then read one word per texel (words 26-28: offset + 1, region origin,
-    // region width). Only the part a primitive can sample is decoded (its texel rectangle
+    // primitives then read one word per texel (words 26, 27: offset + 1, region origin
+    // and width). Only the part a primitive can sample is decoded (its texel rectangle
     // from the vertices' coordinates, in 32-texel steps): the game declares textures at
     // their largest size and refills a texture pool many times a frame. An entry (texture,
     // CLUT, TEXA) keeps one region, decoded at a write generation: every upload / copy stamps
@@ -352,14 +352,14 @@ struct GsGpu {
     bool texel_rect(const Gs::DrawCtx& d, const uint32_t* w, uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const;
     bool samples_rendered(const Gs::DrawCtx& d, const uint32_t* w);
     bool tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& job);
-    struct TriCull { double a[3] = {}, b[3] = {}, c[3] = {}; bool on = false; };   // close_segment: a triangle's edges (inside >= 0)
+    struct TriCull { double a[3] = {}, b[3] = {}, c[3] = {}; bool on = false; uint32_t tiles = 0; };   // close_segment: a triangle's edges (inside >= 0); how many tiles a primitive is in
     std::vector<TriCull> cull;
     std::vector<uint32_t> bin_tmp;   // close_segment: tile records and indices before they're copied up
     std::mutex api;   // the entry points (gs_gpu_*): the GPU worker and the window's show can meet
 
     // ---- work queued since the last submit ----
     struct Region { uint32_t first, count; };   // 64-byte columns
-    struct Seg { uint32_t tiles_off = 0, ntiles = 0, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; uint32_t desc[4] = {}; std::vector<Decode> decodes; };
+    struct Seg { uint32_t tiles_off = 0, ntiles = 0, nlean = 0 /* (its first tiles) */, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; uint32_t desc[4] = {}; std::vector<Decode> decodes; };
     std::vector<Seg> segs;
     size_t up_used = 0;
 
@@ -373,6 +373,10 @@ struct GsGpu {
     std::vector<uint8_t> seg_data;
     std::vector<uint32_t> tile_count = std::vector<uint32_t>(TILES, 0);
     std::vector<uint32_t> touched;
+    std::vector<uint8_t> tile_full = std::vector<uint8_t>(65536);   // close_segment: the tile needs the whole shader
+    bool lean_on = true;   // MGO_GPU_LEAN=0: every tile with the whole shader
+    static bool lean_prim(const Gs::DrawCtx& d, const uint32_t* w);
+    std::vector<uint32_t> tile_hits;   // close_segment: each primitive's tiles, in order (bit 31: wholly inside)
     bool count_stats = true;          // (not when the software renderer also counts)
     // Counted here on the worker and added to Gs's counters at gs_sync (writing them on
     // Gs directly shared a cache line with fields the emulation thread uses per primitive).
@@ -582,6 +586,7 @@ bool GsGpu::init(std::string& info) {
     bool ok = make_buffer(vram, VRAM_BYTES * planes, ssbo | src | dst, false) && make_buffer(snap, VRAM_BYTES * planes, ssbo | dst, false) &&
               make_buffer(readback, VRAM_BYTES, src | dst, true, false, true);
     for (int i = 0; i < RINGS && ok; i++) ok = make_buffer(rings[i].up, UP_BYTES, ssbo, true, true);
+    if (const char* v = std::getenv("MGO_GPU_LEAN")) lean_on = v[0] != '0';
     if (const char* v = std::getenv("MGO_TEX_CACHE")) tc_on = v[0] != '0';
     if (ok && !(tc_on && make_buffer(tcache, (size_t)TC_CHUNKS * TC_CHUNK_WORDS * 4, ssbo, false))) {
         tc_on = false;
@@ -623,7 +628,15 @@ bool GsGpu::init(std::string& info) {
     cpi.layout = layout;
     if (pipe_stats) cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe) != VK_SUCCESS) { info = "pipeline failed"; return false; }
-    if (pipe_stats) {
+    {
+        const VkBool32 lean = VK_TRUE;
+        const VkSpecializationMapEntry me{0, 0, sizeof lean};
+        const VkSpecializationInfo spec{1, &me, sizeof lean, &lean};
+        VkComputePipelineCreateInfo lci = cpi;
+        lci.stage.pSpecializationInfo = &spec;
+        if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &lci, nullptr, &lean_pipe) != VK_SUCCESS) { info = "pipeline failed"; return false; }
+    }
+    if (pipe_stats) for (VkPipeline pipe : {pipe, lean_pipe}) {
         auto props_fn = (PFN_vkGetPipelineExecutablePropertiesKHR)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutablePropertiesKHR");
         auto stats_fn = (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR");
         VkPipelineInfoKHR pinfo{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
@@ -715,17 +728,25 @@ bool GsGpu::init(std::string& info) {
 
 uint32_t GsGpu::ctx_index(const Gs::DrawCtx& d) {
     uint32_t w[CTX_WORDS] = {};
-    w[0] = (uint32_t)d.scax0; w[1] = (uint32_t)d.scax1; w[2] = (uint32_t)d.scay0; w[3] = (uint32_t)d.scay1;
-    w[4] = d.ate; w[5] = d.atst; w[6] = d.aref; w[7] = d.afail; w[8] = d.zte; w[9] = d.ztst;
-    w[10] = d.fbp; w[11] = d.fbw; w[12] = d.psm; w[13] = d.fbmsk; w[14] = d.fb16;
-    w[15] = d.zbp; w[16] = d.zpsm; w[17] = d.zmax; w[18] = d.zwrite;
-    w[19] = d.abe; w[20] = d.sa; w[21] = d.sb; w[22] = d.sc; w[23] = d.sd; w[24] = d.fix;
-    w[25] = d.tme; w[26] = d.tbp; w[27] = d.tbw; w[28] = d.tpsm; w[29] = d.tw; w[30] = d.th;
-    w[31] = d.wms; w[32] = d.wmt; w[33] = d.cbp; w[34] = d.cpsm; w[35] = d.csa; w[36] = d.tfx;
-    w[37] = d.tcc; w[38] = d.four; w[39] = (uint32_t)d.texa; w[40] = (uint32_t)(d.texa >> 32);
-    w[41] = d.minu; w[42] = d.maxu; w[43] = d.minv; w[44] = d.maxv;
-    w[45] = d.linear ? 1u : 0u;
-    w[46] = d.fge ? 1u : 0u; w[47] = d.fogcol;
+    // Packed (the shader's load_vis, load_rest, texel): every field read costs each pixel of every layer.
+    // An alpha test with only one outcome is settled here: never passing + FB_ONLY is how the game
+    // draws translucent things without depth writes.
+    bool ate = d.ate, zwrite = d.zwrite;
+    if (ate && (d.atst == 1 || (d.atst == 5 && d.aref == 0))) ate = false;
+    else if (ate && d.afail == 1 && (d.atst == 0 || (d.atst == 2 && d.aref == 0))) ate = zwrite = false;
+    w[0] = (uint32_t)d.scax0 | (uint32_t)d.scax1 << 16; w[1] = (uint32_t)d.scay0 | (uint32_t)d.scay1 << 16;
+    w[2] = (d.zbp & 0x3FFF) | (d.zpsm & 63) << 14 | (d.fbw & 63) << 20 | (uint32_t)d.zte << 26 | (d.ztst & 3) << 27 | (uint32_t)zwrite << 29;
+    w[3] = d.zmax;
+    w[4] = (d.fbp & 0x3FFF) | (d.psm & 63) << 14 | (uint32_t)d.fb16 << 20 | (uint32_t)d.abe << 21 | d.sa << 22 | d.sb << 24 | d.sc << 26 | d.sd << 28;
+    w[5] = d.fbmsk;
+    w[6] = (uint32_t)ate | d.atst << 1 | d.afail << 4 | d.aref << 6 | d.fix << 14 | (uint32_t)d.tme << 22 | d.tfx << 23 | (d.tcc ? 1u : 0u) << 25 |
+           (d.linear ? 1u : 0u) << 26 | (d.fge ? 1u : 0u) << 27 | (d.four ? 1u : 0u) << 28;
+    w[7] = d.fogcol;
+    w[8] = (d.tbp & 0x3FFF) | (d.tbw & 63) << 14 | (d.tpsm & 63) << 20 | d.wms << 26 | d.wmt << 28;
+    w[9] = d.tw | d.th << 16;
+    w[10] = d.minu | d.maxu << 16; w[11] = d.minv | d.maxv << 16;
+    w[12] = (d.cbp & 0x3FFF) | (d.cpsm & 63) << 14 | (d.csa & 31) << 20;
+    w[13] = (uint32_t)(d.texa & 0xFF) | (uint32_t)((d.texa >> 32) & 0xFF) << 8;
     size_t n = seg_ctx.size() / CTX_WORDS;
     if (n && std::memcmp(w, &seg_ctx[(n - 1) * CTX_WORDS], sizeof w) == 0) return (uint32_t)(n - 1);   // (most primitives share it)
     seg_ctx.insert(seg_ctx.end(), w, w + CTX_WORDS);
@@ -785,23 +806,34 @@ void GsGpu::close_segment() {
         }
         c.on = true;
     }
-    auto hits = [&](size_t p, uint32_t tx, uint32_t ty) {
+    // 0: outside, 1: may be touched, 2: wholly inside (every sample is covered: the shader skips
+    // the exact edge tests; index entries carry it in bit 31).
+    auto hits = [&](size_t p, uint32_t tx, uint32_t ty) -> uint32_t {
         const TriCull& c = cull[p];
-        if (!c.on) return true;
+        if (!c.on) return 1;
         double x0 = tx * 8.0 - 1.0, x1 = tx * 8.0 + 9.0, y0 = ty * 8.0 - 1.0, y1 = ty * 8.0 + 9.0;
-        for (int k = 0; k < 3; k++)
-            if (c.a[k] * (c.a[k] > 0 ? x1 : x0) + c.b[k] * (c.b[k] > 0 ? y1 : y0) + c.c[k] < 0) return false;
-        return true;
+        uint32_t in = 2;
+        for (int k = 0; k < 3; k++) {
+            if (c.a[k] * (c.a[k] > 0 ? x1 : x0) + c.b[k] * (c.b[k] > 0 ? y1 : y0) + c.c[k] < 0) return 0;
+            if (c.a[k] * (c.a[k] > 0 ? x0 : x1) + c.b[k] * (c.b[k] > 0 ? y0 : y1) + c.c[k] <= 0) in = 1;
+        }
+        return in;
     };
     // Bin into tiles: count, offsets for the touched tiles, then fill in order.
     touched.clear();
+    tile_hits.clear();
     size_t entries = 0;
     for (size_t p = 0; p < rects.size(); p++) {
         const Rect& r = rects[p];
+        const uint8_t full = (prims[p * PRIM_WORDS] & 0x2000) == 0;
         for (uint32_t ty = r.ty0; ty <= r.ty1; ty++)
             for (uint32_t tx = r.tx0; tx <= r.tx1; tx++) {
-                if (!hits(p, tx, ty)) continue;
+                uint32_t h = hits(p, tx, ty);
+                if (!h) continue;
                 uint32_t t = ty * 256 + tx;
+                tile_hits.push_back(t | (h & 2) << 30);
+                tile_full[t] |= full;
+                cull[p].tiles++;
                 if (tile_count[t]++ == 0) touched.push_back(t);
                 entries++;
             }
@@ -813,12 +845,14 @@ void GsGpu::close_segment() {
     s.regions = std::move(regions);
     s.decodes = std::move(decodes);
     s.ntiles = (uint32_t)touched.size();
+    s.nlean = (uint32_t)(std::partition(touched.begin(), touched.end(), [&](uint32_t t) { return !tile_full[t]; }) - touched.begin());
+    for (uint32_t i = s.nlean; i < s.ntiles; i++) tile_full[touched[i]] = 0;
     s.nprims = (uint32_t)rects.size();
     if (seg_log && !prims.empty()) {   // (first primitive: kind word, frame base / format, texture base, format)
         s.desc[0] = prims[0];
         if ((prims[0] & 0xFF) <= 2 && !seg_ctx.empty()) {
             const uint32_t* c = &seg_ctx[(size_t)prims[1] * CTX_WORDS];
-            s.desc[1] = c[10] | c[12] << 16; s.desc[2] = c[25] ? c[26] : 0; s.desc[3] = c[28];
+            s.desc[1] = (c[4] & 0x3FFF) | ((c[4] >> 14) & 63) << 16; s.desc[2] = (c[6] >> 22) & 1 ? c[8] & 0x3FFF : 0; s.desc[3] = (c[8] >> 20) & 63;
         }
     }
     uint32_t ctx_off = alloc(seg_ctx.size()), data_off = alloc(seg_data.size() / 4 + 4);
@@ -855,12 +889,9 @@ void GsGpu::close_segment() {
         tile_count[t] = first;
         first += c;
     }
-    for (uint32_t p = 0; p < (uint32_t)rects.size(); p++) {
-        const Rect& r = rects[p];
-        for (uint32_t ty = r.ty0; ty <= r.ty1; ty++)
-            for (uint32_t tx = r.tx0; tx <= r.tx1; tx++)
-                if (hits(p, tx, ty)) ix[tile_count[ty * 256 + tx]++] = p;
-    }
+    const uint32_t* th = tile_hits.data();
+    for (uint32_t p = 0; p < (uint32_t)rects.size(); p++)
+        for (uint32_t n = cull[p].tiles; n; n--, th++) ix[tile_count[*th & 0xFFFF]++] = p | (*th & 0x80000000u);
     for (uint32_t t : touched) tile_count[t] = 0;
     std::memcpy(u + s.tiles_off, tr, (size_t)s.ntiles * 3 * 4);
     std::memcpy(u + s.idx_off, ix, entries * 4);
@@ -934,7 +965,7 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[0] = 1; w[1] = ctx_index(d);
         w[2] = (uint32_t)x0; w[3] = (uint32_t)y0; w[4] = (uint32_t)x1; w[5] = (uint32_t)y1;
         w[6] = fbits(u0); w[7] = fbits(v0); w[8] = fbits(u1); w[9] = fbits(v1);
-        w[10] = rgba(b); w[11] = b.z; w[12] = b.f;
+        w[10] = rgba(b); w[11] = b.z; w[25] = b.f;
         out = rect_of(px0, py0, px1 - 1, py1 - 1);
         scale_rect(d, out);
         if (scale > 1 && d.tme && samples_rendered(d, w)) w[0] |= 0x200; mark_target(d);
@@ -956,12 +987,13 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         w[0] = 2; w[1] = ctx_index(d);
         for (int i = 0; i < 3; i++) {
             w[2 + i] = fbits(X[i]); w[5 + i] = fbits(Y[i]);
-            w[9 + i] = fbits(U[i]); w[12 + i] = fbits(T[i]);
-            w[15 + i] = rgba(*v[i]); w[18 + i] = v[i]->z;
-            w[22 + i] = fbits(Q[i]);
+            w[9 + i] = v[i]->z;
+            w[12 + i] = fbits(U[i]); w[16 + i] = fbits(T[i]); w[20 + i] = fbits(Q[i]);
+            w[15 + i * 4] = rgba(*v[i]);
         }
         w[8] = fbits((float)(1.0 / (double)area));
-        w[21] = (d.gouraud ? 1u : 0u) | (persp ? 2u : 0u);
+        w[0] |= (d.gouraud ? 0x400u : 0u) | (persp ? 0x800u : 0u) | ((v[0]->z | v[1]->z | v[2]->z) >> 30 ? 0u : 0x1000u) |
+                (((int64_t)v[1]->x - v[0]->x) * ((int64_t)v[2]->y - v[0]->y) - ((int64_t)v[2]->x - v[0]->x) * ((int64_t)v[1]->y - v[0]->y) > 0 ? 0x4000u : 0u);
         w[25] = (v[0]->f & 0xFF) | (v[1]->f & 0xFF) << 8 | (v[2]->f & 0xFF) << 16;
         out = rect_of(xs, ys, xe, ye);
         scale_rect(d, out);
@@ -974,11 +1006,17 @@ bool GsGpu::build_draw(const Gs::GsCmd& c, uint32_t* w, Rect& out) {
         float u, t;
         gs.tex_coords(d, p, u, t);
         w[0] = 0; w[1] = ctx_index(d);
-        w[2] = (uint32_t)x; w[3] = (uint32_t)y; w[4] = rgba(p); w[5] = p.z; w[6] = fbits(u); w[7] = fbits(t); w[8] = p.f; mark_target(d);
+        w[2] = (uint32_t)x; w[3] = (uint32_t)y; w[4] = rgba(p); w[5] = p.z; w[6] = fbits(u); w[7] = fbits(t); w[25] = p.f; mark_target(d);
         out = rect_of(x, y, x, y);
         return true;
     }
     return false;
+}
+
+// Can the LEAN shader draw it? (w: its words, with the texture's place in the cache)
+bool GsGpu::lean_prim(const Gs::DrawCtx& d, const uint32_t* w) {
+    auto plain = [](uint32_t psm) { return psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24; };
+    return (w[0] & 0xFF) != 0 && (w[0] & 0x300) == 0 && (!d.tme || w[26]) && plain(d.psm) && !d.fb16 && (!d.zte || plain(d.zpsm));
 }
 
 void GsGpu::push_draw(const Gs::GsCmd& c) {
@@ -994,6 +1032,7 @@ void GsGpu::push_draw(const Gs::GsCmd& c) {
         if (seg_epoch != ep) w[1] = ctx_index(d);   // (the lookup closed the segment)
         if (decode) { job.ctx = w[1]; open_decodes.push_back(job); }
     }
+    if (lean_on && lean_prim(d, w)) w[0] |= 0x2000;
     add_prim(w, r);
 }
 
@@ -1013,10 +1052,10 @@ bool GsGpu::texel_rect(const Gs::DrawCtx& d, const uint32_t* w, uint32_t& x0, ui
     if (kind == 1) { u[0] = uintBitsToFloat(w[6]); v[0] = uintBitsToFloat(w[7]); u[1] = uintBitsToFloat(w[8]); v[1] = uintBitsToFloat(w[9]); n = 2; }
     else if (kind == 0) { u[0] = uintBitsToFloat(w[6]); v[0] = uintBitsToFloat(w[7]); n = 1; }
     else {
-        const bool persp = (w[21] & 2) != 0;
+        const bool persp = (w[0] & 0x800) != 0;
         for (int i = 0; i < 3; i++) {
-            float q = persp ? uintBitsToFloat(w[22 + i]) : 1.0f;
-            u[i] = uintBitsToFloat(w[9 + i]) / q; v[i] = uintBitsToFloat(w[12 + i]) / q;
+            float q = persp ? uintBitsToFloat(w[20 + i]) : 1.0f;
+            u[i] = uintBitsToFloat(w[12 + i]) / q; v[i] = uintBitsToFloat(w[16 + i]) / q;
         }
         n = 3;
     }
@@ -1048,7 +1087,7 @@ bool GsGpu::samples_rendered(const Gs::DrawCtx& d, const uint32_t* w) {
     return drawn;
 }
 
-// A primitive's texture from the cache: words 26-28 set (else left 0: sampled directly).
+// A primitive's texture from the cache: words 26 and 27 set (else left 0: sampled directly).
 // decode: a decode job is needed (job set but for its context, which the caller adds). May
 // close the open segment (texels to decode were written in it) or submit (a chunk to reuse
 // is still queued).
@@ -1081,7 +1120,7 @@ bool GsGpu::tc_lookup(const Gs::DrawCtx& d, uint32_t* w, bool& decode, Decode& j
         tc_last = key; tc_last_e = e; tc_last_ver = tc_ver;
     }
     auto use = [&](const TcEntry& en) {
-        w[26] = en.off + 1; w[27] = en.x0 | en.y0 << 16; w[28] = en.x1 - en.x0 + 1;
+        w[26] = en.off + 1; w[27] = en.x0 | en.y0 << 10 | (en.x1 - en.x0 + 1) << 20;
         tc_chunk_use[en.chunk] = pending_serial();
         tc_hits++;
         return true;
@@ -1289,7 +1328,8 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         vkCmdCopyBuffer(cmd, readback.buf, vram.buf, (uint32_t)cp.size(), cp.data());
         barrier(TR, TRW, CS | TR, RW | TRW);
     }
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    VkPipeline bound = VK_NULL_HANDLE;
+    auto bind = [&](VkPipeline p) { if (p != bound) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bound = p); };
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &dset, 0, nullptr);
     for (const Seg& s : segs) {
         if (s.snap && !s.regions.empty()) {
@@ -1303,6 +1343,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
             barrier(TR, TRW, CS, RW);
         }
         if (!s.decodes.empty()) {   // textures into the cache (they see everything before this segment)
+            bind(pipe);
             for (const Decode& dc : s.decodes) {
                 uint32_t pcv[5] = {dc.ctx, dc.off, dc.x0 | dc.y0 << 16, 2u, dc.w | dc.h << 16};
                 vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, pcv);
@@ -1310,8 +1351,10 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
             }
             barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, CS, VK_ACCESS_SHADER_READ_BIT);
         }
-        for (uint32_t done = 0; done < s.ntiles;) {
-            uint32_t n = std::min<uint32_t>(s.ntiles - done, 65535);
+        for (uint32_t done = 0; done < s.ntiles;) {   // (the lean tiles, then the others: no tile depends on another)
+            const bool lean = done < s.nlean;
+            uint32_t n = std::min<uint32_t>((lean ? s.nlean : s.ntiles) - done, 65535);
+            bind(lean ? lean_pipe : pipe);
             uint32_t pcv[5] = {s.tiles_off + done * 3, s.prims_off, s.idx_off, s.snap ? 1u : 0u, scale};
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, pcv);
             vkCmdDispatch(cmd, n, planes, 1);   // (y: the plane)

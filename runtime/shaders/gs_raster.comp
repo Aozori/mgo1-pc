@@ -25,7 +25,7 @@ layout(std430, binding = 2) readonly buffer Up { uint up[]; };       // primitiv
 // instructions per pixel are a large part of the cost).
 layout(std430, binding = 2) readonly buffer Up4 { uvec4 up4[]; };
 // Decoded texture regions (linear RGBA; gs_gpu.cpp's texture cache), written by decode
-// dispatches (mode 2) and read by the primitives that carry one (words 26-28).
+// dispatches (mode 2) and read by the primitives that carry one (words 26, 27).
 layout(std430, binding = 3) buffer TCache { uint tcache[]; };
 
 layout(push_constant) uniform PC {
@@ -41,14 +41,23 @@ layout(push_constant) uniform PC {
 uint g_base = 0u;            // this plane's first word (plane * 1M)
 uint g_S = 1u, g_i = 0u, g_j = 0u;   // scale, this plane's sub-pixel offset in 1/S pixels
 
-const uint PRIM_WORDS = 32;
-const uint CTX_WORDS = 48;
+const uint PRIM_WORDS = 28;
+
+// The shader is built twice. LEAN draws only what most tiles hold: sprites and triangles with
+// cached (or no) textures into 32- and 24-bit buffers. A GPU gives every invocation the registers
+// the worst path needs, so leaving the rare paths out lets more pixels run at once. The CPU picks
+// the version per tile (gs_gpu.cpp, lean_prim).
+layout(constant_id = 0) const bool LEAN = false;
 
 #include "gs_swizzle.glsl"
 
 uint mem_word(uint a, bool from_snap) { return from_snap ? snap[g_base + a] : vram[g_base + a]; }
 
 uint read_pixel(uint bp, uint bw, uint psm, uint x, uint y, bool from_snap) {
+    if (LEAN) {   // (PSMCT32, PSMZ32; odd: PSMCT24, PSMZ24)
+        uint v = vram[g_base + addr32(bp, bw, x, y)];
+        return (psm & 1u) != 0u ? v & 0xFFFFFFu : v;
+    }
     switch (psm) {
         case PSMCT32: case PSMZ32: return mem_word(addr32(bp, bw, x, y), from_snap);
         case PSMCT24: case PSMZ24: return mem_word(addr32(bp, bw, x, y), from_snap) & 0xFFFFFFu;
@@ -71,6 +80,11 @@ void write_bits(uint w, uint shift, uint mask, uint v) {
 }
 
 void write_pixel(uint bp, uint bw, uint psm, uint x, uint y, uint v) {
+    if (LEAN) {
+        uint a = g_base + addr32(bp, bw, x, y);
+        vram[a] = (psm & 1u) != 0u ? (vram[a] & 0xFF000000u) | (v & 0xFFFFFFu) : v;
+        return;
+    }
     switch (psm) {
         case PSMCT32: case PSMZ32: vram[g_base + addr32(bp, bw, x, y)] = v; break;
         case PSMCT24: case PSMZ24: { uint a = g_base + addr32(bp, bw, x, y); vram[a] = (vram[a] & 0xFF000000u) | (v & 0xFFFFFFu); break; }
@@ -92,30 +106,36 @@ struct Ctx {
     uint fbp, fbw, psm, fbmsk, fb16;
     uint zbp, zpsm, zmax, zwrite;
     uint abe, sa, sb, sc, sd, fix;
-    uint tme, tbp, tbw, tpsm, tw, th, wms, wmt, cbp, cpsm, csa, tfx, tcc, four;
-    uint texa_lo, texa_hi;
+    uint tme, tbp, tbw, tpsm, tw, th, wms, wmt, tfx, tcc, four;
     uint minu, maxu, minv, maxv;
     uint linear;
     uint fge, fogcol;
+    uint ctx;   // its word offset
 };
 
-Ctx load_ctx(uint o) {
-    uvec4 q0 = up4[o >> 2], q1 = up4[(o >> 2) + 1u], q2 = up4[(o >> 2) + 2u], q3 = up4[(o >> 2) + 3u];
-    uvec4 q4 = up4[(o >> 2) + 4u], q5 = up4[(o >> 2) + 5u], q6 = up4[(o >> 2) + 6u], q7 = up4[(o >> 2) + 7u];
-    uvec4 q8 = up4[(o >> 2) + 8u], q9 = up4[(o >> 2) + 9u], q10 = up4[(o >> 2) + 10u], q11 = up4[(o >> 2) + 11u];
-    Ctx c;
-    c.scax0 = int(q0.x); c.scax1 = int(q0.y); c.scay0 = int(q0.z); c.scay1 = int(q0.w);
-    c.ate = q1.x; c.atst = q1.y; c.aref = q1.z; c.afail = q1.w; c.zte = q2.x; c.ztst = q2.y;
-    c.fbp = q2.z; c.fbw = q2.w; c.psm = q3.x; c.fbmsk = q3.y; c.fb16 = q3.z;
-    c.zbp = q3.w; c.zpsm = q4.x; c.zmax = q4.y; c.zwrite = q4.z;
-    c.abe = q4.w; c.sa = q5.x; c.sb = q5.y; c.sc = q5.z; c.sd = q5.w; c.fix = q6.x;
-    c.tme = q6.y; c.tbp = q6.z; c.tbw = q6.w; c.tpsm = q7.x; c.tw = q7.y; c.th = q7.z;
-    c.wms = q7.w; c.wmt = q8.x; c.cbp = q8.y; c.cpsm = q8.z; c.csa = q8.w; c.tfx = q9.x;
-    c.tcc = q9.y; c.four = q9.z; c.texa_lo = q9.w; c.texa_hi = q10.x;
-    c.minu = q10.y; c.maxu = q10.z; c.minv = q10.w; c.maxv = q11.x;
-    c.linear = q11.y;
-    c.fge = q11.z; c.fogcol = q11.w;
-    return c;
+// Packed by the CPU (ctx_index): first what decides whether a pixel is visible, then the rest;
+// the CLUT's part only when a texel is decoded on the spot (texel()).
+void load_vis(uint o, out Ctx d) {
+    uvec4 q = up4[o >> 2];
+    d.ctx = o;
+    d.scax0 = int(q.x & 0xFFFFu); d.scax1 = int(q.x >> 16); d.scay0 = int(q.y & 0xFFFFu); d.scay1 = int(q.y >> 16);
+    d.zbp = q.z & 0x3FFFu; d.zpsm = (q.z >> 14) & 63u; d.fbw = (q.z >> 20) & 63u;
+    d.zte = (q.z >> 26) & 1u; d.ztst = (q.z >> 27) & 3u; d.zwrite = (q.z >> 29) & 1u;
+    d.zmax = q.w;
+}
+
+void load_rest(inout Ctx d) {
+    uvec4 q = up4[(d.ctx >> 2) + 1u], t = up4[(d.ctx >> 2) + 2u];
+    d.fbp = q.x & 0x3FFFu; d.psm = (q.x >> 14) & 63u; d.fb16 = (q.x >> 20) & 1u; d.abe = (q.x >> 21) & 1u;
+    d.sa = (q.x >> 22) & 3u; d.sb = (q.x >> 24) & 3u; d.sc = (q.x >> 26) & 3u; d.sd = (q.x >> 28) & 3u;
+    d.fbmsk = q.y;
+    d.ate = q.z & 1u; d.atst = (q.z >> 1) & 7u; d.afail = (q.z >> 4) & 3u; d.aref = (q.z >> 6) & 0xFFu; d.fix = (q.z >> 14) & 0xFFu;
+    d.tme = (q.z >> 22) & 1u; d.tfx = (q.z >> 23) & 3u; d.tcc = (q.z >> 25) & 1u; d.linear = (q.z >> 26) & 1u; d.fge = (q.z >> 27) & 1u;
+    d.four = (q.z >> 28) & 1u;
+    d.fogcol = q.w;
+    d.tbp = t.x & 0x3FFFu; d.tbw = (t.x >> 14) & 63u; d.tpsm = (t.x >> 20) & 63u; d.wms = (t.x >> 26) & 3u; d.wmt = (t.x >> 28) & 3u;
+    d.tw = t.y & 0xFFFFu; d.th = t.y >> 16;
+    d.minu = t.z & 0xFFFFu; d.maxu = t.z >> 16; d.minv = t.w & 0xFFFFu; d.maxv = t.w >> 16;
 }
 
 uint wrap_coord(int c, uint size, uint mode, uint mn, uint mx) {   // (as Gs::wrap_tex)
@@ -125,42 +145,45 @@ uint wrap_coord(int c, uint size, uint mode, uint mn, uint mx) {   // (as Gs::wr
     return ((uint(c) & mn) | mx) & 1023u;
 }
 
-uint expand16(Ctx d, uint c) {
+uint expand16(uint texa, uint c) {
     uint o = c16to32(c) & 0xFFFFFFu;
-    uint a = (c & 0x8000u) != 0u ? (d.texa_hi & 0xFFu) : (d.texa_lo & 0xFFu);
+    uint a = (c & 0x8000u) != 0u ? (texa >> 8) : (texa & 0xFFu);
     return o | (a << 24);
 }
 
 bool g_snap = false;   // the primitive being drawn reads its texture / CLUT from the snapshot (kind bit 8)
 uint g_toff = 0u;      // its texture region's place in the cache + 1 (word 26), 0: none
-uint g_torg = 0u, g_tstride = 0u;   // the region's first texel (x | y << 16, word 27) and width (word 28)
+uint g_torg = 0u;      // the region's first texel and width (x | y << 10 | width << 20, word 27)
 
 uint texel(Ctx d, uint x, uint y) {   // (as Gs::texel)
-    if (g_toff != 0u) return tcache[g_toff - 1u + (y - (g_torg >> 16)) * g_tstride + (x - (g_torg & 0xFFFFu))];
+    if (LEAN || g_toff != 0u) return tcache[g_toff - 1u + (y - ((g_torg >> 10) & 1023u)) * (g_torg >> 20) + (x - (g_torg & 1023u))];
     bool sn = g_snap;
     uint t = read_pixel(d.tbp, d.tbw, d.tpsm, x, y, sn);
+    if (d.tpsm == PSMCT32) return t;
+    uvec4 q = up4[(d.ctx >> 2) + 3u];   // CLUT, TEXA (TA0 | TA1 << 8)
+    uint cbp = q.x & 0x3FFFu, cpsm = (q.x >> 14) & 63u, csa = (q.x >> 20) & 31u, texa = q.y;
     switch (d.tpsm) {
-        case PSMCT32: return t;
-        case PSMCT24: return (t & 0xFFFFFFu) | ((d.texa_lo & 0xFFu) << 24);
-        case PSMCT16: case PSMCT16S: return expand16(d, t);
+        case PSMCT24: return (t & 0xFFFFFFu) | ((texa & 0xFFu) << 24);
+        case PSMCT16: case PSMCT16S: return expand16(texa, t);
         case PSMT8: case PSMT8H: case PSMT4: case PSMT4HL: case PSMT4HH: {
             uint cx, cy;
-            if (d.four != 0u) { cx = (t & 7u) + (d.csa & 1u) * 8u; cy = ((t >> 3) & 1u) + ((d.csa >> 1) & 7u) * 2u; }
+            if (d.four != 0u) { cx = (t & 7u) + (csa & 1u) * 8u; cy = ((t >> 3) & 1u) + ((csa >> 1) & 7u) * 2u; }
             else { uint i = (t & 0xE7u) | ((t & 0x08u) << 1) | ((t & 0x10u) >> 1); cx = i & 15u; cy = i >> 4; }
-            if (d.cpsm == PSMCT32 || d.cpsm == PSMCT24) return read_pixel(d.cbp, 1u, PSMCT32, cx, cy, sn);
-            return expand16(d, read_pixel(d.cbp, 1u, d.cpsm == PSMCT16S ? PSMCT16S : PSMCT16, cx, cy, sn));
+            if (cpsm == PSMCT32 || cpsm == PSMCT24) return read_pixel(cbp, 1u, PSMCT32, cx, cy, sn);
+            return expand16(texa, read_pixel(cbp, 1u, cpsm == PSMCT16S ? PSMCT16S : PSMCT16, cx, cy, sn));
         }
         default: return t;
     }
 }
 
 // Textures in the top 8 bits of 24-bit buffers: the HUD's icons and labels.
-bool hud_texture(Ctx d) { return d.tpsm == PSMT8H || d.tpsm == PSMT4HL || d.tpsm == PSMT4HH; }
+bool hud_texture(Ctx d) { return !LEAN && (d.tpsm == PSMT8H || d.tpsm == PSMT4HL || d.tpsm == PSMT4HH); }
 
 uint sample_texture(Ctx d, float u, float v) {   // (as Gs::sample_texture)
     if (d.linear == 0u)
         return texel(d, wrap_coord(int(floor(u)), d.tw, d.wms, d.minu, d.maxu), wrap_coord(int(floor(v)), d.th, d.wmt, d.minv, d.maxv));
-    int iu = int(floor((u - 0.5) * 16.0)), iv = int(floor((v - 0.5) * 16.0));
+    precise float su = (u - 0.5) * 16.0, sv = (v - 0.5) * 16.0;
+    int iu = int(floor(su)), iv = int(floor(sv));
     int x0 = iu >> 4, y0 = iv >> 4;
     uint fx = uint(iu) & 15u, fy = uint(iv) & 15u;
     uint xa = wrap_coord(x0, d.tw, d.wms, d.minu, d.maxu), xb = wrap_coord(x0 + 1, d.tw, d.wms, d.minu, d.maxu);
@@ -184,16 +207,24 @@ uint sample_texture(Ctx d, float u, float v) {   // (as Gs::sample_texture)
         }
         return outc | ((sum >> 8) << 24);
     }
-    for (int sh = 0; sh < 32; sh += 8) {
-        uint top = ((c00 >> sh) & 0xFFu) * (16u - fx) + ((c10 >> sh) & 0xFFu) * fx;
-        uint bot = ((c01 >> sh) & 0xFFu) * (16u - fx) + ((c11 >> sh) & 0xFFu) * fx;
-        outc |= ((top * (16u - fy) + bot * fy) >> 8) << sh;
-    }
-    return outc;
+    // Two channels per multiply: the four weights add up to 256, so a channel's sum fits 16 bits.
+    uint w11 = fx * fy, w10 = fx * 16u - w11, w01 = fy * 16u - w11, w00 = 256u - w10 - w01 - w11;
+    uint rb = (c00 & 0xFF00FFu) * w00 + (c10 & 0xFF00FFu) * w10 + (c01 & 0xFF00FFu) * w01 + (c11 & 0xFF00FFu) * w11;
+    uint ga = ((c00 >> 8) & 0xFF00FFu) * w00 + ((c10 >> 8) & 0xFF00FFu) * w10 + ((c01 >> 8) & 0xFF00FFu) * w01 + ((c11 >> 8) & 0xFF00FFu) * w11;
+    return ((rb >> 8) & 0xFF00FFu) | (ga & 0xFF00FF00u);
 }
 
-// (Called by shade after its early test, which already decided the scissor and the depth
-// test with the same values: they aren't repeated here.)
+// Outside the scissor or failing the depth test a pixel is discarded whatever its colour, so
+// that is decided first, before colours and texture coordinates are interpolated.
+bool visible(Ctx d, int x, int y, uint z) {
+    if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return false;
+    if (d.zte == 0u || d.ztst == 1u) return true;
+    if (d.ztst == 0u) return false;
+    uint zz = min(z, d.zmax), zd = read_pixel(d.zbp, d.fbw, d.zpsm, uint(x), uint(y), false);
+    return d.ztst == 2u ? zz >= zd : zz > zd;
+}
+
+// (The scissor and the depth test are visible()'s.)
 void put_pixel(Ctx d, int x, int y, uint r, uint g, uint b, uint a, uint zin) {
     bool write_fb = true, write_z = d.zte != 0u && d.zwrite != 0u;
     uint msk = d.fbmsk;
@@ -240,25 +271,11 @@ void put_pixel(Ctx d, int x, int y, uint r, uint g, uint b, uint a, uint zin) {
     if (write_z) write_pixel(d.zbp, d.fbw, d.zpsm, uint(x), uint(y), z);
 }
 
-// phase -1: sample and draw; 0: only sample (returns the texel); 1: draw with `texel`.
-uint shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, float v, uint z, int phase, uint texel, float f) {
-    // Outside the scissor or failing the depth test, a pixel is discarded whatever its colour
-    // (put_pixel), so that is decided first, before the texture is sampled. (phase 0 asks
-    // for the texel itself.)
-    if (phase != 0) {
-        if (x < d.scax0 || x > d.scax1 || y < d.scay0 || y > d.scay1) return 0u;
-        if (d.zte != 0u) {
-            if (d.ztst == 0u) return 0u;
-            if (d.ztst >= 2u) {
-                uint zz = min(z, d.zmax), zd = read_pixel(d.zbp, d.fbw, d.zpsm, uint(x), uint(y), false);
-                if (d.ztst == 2u ? zz < zd : zz <= zd) return 0u;
-            }
-        }
-    }
+// A visible pixel: texture, fog, then put_pixel.
+void shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, float v, uint z, float f) {
     uint R = uint(max(0.0, r)), G = uint(max(0.0, g)), B = uint(max(0.0, b)), A = uint(max(0.0, a));
     if (d.tme != 0u) {
-        uint t = phase == 1 ? texel : sample_texture(d, u, v);
-        if (phase == 0) return t;
+        uint t = sample_texture(d, u, v);
         uint tr = t & 0xFFu, tg = (t >> 8) & 0xFFu, tb = (t >> 16) & 0xFFu, ta = t >> 24;
         if (d.tfx == 0u) {
             R = min(tr * R >> 7, 255u); G = min(tg * G >> 7, 255u); B = min(tb * B >> 7, 255u);
@@ -271,7 +288,6 @@ uint shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, flo
             if (d.tcc != 0u) A = d.tfx == 2u ? min(ta + A, 255u) : ta;
         }
     }
-    if (phase == 0) return 0u;
     if (d.fge != 0u) {   // fog (as Gs's fog()): C = (F * C + (255 - F) * FOGCOL) >> 8
         uint F = uint(clamp(f, 0.0, 255.0)), K = 255u - F;
         R = (F * R + K * (d.fogcol & 0xFFu)) >> 8;
@@ -279,126 +295,49 @@ uint shade(Ctx d, int x, int y, float r, float g, float b, float a, float u, flo
         B = (F * B + K * ((d.fogcol >> 16) & 0xFFu)) >> 8;
     }
     put_pixel(d, x, y, R, G, B, A, z);
-    return 0u;
 }
 
 float uf(uint w) { return uintBitsToFloat(w); }
 
-// Top-left rule on an oriented edge value e (interior > 0) with gradient (a, b):
-// inside, or exactly on a left (a > 0) or top (a == 0, b > 0) edge.
-bool covers(int64_t e, int64_t a, int64_t b) { return e > 0 || (e == 0 && (a > 0 || (a == 0 && b > 0))); }
+// Interpolation is `precise`, with its fused operations spelled out: both builds of the shader must
+// give the same values (passes over the same surface compare depths for equality, and a tile's
+// neighbour may be drawn by the other build).
+float edge(float a, float x, float b, float y) { precise float e = fma(a, x, b * y); return e; }
+float mix3(float w0, float a, float w1, float b, float w2, float c) { precise float m = fma(w0, a, fma(w1, b, w2 * c)); return m; }
+vec4 mix3(float w0, vec4 a, float w1, vec4 b, float w2, vec4 c) { precise vec4 m = fma(vec4(w0), a, fma(vec4(w1), b, w2 * c)); return m; }
+vec4 rgba8(uint c) { return vec4(float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24)); }
+
+// Top-left rule on an oriented edge: e = a * dx + b * dy (interior > 0) is inside, or exactly on
+// a left (a > 0) or top (a == 0, b > 0) edge. e needs up to 40 bits; its float value is off by
+// less than 2^17, so it decides the sign of large ones, and small ones are exact in 32 bits.
+bool covers(int a, int b, int dx, int dy) {
+    float f = float(a) * float(dx) + float(b) * float(dy);
+    if (abs(f) > 16777216.0) return f > 0.0;
+    int e = a * dx + b * dy;
+    return e > 0 || (e == 0 && (a > 0 || (a == 0 && b > 0)));
+}
 
 // ---- primitive kinds ----
-// 0 point:    ctx, x, y, rgba, z, u, v, fog
-// 1 sprite:   ctx, x0, y0, x1, y1 (12.4, window), u0, v0, u1, v1, rgba, z, fog
-// 2 triangle: ctx, X0..2, Y0..2, inv_area, U0..2, T0..2, rgba0..2, z0..2, flags (1 gouraud,
-//             2 perspective: U/T are S*w/T*h, divided per pixel by Q), Q0..2, fog0..2 (bytes)
-// (kinds 0-2: words 26-28 = the texture region's cache offset + 1 (0: none), its origin, its width)
+// 0 point:    ctx, x, y, rgba, z, u, v
+// 1 sprite:   ctx, x0, y0, x1, y1 (12.4, window), u0, v0, u1, v1, rgba, z
+// 2 triangle: ctx, X0..2, Y0..2, inv_area, z0..2, then for each vertex i: U0..2 rgba0, T0..2 rgba1,
+//             Q0..2 rgba2 (bits of the kind word: 0x400 gouraud, 0x800 perspective: U/T are S*w/T*h,
+//             divided per pixel by Q, 0x1000 depths below 2^30, 0x4000 positive area)
+// (kinds 0-2: words 25 = fog (triangles: 3 bytes), 26, 27 = the texture region's cache offset + 1 (0: none), its origin and width)
 // 3 upload:   bp, bw, psm, x0, y0, w, h, first pixel, count, data byte offset, bpp
 // 4 copy:     sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, w, h (source from the snapshot)
 
-uint run_prim(uint o, int x, int y, int phase, uint texel) {
-    uint kind = up[o] & 0xFFu;
-    g_snap = (up[o] & 0x100u) != 0u;
-    // (Coverage is decided before the context and the rest are loaded: most pixels of a
-    // tile list's large primitives are outside them.)
-    if (kind == 1u) {
-        uvec4 r0 = up4[o >> 2], r1 = up4[(o >> 2) + 1u], r2 = up4[(o >> 2) + 2u];   // (words 0-11)
-        int x0 = int(r0.z), y0 = int(r0.w), x1 = int(r1.x), y1 = int(r1.y);
-        float u0 = uf(r1.z), v0 = uf(r1.w), u1 = uf(r2.x), v1 = uf(r2.y);
-        // Covered: the pixel's (plane-offset) corner within [x0, x1) x [y0, y1), in 1/(16 S).
-        int S = int(g_S), sx = x * 16 * S + 16 * int(g_i), sy = y * 16 * S + 16 * int(g_j);
-        if (sx < x0 * S || sx >= x1 * S || sy < y0 * S || sy >= y1 * S) return 0u;
-        Ctx d = load_ctx(r0.y);
-        g_toff = up[o + 26u]; g_torg = up[o + 27u]; g_tstride = up[o + 28u];
-        bool rt = (r0.x & 0x200u) != 0u;   // (a rendered texture: no offset on its coordinates)
-        float jx = rt ? 0.0 : float(g_i) / float(g_S), jy = rt ? 0.0 : float(g_j) / float(g_S);
-        float dx = float(x1 - x0) / 16.0, dy = float(y1 - y0) / 16.0;
-        float fy = dy > 0.0 ? (float(y) + jy - float(y0) / 16.0) / dy : 0.0;
-        float fx = dx > 0.0 ? (float(x) + jx - float(x0) / 16.0) / dx : 0.0;
-        uint c = r2.z;
-        float u = u0 + (u1 - u0) * fx, v = v0 + (v1 - v0) * fy;
-        // (scaled) HUD letters (whole texels, centre to centre): not into the next one on the sheet
-        if (g_S > 1u && !rt && d.linear != 0u && hud_texture(d)) {
-            if (u1 > u0 && fract(u0) == 0.5 && fract(u1) == 0.5) u = min(u, u1 - 1.0);
-            if (v1 > v0 && fract(v0) == 0.5 && fract(v1) == 0.5) v = min(v, v1 - 1.0);
-        }
-        return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
-                     u, v, r2.w, phase, texel, float(up[o + 12]));
-    } else if (kind == 2u) {
-        uvec4 r0 = up4[o >> 2], r1 = up4[(o >> 2) + 1u];   // (words 0-7: kind, ctx, X0-X2, Y0-Y2)
-        float X0 = uf(r0.z), X1 = uf(r0.w), X2 = uf(r1.x);
-        float Y0 = uf(r1.y), Y1 = uf(r1.z), Y2 = uf(r1.w);
-        // Coverage on exact edge values in 1/16 pixel (as Gs::draw_triangle): sample
-        // points on an edge belong to the triangle for which it is a left/top edge.
-        {
-            // (in 1/(16 S) pixel: the plane's sample offset is exact too)
-            int64_t S = int64_t(g_S);
-            int64_t x0 = int64_t(round(X0 * 16.0)) * S, x1 = int64_t(round(X1 * 16.0)) * S, x2 = int64_t(round(X2 * 16.0)) * S;
-            int64_t y0 = int64_t(round(Y0 * 16.0)) * S, y1 = int64_t(round(Y1 * 16.0)) * S, y2 = int64_t(round(Y2 * 16.0)) * S;
-            int64_t px = int64_t(x) * 16 * S + int64_t(g_i) * 16, py = int64_t(y) * 16 * S + int64_t(g_j) * 16;
-            int64_t a0 = y1 - y2, b0 = x2 - x1, a1 = y2 - y0, b1 = x0 - x2, a2 = y0 - y1, b2 = x1 - x0;
-            int64_t e0 = a0 * (px - x1) + b0 * (py - y1);
-            int64_t e1 = a1 * (px - x2) + b1 * (py - y2);
-            int64_t e2 = a2 * (px - x0) + b2 * (py - y0);
-            int64_t s = (b2 * a1 - a2 * b1) > 0 ? int64_t(1) : int64_t(-1);   // orientation (sign of e0+e1+e2)
-            if (!covers(e0 * s, a0 * s, b0 * s) || !covers(e1 * s, a1 * s, b1 * s) || !covers(e2 * s, a2 * s, b2 * s)) return 0u;
-        }
-        Ctx d = load_ctx(r0.y);
-        uvec4 r2 = up4[(o >> 2) + 2u], r3 = up4[(o >> 2) + 3u], r4 = up4[(o >> 2) + 4u], r5 = up4[(o >> 2) + 5u], r6 = up4[(o >> 2) + 6u];
-        float inv_area = uf(r2.x);
-        float qx = float(x) + float(g_i) / float(g_S), qy = float(y) + float(g_j) / float(g_S);   // (this plane's sample; the GS samples at integer pixel positions)
-        // Edge functions relative to a vertex of the edge (small terms near the triangle).
-        float w0 = ((Y1 - Y2) * (qx - X1) + (X2 - X1) * (qy - Y1)) * inv_area;
-        float w1 = ((Y2 - Y0) * (qx - X2) + (X0 - X2) * (qy - Y2)) * inv_area;
-        float w2 = 1.0 - w0 - w1;
-        // Texture coordinates of a rendered texture: at the pixel's own position without the offset.
-        float t0 = w0, t1 = w1, t2 = w2;
-        if ((r0.x & 0x200u) != 0u && (g_i | g_j) != 0u) {
-            float cx = float(x), cy = float(y);
-            t0 = ((Y1 - Y2) * (cx - X1) + (X2 - X1) * (cy - Y1)) * inv_area;
-            t1 = ((Y2 - Y0) * (cx - X2) + (X0 - X2) * (cy - Y2)) * inv_area;
-            t2 = 1.0 - t0 - t1;
-        }
-        uint ca = r3.w, cb = r4.x, cc = r4.y;
-        float r, g, bb, al;
-        uint flags = r5.y;
-        if ((flags & 1u) != 0u) {
-            r = w0 * float(ca & 0xFFu) + w1 * float(cb & 0xFFu) + w2 * float(cc & 0xFFu);
-            g = w0 * float((ca >> 8) & 0xFFu) + w1 * float((cb >> 8) & 0xFFu) + w2 * float((cc >> 8) & 0xFFu);
-            bb = w0 * float((ca >> 16) & 0xFFu) + w1 * float((cb >> 16) & 0xFFu) + w2 * float((cc >> 16) & 0xFFu);
-            al = w0 * float(ca >> 24) + w1 * float(cb >> 24) + w2 * float(cc >> 24);
-        } else {
-            r = float(cc & 0xFFu); g = float((cc >> 8) & 0xFFu); bb = float((cc >> 16) & 0xFFu); al = float(cc >> 24);
-        }
-        // Depth relative to vertex 2 (float differences, integer base).
-        int64_t za = int64_t(r4.z), zb = int64_t(r4.w), zc = int64_t(r5.x);
-        float zf = w0 * float(za - zc) + w1 * float(zb - zc);
-        int64_t z = clamp(zc + int64_t(floor(zf)), int64_t(0), int64_t(4294967295L));
-        float uu = t0 * uf(r2.y) + t1 * uf(r2.z) + t2 * uf(r2.w);
-        float tt = t0 * uf(r3.x) + t1 * uf(r3.y) + t2 * uf(r3.z);
-        if ((flags & 2u) != 0u) {   // perspective: S, T, Q interpolated, divided per pixel
-            float iq = 1.0 / (t0 * uf(r5.z) + t1 * uf(r5.w) + t2 * uf(r6.x));
-            uu *= iq; tt *= iq;
-        }
-        g_toff = r6.z; g_torg = r6.w;   // (words 26, 27)
-        g_tstride = up[o + 28u];
-        uint fw = r6.y;   // fog, interpolated whatever the shading mode
-        float ff = d.fge != 0u ? w0 * float(fw & 0xFFu) + w1 * float((fw >> 8) & 0xFFu) + w2 * float((fw >> 16) & 0xFFu) : 255.0;
-        return shade(d, x, y, r, g, bb, al, uu, tt, uint(z), phase, texel, ff);
-    } else if (kind == 0u) {
-        if (x != int(up[o + 2]) || y != int(up[o + 3])) return 0u;
-        Ctx d = load_ctx(up[o + 1]);
-        g_toff = up[o + 26u]; g_torg = up[o + 27u]; g_tstride = up[o + 28u];
-        uint c = up[o + 4];
-        return shade(d, x, y, float(c & 0xFFu), float((c >> 8) & 0xFFu), float((c >> 16) & 0xFFu), float(c >> 24),
-                     uf(up[o + 6]), uf(up[o + 7]), up[o + 5], phase, texel, float(up[o + 8]));
-    } else if (kind == 3u) {
+bool g_inside = false;   // the tile is wholly inside the triangle being drawn
+
+void run_prim(uint o, int x, int y) {
+    uvec4 r0 = up4[o >> 2];
+    uint kind = r0.x & 0xFFu;
+    if (!LEAN && kind == 3u) {
         uint bp = up[o + 1], bw = up[o + 2], psm = up[o + 3], x0 = up[o + 4], y0 = up[o + 5], w = up[o + 6], h = up[o + 7];
         uint dx = (uint(x) - x0) & 2047u, dy = (uint(y) - y0) & 2047u;
-        if (dx >= w || dy >= h) return 0u;
+        if (dx >= w || dy >= h) return;
         uint i = dy * w + dx, first = up[o + 8], count = up[o + 9];
-        if (i < first || i >= first + count) return 0u;
+        if (i < first || i >= first + count) return;
         uint bpp = up[o + 11];
         uint bit = up[o + 10] * 8u + (i - first) * bpp;
         uint lo = up[bit >> 5], hi = up[(bit >> 5) + 1u];
@@ -406,20 +345,122 @@ uint run_prim(uint o, int x, int y, int phase, uint texel) {
         uint v = sh == 0u ? lo : (lo >> sh) | (hi << (32u - sh));
         if (bpp < 32u) v &= (1u << bpp) - 1u;
         write_pixel(bp, bw, psm, uint(x), uint(y), v);
-        return 0u;
-    } else if (kind == 4u) {
+        return;
+    }
+    if (!LEAN && kind == 4u) {
         uint dbp = up[o + 6], dbw = up[o + 7], dpsm = up[o + 8], dsax = up[o + 9], dsay = up[o + 10], w = up[o + 11], h = up[o + 12];
         uint dx = (uint(x) - dsax) & 2047u, dy = (uint(y) - dsay) & 2047u;
-        if (dx >= w || dy >= h) return 0u;
+        if (dx >= w || dy >= h) return;
         uint v = read_pixel(up[o + 1], up[o + 2], up[o + 3], (up[o + 4] + dx) & 2047u, (up[o + 5] + dy) & 2047u, true);
         write_pixel(dbp, dbw, dpsm, uint(x), uint(y), v);
+        return;
     }
-    return 0u;
+    g_snap = (r0.x & 0x100u) != 0u;
+    // Coverage and depth first, before the context and the rest are loaded: most pixels of a
+    // tile list's large primitives are outside them or hidden.
+    uvec4 r1 = up4[(o >> 2) + 1u], r2 = up4[(o >> 2) + 2u];   // (words 4-11)
+    float inv_area = 0.0;
+    precise float w0 = 0.0, w1 = 0.0;   // (triangles)
+    uint z;
+    if (kind == 2u) {
+        float X0 = uf(r0.z), X1 = uf(r0.w), X2 = uf(r1.x);
+        float Y0 = uf(r1.y), Y1 = uf(r1.z), Y2 = uf(r1.w);
+        // Coverage on exact edge values in 1/16 pixel (as Gs::draw_triangle): sample
+        // points on an edge belong to the triangle for which it is a left/top edge.
+        if (!g_inside) {   // (the CPU marks tiles wholly inside the triangle)
+            // (in 1/(16 S) pixel: the plane's sample offset is exact too)
+            int S = int(g_S);
+            int x0 = int(round(X0 * 16.0)) * S, x1 = int(round(X1 * 16.0)) * S, x2 = int(round(X2 * 16.0)) * S;
+            int y0 = int(round(Y0 * 16.0)) * S, y1 = int(round(Y1 * 16.0)) * S, y2 = int(round(Y2 * 16.0)) * S;
+            int px = (x * S + int(g_i)) * 16, py = (y * S + int(g_j)) * 16;
+            if ((r0.x & 0x4000u) == 0u) {   // (the other way round: swapped, the interior is positive)
+                int t = x1; x1 = x2; x2 = t;
+                t = y1; y1 = y2; y2 = t;
+            }
+            if (!covers(y1 - y2, x2 - x1, px - x1, py - y1) || !covers(y2 - y0, x0 - x2, px - x2, py - y2) ||
+                !covers(y0 - y1, x1 - x0, px - x0, py - y0)) return;
+        }
+        // Edge functions relative to a vertex of the edge (small terms near the triangle), at this
+        // plane's sample (the GS samples at integer pixel positions).
+        precise float qx = float(x) + float(g_i) / float(g_S), qy = float(y) + float(g_j) / float(g_S);
+        inv_area = uf(r2.x);
+        w0 = edge(Y1 - Y2, qx - X1, X2 - X1, qy - Y1) * inv_area;
+        w1 = edge(Y2 - Y0, qx - X2, X0 - X2, qy - Y2) * inv_area;
+        // Depth relative to vertex 2 (float differences, integer base); 64-bit only when it's needed.
+        if ((r0.x & 0x1000u) != 0u) {   // (depths below 2^30: no overflow)
+            int zc = int(r2.w);
+            z = uint(max(zc + int(floor(edge(w0, float(int(r2.y) - zc), w1, float(int(r2.z) - zc)))), 0));
+        } else {
+            int64_t za = int64_t(r2.y), zb = int64_t(r2.z), zc = int64_t(r2.w);
+            float zf = edge(w0, float(za - zc), w1, float(zb - zc));
+            z = uint(clamp(zc + int64_t(floor(zf)), int64_t(0), int64_t(4294967295L)));
+        }
+    } else if (LEAN || kind == 1u) {
+        // Covered: the pixel's (plane-offset) corner within [x0, x1) x [y0, y1), in 1/(16 S).
+        int S = int(g_S), sx = x * 16 * S + 16 * int(g_i), sy = y * 16 * S + 16 * int(g_j);
+        if (sx < int(r0.z) * S || sx >= int(r1.x) * S || sy < int(r0.w) * S || sy >= int(r1.y) * S) return;
+        z = r2.w;
+    } else {
+        if (x != int(r0.z) || y != int(r0.w)) return;
+        z = r1.y;
+    }
+    Ctx d;
+    load_vis(r0.y, d);
+    if (!visible(d, x, y, z)) return;
+    load_rest(d);
+    uvec4 r6 = up4[(o >> 2) + 6u];
+    g_toff = r6.z; g_torg = r6.w;
+    precise float u, v, f = float(r6.y);
+    precise vec4 c;
+    bool rt = (r0.x & 0x200u) != 0u;   // (a rendered texture: no plane offset on its coordinates)
+    if (kind == 2u) {
+        uvec4 r3 = up4[(o >> 2) + 3u], r4 = up4[(o >> 2) + 4u], r5 = up4[(o >> 2) + 5u];
+        precise float w2 = 1.0 - w0 - w1;
+        precise float t0 = w0, t1 = w1, t2 = w2;
+        if (!LEAN && rt && (g_i | g_j) != 0u) {   // (at the pixel's own position)
+            float X0 = uf(r0.z), X1 = uf(r0.w), X2 = uf(r1.x);
+            float Y0 = uf(r1.y), Y1 = uf(r1.z), Y2 = uf(r1.w);
+            t0 = edge(Y1 - Y2, float(x) - X1, X2 - X1, float(y) - Y1) * inv_area;
+            t1 = edge(Y2 - Y0, float(x) - X2, X0 - X2, float(y) - Y2) * inv_area;
+            t2 = 1.0 - t0 - t1;
+        }
+        uint ca = r3.w, cb = r4.w, cc = r5.w;
+        c = rgba8(cc);
+        if ((r0.x & 0x400u) != 0u) c = mix3(w0, rgba8(ca), w1, rgba8(cb), w2, c);
+        u = mix3(t0, uf(r3.x), t1, uf(r3.y), t2, uf(r3.z));
+        v = mix3(t0, uf(r4.x), t1, uf(r4.y), t2, uf(r4.z));
+        if ((r0.x & 0x800u) != 0u) {   // perspective: S, T, Q interpolated, divided per pixel
+            precise float iq = 1.0 / mix3(t0, uf(r5.x), t1, uf(r5.y), t2, uf(r5.z));
+            u *= iq; v *= iq;
+        }
+        uint fw = r6.y;   // fog, interpolated whatever the shading mode
+        f = d.fge != 0u ? mix3(w0, float(fw & 0xFFu), w1, float((fw >> 8) & 0xFFu), w2, float((fw >> 16) & 0xFFu)) : 255.0;
+    } else if (LEAN || kind == 1u) {
+        int x0 = int(r0.z), y0 = int(r0.w), x1 = int(r1.x), y1 = int(r1.y);
+        float u0 = uf(r1.z), v0 = uf(r1.w), u1 = uf(r2.x), v1 = uf(r2.y);
+        float jx = rt ? 0.0 : float(g_i) / float(g_S), jy = rt ? 0.0 : float(g_j) / float(g_S);
+        precise float dx = float(x1 - x0) / 16.0, dy = float(y1 - y0) / 16.0;
+        precise float fy = dy > 0.0 ? (float(y) + jy - float(y0) / 16.0) / dy : 0.0;
+        precise float fx = dx > 0.0 ? (float(x) + jx - float(x0) / 16.0) / dx : 0.0;
+        u = u0 + (u1 - u0) * fx; v = v0 + (v1 - v0) * fy;
+        // (scaled) HUD letters (whole texels, centre to centre): not into the next one on the sheet
+        if (g_S > 1u && !rt && d.linear != 0u && hud_texture(d)) {
+            if (u1 > u0 && fract(u0) == 0.5 && fract(u1) == 0.5) u = min(u, u1 - 1.0);
+            if (v1 > v0 && fract(v0) == 0.5 && fract(v1) == 0.5) v = min(v, v1 - 1.0);
+        }
+        c = rgba8(r2.z);
+    } else {
+        u = uf(r1.z); v = uf(r1.w);
+        c = rgba8(r1.x);
+    }
+    shade(d, x, y, c.r, c.g, c.b, c.a, u, v, z, f);
 }
 
 void main() {
-    if (pc.mode == 2u) {   // decode a texture into the cache (from plane 0: unrendered pages are alike in every plane)
-        Ctx d = load_ctx(pc.tiles);
+    if (!LEAN && pc.mode == 2u) {   // decode a texture into the cache (from plane 0: unrendered pages are alike in every plane)
+        Ctx d;
+        load_vis(pc.tiles, d);
+        load_rest(d);
         uint w = pc.scale & 0xFFFFu, h = pc.scale >> 16, x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
         if (x < w && y < h) tcache[pc.prims + y * w + x] = texel(d, (pc.idx & 0xFFFFu) + x, (pc.idx >> 16) + y);
         return;
@@ -431,5 +472,9 @@ void main() {
     uint t = pc.tiles + gl_WorkGroupID.x * 3u;
     uint tile = up[t], first = up[t + 1], count = up[t + 2];
     int x = int((tile & 255u) * 8u + gl_LocalInvocationID.x), y = int((tile >> 8) * 8u + gl_LocalInvocationID.y);
-    for (uint k = 0u; k < count; k++) run_prim(pc.prims + up[pc.idx + first + k] * PRIM_WORDS, x, y, -1, 0u);
+    for (uint k = 0u; k < count; k++) {
+        uint e = up[pc.idx + first + k];   // (bit 31: the tile is wholly inside the triangle)
+        g_inside = (e & 0x80000000u) != 0u;
+        run_prim(pc.prims + (e & 0x7FFFFFFFu) * PRIM_WORDS, x, y);
+    }
 }
