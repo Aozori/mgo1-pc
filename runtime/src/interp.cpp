@@ -15,13 +15,14 @@
 
 #include "devices.h"
 #include "emu.h"
+#include "gs.h"
 #include "hle.h"
 #include "iop.h"
+#include "decomp/decomp.h"
 #include "kernel.h"
 #include "x64_asm.h"
 #ifdef MGO_RECOMP
 #include "recomp.h"
-#include "decomp/decomp.h"
 #endif
 
 #define WIN32_LEAN_AND_MEAN
@@ -2049,14 +2050,36 @@ void rc_init() {
 
 // A function with a decompiled version, entered at its entry (MGO_DECOMP_CHECK): some calls
 // run both and compare (decomp.cpp); the game always goes on with the original's results.
-// Not when the original stopped, touched hardware or raised an interrupt: that call is
-// inconclusive (and ours isn't run, so nothing happens twice).
+// Not when the original touched hardware or raised an interrupt: that call is inconclusive
+// (and ours isn't run, so nothing happens twice). When it only stopped short (the budget: the
+// next device event), it runs again from the start without one for the comparison, and the
+// game goes on from where it stopped.
 int rc_checked(Emu& e, RcFn& f) {
     decomp::Decomp& d = *f.decomp;
     if (!decomp::check_begin(e, d)) return f.fn(e, f.entry);
     const uint64_t slow0 = rc_slow;
     const int st = f.fn(e, f.entry);
-    decomp::check_end(e, d, st == RC_RET && rc_slow == slow0 && !e.halted && e.dev->irq_epoch == rc_ep);
+    const bool clean = rc_slow == slow0 && !e.halted && e.dev->irq_epoch == rc_ep;
+    if (st == RC_RET || !clean) {
+        decomp::check_end(e, d, st == RC_RET && clean);
+        return st;
+    }
+    if (decomp::at_syscall(e)) {   // (followed to its return as the game goes on)
+        decomp::check_defer(e, d);
+        return st;
+    }
+    struct Run {
+        RcFn* f;
+        uint64_t slow0;
+    } run{&f, slow0};
+    decomp::check_retry(e, d, [](Emu& e, void* p) {
+        const Run& r = *(const Run*)p;
+        const uint64_t target0 = rc_target;
+        rc_target = e.steps + 50000000;   // (a loop that waits for something else: inconclusive)
+        const int st = r.f->fn(e, r.f->entry);
+        rc_target = target0;
+        return st == RC_RET && rc_slow == r.slow0 && !e.halted && e.dev->irq_epoch == rc_ep;
+    }, &run);
     return st;
 }
 
@@ -2256,6 +2279,7 @@ void ee_step(Emu& e) {
     if (c.pc == THREAD_EXIT_MAGIC && e.kernel->current_runnable()) { e.kernel->thread_exit_trap(); bump(); return; }
     if (c.pc == SYSCALL_RETURN_MAGIC) { e.kernel->user_syscall_return(); bump(); return; }
     if (c.pc == IRQ_RETURN_MAGIC) { e.kernel->irq_return(); bump(); return; }
+    if ((c.pc & ~0x3Fu) == CALL_RETURN_MAGIC) return;   // (a call from C++ returned: ee_call takes over)
     // Deliver a pending IOP packet (SIF0 DMA interrupt) between instructions,
     // unless a handler or a user syscall is already running.
     Kernel& k = *e.kernel;
@@ -2323,10 +2347,11 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
         const uint64_t s0 = e.steps;
         const uint64_t ep = e.dev ? e.dev->irq_epoch : 0;
         ee_step(e);
+        if (decomp::g_deferred) decomp::deferred_step(e);   // (a check follows a function through its syscalls)
         if (e.steps == s0 || e.halted) return;   // interrupt delivered, idle skip, ...: one call each, as before
         shrink();
         if (e.steps >= target) return;
-        if (!e.dev || !e.iop || e.dev->irq_epoch != ep || !e.iop->to_ee.empty()) continue;
+        if (decomp::g_deferred || !e.dev || !e.iop || e.dev->irq_epoch != ep || !e.iop->to_ee.empty()) continue;
         uint32_t page = 0xFFFFFFFFu;
         const uint8_t* base = nullptr;
         void** link = nullptr;         // the slot the last compiled block left through (unlinked)
@@ -2428,6 +2453,55 @@ void ee_jit_dump(const std::string& prefix) {
                 std::fprintf(f, "0x%llx 0x%08X %u\n", (unsigned long long)(uintptr_t)b->fn, pc, (unsigned)b->ops.size());
         std::fclose(f);
     }
+}
+
+// ee_call (emu.h). The run is the main loop's (main.cpp): ee_run up to the next device event
+// or 1024 instructions, then the devices. It can be entered from an HLE hook (ee_step, under
+// ee_run) or from recompiled code (check mode): ee_run is re-entered, so what the outer run
+// keeps in globals is put back after. A callee that blocks lets other threads run meanwhile;
+// if one of them calls C++ that calls game code too, the calls can't return in order: the
+// emulator stops there with a message.
+bool ee_call(Emu& e, uint32_t target, uint64_t limit, bool devices) {
+    static uint32_t depth = 0;
+    Cpu& c = e.cpu;
+    if (depth >= 16) { e.halt("ee_call: calls from C++ nested too deep"); return false; }
+    const uint32_t magic = CALL_RETURN_MAGIC + 4 * depth;
+    depth++;
+#ifdef MGO_RECOMP
+    const uint64_t rc_target0 = rc_target, rc_ep0 = rc_ep;
+#endif
+    const uint64_t g_ep0 = g_ep;
+    c.set32s(31, magic);
+    c.pc = target;
+    c.branch_pending = false;
+    bool ok = false;
+    while (!e.halted) {
+        if (c.pc == magic) { ok = true; break; }
+        if ((c.pc & ~0x3Fu) == CALL_RETURN_MAGIC) {
+            e.halt("ee_call: a call from C++ into game code returned out of order (it blocked, and another thread's C++ called game code meanwhile)");
+            break;
+        }
+        if (e.steps >= limit) break;
+        uint64_t t = (e.steps & ~15ull) + 1024;
+        if (e.dev && devices) {
+            const uint64_t ev = std::min(e.dev->cycles_to_next_event(), e.kernel->cycles_to_next_alarm());
+            if (ev != UINT64_MAX) t = std::min(t, e.dev->tick_steps + 16 * std::max<uint64_t>(1, (ev + 15) / 16));
+        }
+        t = std::max(t, (e.steps & ~15ull) + 16);
+        t = std::min(t, limit);
+        const uint64_t before = e.steps;
+        ee_run(e, t - e.steps, devices);
+        if (!devices) continue;
+        if (e.dev) e.dev->sync();
+        if (e.gs && (e.steps & ~15ull) != (before & ~15ull)) e.gs->gs_publish();
+    }
+    depth--;
+#ifdef MGO_RECOMP
+    rc_target = rc_target0;
+    rc_ep = rc_ep0;
+#endif
+    g_ep = g_ep0;
+    return ok;
 }
 
 void ee_code_release() {

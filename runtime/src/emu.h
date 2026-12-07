@@ -22,6 +22,9 @@ constexpr uint32_t THREAD_EXIT_MAGIC = 0x1FC0F000u;
 constexpr uint32_t SYSCALL_RETURN_MAGIC = 0x1FC0F010u;
 // An interrupt/DMA handler returns here; the kernel restores the interrupted context.
 constexpr uint32_t IRQ_RETURN_MAGIC = 0x1FC0F020u;
+// A call from C++ into game code (ee_call) returns here: CALL_RETURN_MAGIC + 4 * depth for
+// nested calls (16 levels). ee_step stops there without running anything.
+constexpr uint32_t CALL_RETURN_MAGIC = 0x1FC0F040u;
 constexpr uint32_t IRQ_STACK_TOP = 0x000FE000u;
 // Stack used while running user-installed syscall handlers (unused kernel RAM).
 constexpr uint32_t KERNEL_STACK_TOP = 0x000FFF00u;
@@ -70,6 +73,11 @@ void ee_step(Emu& emu);
 // Up to `budget` instructions, with ee_step's per-instruction checks skipped while
 // they can't change (same results as calling ee_step that many times).
 void ee_run(Emu& emu, uint64_t budget, bool to_tick = false);   // to_tick: see interp.cpp
+// Call game code from C++ (decompiled functions, src/decomp/): runs the function at target
+// with the arguments already in the registers, as the main loop runs the EE (devices and
+// interrupts go on), until it returns. false: it didn't return before e.steps reached
+// `limit` (the caller's state is then wherever the run stopped) or the emulator halted.
+bool ee_call(Emu& emu, uint32_t target, uint64_t limit = UINT64_MAX, bool devices = true);
 void ee_block_report();   // block cache / recompiler counters (report)
 // Lift the write protection of EE code pages (and count them all as changed): before
 // anything outside this process's user-mode code writes RAM (a savestate read with

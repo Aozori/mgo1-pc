@@ -40,6 +40,8 @@ add_executable(mgo1-run
   src/dbc.cpp
   src/decomp/decomp.cpp
   src/decomp/exe.cpp
+  src/decomp/mem.cpp
+  src/decomp/stage.cpp
   src/netcnf.cpp
   src/window.cpp
   src/ds3.cpp

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <sstream>
 
+#include "decomp/decomp.h"
 #include "devices.h"
 #include "gs.h"
 #include "iop.h"
@@ -133,6 +134,7 @@ static std::string hex(uint32_t v) {
 }
 
 void Kernel::syscall() {
+    if (decomp::syscall_hook(emu)) return;   // (a decompiled function in a check: the original's result)
     if (emu.dev) { emu.dev->sync(); emu.dev->irq_epoch++; }
     Cpu& c = emu.cpu;
     int num = (int)(int32_t)c.r32(3);

@@ -741,7 +741,7 @@ def main():
         for k, (entry, spans, leaders, sh) in enumerate(fns):
             pages = sorted({(q + 4 * j) >> 12 & 0x1FFF for q, c in spans for j in range(c)})
             h = code_hash(img.word(q + 4 * j) for q, c in spans for j in range(c))
-            T('    {0x%08Xu, rc_%s_shard_%02d[%d], %s_S%d, %d, %s_P%d, %d, %s_V%d, 0x%016Xull, %d, 0},\n'
+            T('    {0x%08Xu, rc_%s_shard_%02d[%d], %s_S%d, %d, %s_P%d, %d, %s_V%d, 0x%016Xull, %d, 0, nullptr},\n'
               % (entry, mod, sh, pos[sh], mod, k, len(spans), mod, k, len(pages), mod, k, h, mi))
             pos[sh] += 1
         T('};\nconst RcEntry %s_entries[] = {\n' % mod)

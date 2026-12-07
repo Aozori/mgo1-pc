@@ -525,3 +525,13 @@
 00132348 Draw2D_RunList f                   # (commands, the object before was a list too); s0 = the list object
 00132410 Draw2D_Append f                    # (stream, packet, quadwords): adds a packet to the VIF1 chain
 0023B138 draw2d_command_table l
+001019C0 Stage_AllocSection_maybe f        # (size, owner, align, kind): kind 2 top heap, else pool 0 tagged 0xFF
+00101A38 Stage_AllocDest_maybe f           # (state, section entry): 128-aligned destination, +0x2C
+00101700 Stage_SectionIndex_maybe f        # 0x7F000002 -> 1, 0x7F000003 -> 2, else 0
+00100CE8 Stage_ReadDoneIsr_maybe f         # CD stream completion handler: iSignalSema on the I/O thread's semaphore
+00101050 Stage_IoProgress_maybe f          # bytes of the current read so far (unpacked, or the JSif stream position)
+001012C8 Stage_StopWorker_maybe f          # (work): request kind 3, SignalSema: the I/O thread exits
+00101C98 Stage_Update_maybe f              # (state): Stage_ScheduleSections, 1 while it or the I/O thread is busy
+00101CE0 Stage_EndLoad_maybe f             # (buffer): DeleteSema, frees the buffer and the work area, FlushCache
+00101DF8 Stage_SoundSector_maybe f         # (id): sector of sound section id (0x7F000010 entries), from the file's first
+00101F10 Stage_PlaySound_maybe f           # (id): Snd_Command 0x4C000002 at that section's sector
