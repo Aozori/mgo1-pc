@@ -20,6 +20,8 @@
 // changes the keyboard keys and the controller buttons/axes; see the commented
 // pad.ini at the top of the repository. MGO_PAD_MAP="cross=3,rx=u,..." still
 // overrides controller entries.
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00   // (display scaling functions)
 #include "window.h"
 
 #include "ds3.h"
@@ -414,6 +416,12 @@ struct Window::Impl {
         if (self) {
             switch (m) {
                 case WM_CLOSE: self->closed = true; return 0;
+                case WM_DPICHANGED:   // (moved to a monitor with other display scaling: Windows' suggested size)
+                    if (!self->fs) {
+                        const RECT* s = (const RECT*)l;
+                        SetWindowPos(h, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    return 0;
                 case WM_SETFOCUS: self->focused = true; break;
                 case WM_KILLFOCUS: self->focused = false; for (auto& k : self->keys) k = false; self->kb_release_all(); break;
                 case WM_SETCURSOR:
@@ -692,20 +700,31 @@ bool Window::open(const std::string& title, int client_w, int client_h) {
     wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
     wc.lpszClassName = CLASS_NAME;
     RegisterClassW(&wc);
-    RECT r{0, 0, client_w, client_h};
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    // The window works in real pixels, so Windows doesn't draw it smaller and stretch it when the
+    // display is scaled (125% and so on); its size in windowed mode follows the scaling instead.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const std::string& t = impl->opt.title.empty() ? title : impl->opt.title;
     impl->title = std::wstring(t.begin(), t.end());
     if (impl->opt.public_mode && impl->opt.keyboard) impl->typing = true;   // (the keyboard is the game's USB keyboard)
     // The window and its message loop on their own thread: a drag or resize (Windows' modal
     // move loop) then never stops emulation, presenting, sound or the network.
     std::atomic<int> made{0};   // 1 ok, -1 failed
-    impl->ui = std::thread([this, inst, r, &made] {
+    impl->ui = std::thread([this, inst, client_w, client_h, &made] {
         Impl* d = impl.get();
-        // Centred on the chosen monitor (scaled down to fit it if needed).
+        // Centred on the chosen monitor, at its display scaling (scaled down to fit it if needed).
         RECT mon = d->monitor_rect(d->opt.monitor);
-        int ww = r.right - r.left, wh = r.bottom - r.top;
         int mw = mon.right - mon.left, mh = mon.bottom - mon.top;
+        UINT dpi = 96;
+        if (HMODULE shcore = LoadLibraryW(L"shcore.dll")) {   // (GetDpiForMonitor)
+            using Fn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            UINT dx = 96, dy = 96;
+            if (auto f = (Fn)(void*)GetProcAddress(shcore, "GetDpiForMonitor"))
+                if (f(MonitorFromPoint(POINT{mon.left + mw / 2, mon.top + mh / 2}, MONITOR_DEFAULTTONEAREST), 0, &dx, &dy) == S_OK) dpi = dx;
+            FreeLibrary(shcore);
+        }
+        RECT r{0, 0, MulDiv(client_w, dpi, 96), MulDiv(client_h, dpi, 96)};
+        AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+        int ww = r.right - r.left, wh = r.bottom - r.top;
         if (ww > mw || wh > mh) { double k = std::min((double)mw / ww, (double)mh / wh) * 0.9; ww = (int)(ww * k); wh = (int)(wh * k); }
         d->hwnd = CreateWindowExW(0, CLASS_NAME, d->title.c_str(), WS_OVERLAPPEDWINDOW, mon.left + (mw - ww) / 2, mon.top + (mh - wh) / 2,
                                   ww, wh, nullptr, nullptr, inst, nullptr);
