@@ -113,6 +113,34 @@ without it on seven match states (four stages), and EE RAM after a 1,500-VBlank 
   there once, when the function's first block didn't fit in the budget, would otherwise keep
   bypassing it).
 
+## The stages' shared code
+
+The 14 overlays are the same engine linked 14 times with each stage's own code, so almost no
+function is at the same address with the same words in two stages. `tools/match_stages.py`
+matches them, so each function is decompiled once:
+
+```
+python -I tools/match_stages.py      # disc/overlays/*.bin -> disc/overlays/stage_map.txt
+```
+
+- **Normalized code**: references into the overlay (`j` / `jal` targets, `lui` high halves and
+  the `%lo` parts used with them) are masked; references to the executable stay (they are
+  the same in every stage). No `gp`-relative addressing is used.
+- **Matching** (repeated until nothing changes): normalized code that is unique in each
+  stage; the call graph (matched functions with the same code call the same functions in
+  the same order); position (stages are linked in the same order: between two matched
+  neighbours, what's left is aligned by code). A merge that would put two functions of one
+  stage in one group is refused.
+- **Result**: 8.47M instructions in all 14 stages are **1.16M to decompile (13.7%)**. 5,419
+  functions (487k instructions) are in every stage; 6,969 in more than one (410 of them
+  differ somewhere: stage changes); 5,968 (539k) in one stage only: 75-400 per map stage
+  and 3,869 in `ntmenu2` (the online menu). Checked: in groups whose code is the same in
+  every stage, every call goes to the same group in each stage (2,395 sampled call sites, no
+  exception).
+- `stage_map.txt` lists every function found in more than one stage: a number, its size,
+  `same` / `differs`, and its address in each stage. It holds addresses only, but describes
+  the game's code, so it stays under `disc/`.
+
 ## Next
 
 1. **Fewer fallbacks** (`MGO_RECOMP_LOG`): calls into HLE-hooked functions (call the hook
@@ -120,10 +148,8 @@ without it on seven match states (four stages), and EE RAM after a 1,500-VBlank 
    could run up to the budget instead of being left to the JIT.
 2. **Inline the rest**: MMI, COP1 and VU0 macro instructions as C (from the interpreter's own
    helpers), so `rc_interp` becomes rare.
-3. **One copy of the stage code**: the 14 overlays are the same engine linked 14 times at
-   slightly different addresses (almost no function is at the same address with the same
-   words in two stages). For the decompilation, match functions across stages (instruction
-   shape with addresses masked, call graph) so each is written once.
+3. **One copy of the stage code**: done for the analysis (below); the recompiler still
+   builds each stage on its own.
 4. **Toward decompilation**: names from `ghidra/symbols.txt` in the generated code; a way to
    override a function with a hand-written one, and a differential test that runs both from
    the same savestates.
