@@ -16,8 +16,9 @@
 // updates of running effects, matched by serial or by ID + key; distance attenuation
 // from `a` bits 7-13.
 // Streams: the music player (MTAF) and two VAG stream channels, fed by the EE (see Music / Stream).
-// Not yet: the other Konami functions (sequence volume / pan offsets 0x380-0x382,
-// 0x802, 0x880), the stream latency of waves kept in IOP memory (BVAG), SysEx, reverb.
+// Not modelled: the stream latency of waves kept in IOP memory (BVAG). The driver ignores
+// SysEx and Konami functions missing from its table (0x508, 0x686); the table's others
+// (0x0-0x3, 0x180, 0x300, 0x380-0x382, 0x800 / 0x801, 0x1000) aren't used by this disc.
 #include "snd.h"
 
 #include <algorithm>
@@ -182,6 +183,7 @@ struct Seq;
 struct Voice {
     bool on = false;
     int seq = -1, chan = 0, key = 0;
+    int track = -1;                        // the track that started it (its trim)
     uint64_t age = 0;
     std::shared_ptr<Bank> bank;
     uint32_t blk = 0, loop = 0, end = 0;   // byte offsets in bank->d: next block, loop start, sample data end
@@ -275,6 +277,7 @@ struct Track {
     uint32_t p = 0, end = 0; double next = 0; uint8_t run = 0; bool done = false;
     struct Loop { uint32_t pos = 0; int count = 0; } loops[4];
     int depth = 0;
+    int trim = 0;           // Konami function 0x802: a volume trim for this track's notes (signed 7-bit)
 };
 
 struct Seq {
@@ -642,7 +645,7 @@ struct SoundDriver {
     void start_se(const Cmd& c);
     void konami(int si, Seq& s, Track& t, int ch, uint32_t key, int value);
     void seq_event(int si, Seq& s, Track& t);
-    void note_on(int si, Seq& s, int ch, int key, int vel);
+    void note_on(int si, Seq& s, int ch, int key, int vel, int track);
     void note_off(int si, int ch, int key);
     void update_pitch(int si, int ch);
     void voice_pitch(Voice& v);
@@ -969,6 +972,7 @@ void SoundDriver::konami(int si, Seq& s, Track& t, int ch, uint32_t key, int val
         }
         case 0x15: c.vib_rate = (uint8_t)value; break;    // (as CC21)
         case 0x880: c.x880 = value & 0x7F; break;
+        case 0x802: t.trim = (int8_t)(value << 1) >> 1; break;   // (footsteps 0x3C0-0x3C5 on every map: -16)
         case 0x1A: c.vib_delay = (uint8_t)value; break;   // (as CC26)
         case 0x680: c.start = (uint16_t)((c.start & 0x3F80) | (value & 0x7F)); break;          // sample start (low 7 bits)
         case 0x681: c.start = (uint16_t)((c.start & 0x007F) | ((value & 0x7F) << 7)); break;   // (high 7 bits)
@@ -1011,7 +1015,7 @@ void SoundDriver::seq_event(int si, Seq& s, Track& t) {
         Chan& c = s.ch[ch];
         switch (kind) {
             case 0x80: note_off(si, ch, a); break;
-            case 0x90: if (b) note_on(si, s, ch, a, b); else note_off(si, ch, a); break;
+            case 0x90: if (b) note_on(si, s, ch, a, b, (int)(&t - s.tr.data())); else note_off(si, ch, a); break;
             case 0xB0:
                 switch (a) {
                     case 1: c.vib_depth = (int8_t)b; break;
@@ -1058,7 +1062,7 @@ void SoundDriver::seq_event(int si, Seq& s, Track& t) {
     t.next += vlq(d, t.p, t.end);
 }
 
-void SoundDriver::note_on(int si, Seq& s, int ch, int key, int vel) {
+void SoundDriver::note_on(int si, Seq& s, int ch, int key, int vel, int track) {
     Chan& c = s.ch[ch];
     // The instrument: the channel's key (bank select, program) in the registry. A key no
     // bank provides gets the driver's fallback by its program: 0-5 the matching built-in
@@ -1101,7 +1105,7 @@ void SoundDriver::note_on(int si, Seq& s, int ch, int key, int vel) {
     Voice& v = voices[vi];
     v = Voice{};
     v.on = true;
-    v.seq = si; v.chan = ch; v.key = key;
+    v.seq = si; v.chan = ch; v.key = key; v.track = track;
     v.age = ++age;
     v.bank = bank;
     v.blk = v.loop = start;
@@ -1232,7 +1236,7 @@ void SoundDriver::render(float* out, int frames) {
             // (and the patch's), less the distance; then the trim curve and the pan curve.
             int v7 = (int)((int64_t)v.vel * c.vol * c.expr * (int)(sq.vol * 127.0f + 0.5f) >> 21);
             v7 = v7 * (127 - std::min(127, sq.dist + sq.extra_dist)) / 127;
-            int t = sq.trim + sq.hdr_trim;
+            int t = sq.trim + sq.hdr_trim + (v.track >= 0 && v.track < (int)sq.tr.size() ? sq.tr[(size_t)v.track].trim : 0);
             t = std::clamp(t < 0 ? t * 2 : t * 4, -128, 255);
             float level = (float)(std::max(0.0, curve(v7, t)) / 16383.0);
             if (sq.range == 0 && !sd_pan.empty()) {   // (no range: the channel's pan law gain, sdlib 18)
@@ -1828,7 +1832,8 @@ void snd_stream_command(SoundDriver* s, uint32_t cmd, uint32_t a, uint32_t b, co
             else st.fade_step = (float)((st.target - st.gain) / samples);
             break;
         }
-        default: break;   // (0xCC global modes, 0xD6 reverb, 0xD7 / 0xD8 partial volumes: not yet)
+        default: break;   // (0xCC 3 and 0xD6 with 0, the only ones the game sends, change nothing here: stream reverb
+                          //  needs 0xCC 6, never sent; 0xD7 / 0xD8 partial volumes: not sent)
     }
 }
 
