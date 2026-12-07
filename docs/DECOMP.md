@@ -10,6 +10,7 @@ the starting point); no game data goes in them, and they are committed like any 
 
 Functions live in `runtime/src/decomp/`, a file per subsystem as one becomes clear
 (`mem.cpp`: the block allocator and the top heap; `stage.cpp`: the stage loader;
+`cache.cpp`: the resource cache; `tex.cpp`: the texture registry; `pack.cpp`: resource packs;
 `exe.cpp`: the rest of the executable's, by address). Each
 is registered at its entry address with `DECOMP(address, name, returns)` (`decomp.h`):
 
@@ -105,19 +106,20 @@ In a recompiler build (`MGO_RECOMP=ON`, RECOMP.md), `MGO_DECOMP_CHECK=N` checks 
 decompiled function against the recompiled original as the game runs: at its first N calls,
 then one call in 1000,
 
-1. the state is saved (CPU, 32 MB of RAM, scratchpad);
+1. the state is saved (CPU, VU0's registers and memory, 32 MB of RAM, scratchpad);
 2. the **original** (recompiled) function runs and its results are saved;
 3. the state is put back and the **decompiled** function runs from the same state;
 4. what the caller can see is compared: the declared results (v0, v1, f0), the registers
-   a call must preserve (s0-s7, gp, sp, fp, f20-f31), and all of memory except the callee's
-   own stack frame (64 KB below sp at the call);
+   a call must preserve (s0-s7, gp, sp, fp, f20-f31), VU0's state, and all of memory except
+   the callee's own stack frame (64 KB below sp at the call);
 5. the game goes on with the **original's** results, so a check run stays exactly the run it
    would have been (savestates at the end are byte-identical with and without the check).
 
 A call is **inconclusive** (not compared, and the decompiled function isn't run) when the
-original didn't run through to its return: it touched hardware registers, raised an
-interrupt or stopped at an instruction the recompiler leaves to the interpreter (other than
-a syscall, below). Calls a function makes while another check is running (its callers', or
+original didn't run through to its return: it touched hardware registers (its own code, or
+an instruction the recompiled code hands to the interpreter), raised an interrupt or
+stopped at an instruction the recompiler leaves to the interpreter (other than a syscall,
+below). Calls a function makes while another check is running (its callers', or
 its own callees') aren't checked: one check at a time.
 
 A call that only **ran out of the instruction budget** (the emulator runs at most up to the
@@ -147,9 +149,12 @@ difference: the original didn't.
 The decompiled function's calls run the game's code for real. They start where the original
 did (the same instruction count) and must return before the count the original reached:
 its callees were part of what it ran, so a correct decompiled function always fits. They
-run without device syncs (what those would change isn't put back after the check). A call
-that doesn't return in time ends the check as a difference ("ran past the original's
-instruction count"). Differences print as they happen (the first 5 per function: the registers
+run as the recompiled original did: without device syncs (the devices stay where the game
+is; what they'd change isn't put back after the check) and without interrupts (one pending
+behind a `di` waits, as the original's did, until the game goes on). A call that doesn't
+return in time ends the check as a difference ("ran past the original's instruction
+count"), and so does a syscall in a plain check (one the original didn't make: it's stopped
+there, not run). Differences print as they happen (the first 5 per function: the registers
 and bytes that differ, original/ours), and the report at the end of the run has a line per
 function:
 
@@ -202,13 +207,40 @@ a temporary counter in each branch shows which ones a run reaches.)
   0x00100D80, `Stage_RawSection` 0x00100FB8), `Archive_LoadToc` (0x001013B8) and the stream
   read at 0x00100D10. Compressed sections go through zlib 1.1.3's inflate (0x0017E328-
   0x00180400), a library: left as it is.
+- **The resource cache, whole** (`cache.cpp`, 0x00122B00-0x0012314C): what the game has
+  loaded, by a 32-bit id (a name hash with the kind of resource in its top byte). 16 binary
+  trees by bits 3-6 of the id, 16-byte nodes {left, right, id, value} in blocks of 64 from
+  the allocator with a free list; an id stored again keeps its node and the old entry moves
+  below it. Bit 31 of a stored id is the entry's region, not part of the id. `Cache_Find`,
+  `Cache_Get`, `Cache_Set`, `Cache_Insert`, `Cache_Remove` (with `Cache_TakeMin`,
+  `Cache_FreeNode`), `Cache_Swap`, `Cache_Delete_maybe`, `Cache_NewNode`, `Cache_Reset`,
+  `Cache_FreeAll`, and the handlers by kind (`Cache_AddHandler_maybe`,
+  `Cache_FindHandler_maybe`): `Cache_Load_maybe` gives each resource the stage loader reads
+  to its kind's handler, then caches it unless the handler says not to.
+- **The texture registry** (`tex.cpp`, 0x00127710-0x00128A98): the handler of resource kind 3
+  (`Tex_LoadHandler_maybe`, `Tex_Add_maybe`) gives each texture a 0x360-byte record in a
+  list: its place in VRAM (`Tex_Place_maybe`: textures with header flag 2 one after another
+  in the dynamic part from 0x80000, the others at block 0x2000; `Tex_Relayout_maybe` places
+  them all again), its images' TEX0 words (`Tex_PatchImage_maybe`) and two ready-made sets
+  of GS transfers that upload it, one per frame (`Tex_BuildUploads_maybe`: the pixels in two
+  transfers, then the CLUT, each built by `Gs_ImageUpload_maybe`). Also the lookups
+  (`Tex_Find_maybe`, `Tex_FindImage_maybe`, `Tex_FindImageAny_maybe`, `Tex_Uploads_maybe`,
+  `Tex_Index_maybe`, `Tex_Remove_maybe`), the CLUT each set uploads
+  (`Tex_SelectClut_maybe`, `Tex_ResetClut_maybe`) and the VRAM-to-VRAM copy packet
+  (`Gs_VramCopy_maybe`). Not yet: 0x00128020 (UV maths with FPU rounding) and 0x00128A98
+  (waits for frames and kicks the DMA).
+- **Resource packs** (`pack.cpp`, 0x00103110-0x00103440): a table of {id, offset} and the
+  resources from the next 2 KiB. `Pack_Load_maybe` hands each one to `Cache_Load_maybe`
+  (then lays the textures out again), `Pack_Unload_maybe` takes them out of the texture
+  registry and the cache; packs are a resource kind of their own (0x60, `Pack_Handler_maybe`,
+  `Pack_Init_maybe`) that lists other packs.
 - **Others** (`exe.cpp`): `Stage_NameHash` (0x00123150, 826 callers), `FUN_00124F00`,
   `FUN_00124F38` / `FUN_00124F58` (`FUN_00124F58` isn't called in the test runs: not checked),
   `GifAd_Push_maybe` (0x00140480, GS A+D pairs into a list in the scratchpad), `FUN_00146868`,
   `Pool_Count64_maybe`, `FlagBits_Test_maybe` (0x00179560) and newlib's `__sprint_maybe`.
 - Checked with `MGO_DECOMP_CHECK=100` on the 7 test states (300 VBlanks each) and a cold boot
-  (1,500 VBlanks): about 7,900 compared calls (about 500 of them run again past the
-  budget), **none differ**; the savestates and the boot's RAM and memory card are
+  (1,500 VBlanks): about 12,800 compared calls (about 1,000 of them run again past the
+  budget), **none differ** and none inconclusive; the savestates and the boot's RAM and memory card are
   byte-identical to a build without the recompiler. On the boot every allocator call was
   checked as well (`MGO_DECOMP_ONLY`): 2,425 allocations (11 of them aligned, the stage
   loader's 64- and 128-byte alignment), 1,366 deferred-free flushes, the three pools' setup,
@@ -224,24 +256,44 @@ a temporary counter in each branch shows which ones a run reaches.)
   second boot checks the inner ones without their callers: 7 next-section reads, 3
   compressed reads queued, 3 worker starts, 6 scheduler runs, 1 sound section, none differ.
   `Stage_AllocSection_maybe` isn't called in the boot.
+- The cache, on the boot with every call checked: 755 loads (each through its kind's
+  handler: those run the game's code, some of it with VU0 and behind `di`), 14 handler
+  registrations, about 300 sets (the rest inside the loads' checks), 8 lookups and the 3
+  times it's emptied; on their own, 759 inserts, 754 handler lookups, 8 finds and 56 new
+  nodes. None differ. Not called in the boot: `Cache_Remove` (with `Cache_TakeMin`,
+  `Cache_FreeNode`), `Cache_Swap`, `Cache_Delete_maybe` (stage overlays may call them).
+- The textures, on the boot with every call checked: 130 textures loaded (each check runs
+  its placement, image patches and uploads), about 1,400 CLUT selections and resets, 1,436
+  image and 3,997 texture lookups, 5,380 upload packets and the 2 VRAM copies; on their own,
+  132 placements, 815 image patches, 257 upload sets and 6,076 upload packets. None differ,
+  RAM and memory card identical. The test states add about 500 CLUT and upload calls and the
+  lookups the boot doesn't make (`Tex_FindImageAny_maybe`, `Tex_Index_maybe`). Not called in
+  either: `Tex_Remove_maybe`, `Tex_Relayout_maybe`, `Tex_Uploads_maybe` and the packs but
+  `Pack_Init_maybe` (stage overlays load and unload them).
 - The check was tested by breaking functions on purpose: a wrong hash (`v0` differs on every
   call), a wrong bit in a stored register number (the byte in the scratchpad differs) and a
   wrong flag bit in `Mem_Free` (the block header's byte differs) were all caught, and so was
   a wrong cipher state in `Archive_DecryptWords` (all 69 calls of a boot, 68 of them through
   the rerun past the budget), and a wrong flag stored by `Stage_InitWorker` (all 3
-  `Stage_BeginLoad` calls, compared up to the I/O thread's start). A bug the
+  `Stage_BeginLoad` calls, compared up to the I/O thread's start), and region 1 entries
+  cached with bit 31 set by `Cache_Load_maybe` (all 152 such calls of a boot), and an
+  end-of-packet bit `Tex_BuildUploads_maybe` didn't clear (all 257 calls). A bug the
   runs never trigger isn't (`arg` instead of `arg64` for a value whose upper half is always
   zero here).
 - `--decomp` runs the game with all of them replaced (600 VBlanks on three states and a cold
   boot: thousands of allocations and frees through the C++ allocator; the boot loads its
-  stages through the C++ loader and reaches the online mode's menus). The recompiler doesn't
+  stages through the C++ loader, its resources into the C++ cache and its textures into the
+  C++ registry with C++-built GS uploads, and reaches the
+  online mode's menus with the memory card byte-identical). The recompiler doesn't
   call into hooked functions, so their callers run in the JIT then: slower, not a way to play
   yet.
 
 ## Next
 
-- Whole subsystems, bottom up: what the stage loader's records go to (0x00123078, the chunk
-  tables through 0x00103110), and the other subsystems the boot runs through.
+- Whole subsystems, bottom up: the other resource handlers the cache calls (14 kinds,
+  registered at boot: 0x00143E98 registers five, 0x00162840 three; textures and packs are
+  done), the rest of the texture code (0x00128020, 0x00128A98) and the graphics functions
+  that use the registry, and the other subsystems the boot runs through.
 - Functions that block (a thread waiting on a semaphore): as C++ they'd need a thread of
   their own on the host (a fiber per game thread), so the I/O thread and `Archive_LoadToc`
   can run decompiled.
@@ -249,4 +301,5 @@ a temporary counter in each branch shows which ones a run reaches.)
   game runs more and more of its own code as C++.
 - Overlay functions: one decompiled function per group in `disc/overlays/stage_map.txt`,
   registered at its address in every stage it's in (the check runs in whichever is loaded).
-- Names back into Ghidra: decompiled names added to `ghidra/symbols.txt`.
+- Names back into Ghidra: every decompiled function with a name is in
+  `ghidra/symbols.txt`; the Ghidra project picks them up on its next `ApplySymbols` run.

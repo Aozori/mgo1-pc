@@ -38,10 +38,13 @@ add_executable(mgo1-run
   src/hud.cpp
   src/mc.cpp
   src/dbc.cpp
+  src/decomp/cache.cpp
   src/decomp/decomp.cpp
   src/decomp/exe.cpp
   src/decomp/mem.cpp
+  src/decomp/pack.cpp
   src/decomp/stage.cpp
+  src/decomp/tex.cpp
   src/netcnf.cpp
   src/window.cpp
   src/ds3.cpp

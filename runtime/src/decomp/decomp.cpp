@@ -52,10 +52,13 @@ struct Check {
     bool ours = false;                     // (the decompiled function is running in a check)
     uint64_t limit = 0;                    // (then: where e.steps must stay below, the original's end)
     Cpu c0, c1, c2;
+    Vu0 u0, u1, u2;                        // (VU0's registers and memory: not the CPU's, saved with it)
     std::vector<uint8_t> ram0, ram1, ram2;
     uint8_t spr0[SPR_SIZE], spr1[SPR_SIZE], spr2[SPR_SIZE];
     uint32_t ra0 = 0, sp0 = 0;
     uint64_t steps0 = 0, steps2 = 0;
+    int64_t stray = 0;                     // (a syscall the decompiled function made in a plain check)
+    bool strayed = false;
 };
 Check& chk() {
     static Check c;
@@ -191,6 +194,7 @@ bool check_begin(Emu& e, Decomp& d) {
     if (d.checked + d.inconclusive >= k.every_first && d.calls % 1000) return false;
     k.active = true;
     k.c0 = e.cpu;
+    k.u0 = e.vu0;
     k.ra0 = e.cpu.r32(31);
     k.sp0 = e.cpu.r32(29);
     k.steps0 = e.steps;
@@ -206,12 +210,14 @@ void compare(Emu& e, Decomp& d, bool cut = false) {
     Check& k = chk();
     // (Still active while this function runs: its callees' own checks would overwrite what's saved.)
     k.c1 = e.cpu;
+    k.u1 = e.vu0;
     k.ram1.assign(e.mem.ram.begin(), e.mem.ram.end());
     std::memcpy(k.spr1, e.mem.spr, SPR_SIZE);
     const uint64_t steps1 = e.steps;
     restore(e.mem.ram.data(), k.ram0.data(), RAM_SIZE);
     std::memcpy(e.mem.spr, k.spr0, SPR_SIZE);
     e.cpu = k.c0;
+    e.vu0 = k.u0;
     e.steps = k.steps0;
     Ctx ctx{e};
     k.ours = true;
@@ -228,6 +234,11 @@ void compare(Emu& e, Decomp& d, bool cut = false) {
     const uint64_t hw = hw_accesses(e) - hw0;
     Deferred& df = dfr();
     const bool reached = df.replaying && df.cut_reached;
+    const bool strayed = k.strayed;
+    if (strayed) {   // (stopped at a syscall the original didn't make: not run)
+        e.halted = false;
+        k.strayed = false;
+    }
     if (reached) {   // (stopped at the cut, as it should)
         e.halted = false;
         aborted = 0;
@@ -241,7 +252,8 @@ void compare(Emu& e, Decomp& d, bool cut = false) {
     auto add = [&](const char* fmt, auto... a) {
         if (n < (int)sizeof why - 64) n += std::snprintf(why + n, sizeof why - n, fmt, a...);
     };
-    if (aborted) add(" its call to 0x%08X %s", aborted, halted ? "stopped the emulator" : "ran past the original's instruction count");
+    if (strayed) add(" made syscall %d, the original made none", (int)k.stray);
+    else if (aborted) add(" its call to 0x%08X %s", aborted, halted ? "stopped the emulator" : "ran past the original's instruction count");
     if (hw) add(" touched hardware registers (%llu accesses) the original didn't", (unsigned long long)hw);
     if (df.replaying) {
         if (!df.error.empty()) add(" %s", df.error.c_str());
@@ -261,6 +273,7 @@ void compare(Emu& e, Decomp& d, bool cut = false) {
         for (int r : {16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30}) cmp_gpr(r);
         for (int f = 20; f < 32; f++)
             if (std::memcmp(&a.fpr[f], &b.fpr[f], 4)) add(" f%d", f);
+        if (std::memcmp(&k.u1, &e.vu0, sizeof(Vu0))) add(" VU0 state");
     }
     // Memory, but the callee's stack frame (below sp at the call).
     const uint32_t frame_lo = k.sp0 - 0x10000, frame_hi = k.sp0;
@@ -302,6 +315,7 @@ void check_end(Emu& e, Decomp& d, bool ref_ok) {
     restore(e.mem.ram.data(), k.ram1.data(), RAM_SIZE);
     std::memcpy(e.mem.spr, k.spr1, SPR_SIZE);
     e.cpu = k.c1;
+    e.vu0 = k.u1;
     e.steps = k.limit;   // (the original's end)
     k.active = false;
 }
@@ -310,12 +324,14 @@ void check_retry(Emu& e, Decomp& d, bool (*run_original)(Emu&, void*), void* arg
     Check& k = chk();
     // Where the original stopped: the game goes on from there, whatever the outcome.
     k.c2 = e.cpu;
+    k.u2 = e.vu0;
     k.ram2.assign(e.mem.ram.begin(), e.mem.ram.end());
     std::memcpy(k.spr2, e.mem.spr, SPR_SIZE);
     k.steps2 = e.steps;
     restore(e.mem.ram.data(), k.ram0.data(), RAM_SIZE);
     std::memcpy(e.mem.spr, k.spr0, SPR_SIZE);
     e.cpu = k.c0;
+    e.vu0 = k.u0;
     e.steps = k.steps0;
     const bool ok = run_original(e, arg) && e.cpu.pc == k.ra0;
     if (ok) {
@@ -325,6 +341,7 @@ void check_retry(Emu& e, Decomp& d, bool (*run_original)(Emu&, void*), void* arg
     restore(e.mem.ram.data(), k.ram2.data(), RAM_SIZE);
     std::memcpy(e.mem.spr, k.spr2, SPR_SIZE);
     e.cpu = k.c2;
+    e.vu0 = k.u2;
     e.steps = k.steps2;
     if (ok) {
         k.active = false;
@@ -389,6 +406,7 @@ void deferred_step(Emu& e) {
         restore(e.mem.ram.data(), k.ram1.data(), RAM_SIZE);
         std::memcpy(e.mem.spr, k.spr1, SPR_SIZE);
         e.cpu = k.c1;
+        e.vu0 = k.u1;
         e.steps = k.limit;
         k.active = false;
         return;
@@ -415,6 +433,13 @@ void deferred_step(Emu& e) {
 
 bool syscall_hook(Emu& e) {
     Deferred& df = dfr();
+    if (chk().ours && !df.replaying) {   // (a plain check: the original made none, so it isn't run)
+        Check& k = chk();
+        k.stray = (int64_t)(int32_t)e.cpu.gpr[3].lo;
+        k.strayed = true;
+        e.halted = true;
+        return true;
+    }
     if (df.replaying && chk().ours) {
         const uint64_t num = e.cpu.gpr[3].lo, a[4] = {e.cpu.gpr[4].lo, e.cpu.gpr[5].lo, e.cpu.gpr[6].lo, e.cpu.gpr[7].lo};
         char m[160] = "";

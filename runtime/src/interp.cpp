@@ -2057,9 +2057,11 @@ void rc_init() {
 int rc_checked(Emu& e, RcFn& f) {
     decomp::Decomp& d = *f.decomp;
     if (!decomp::check_begin(e, d)) return f.fn(e, f.entry);
-    const uint64_t slow0 = rc_slow;
+    // (Hardware accesses: the recompiled code's, and those of instructions it leaves to the
+    // interpreter.)
+    const uint64_t slow0 = rc_slow, hw0 = e.mem.hw_reads + e.mem.hw_writes;
     const int st = f.fn(e, f.entry);
-    const bool clean = rc_slow == slow0 && !e.halted && e.dev->irq_epoch == rc_ep;
+    const bool clean = rc_slow == slow0 && e.mem.hw_reads + e.mem.hw_writes == hw0 && !e.halted && e.dev->irq_epoch == rc_ep;
     if (st == RC_RET || !clean) {
         decomp::check_end(e, d, st == RC_RET && clean);
         return st;
@@ -2070,15 +2072,15 @@ int rc_checked(Emu& e, RcFn& f) {
     }
     struct Run {
         RcFn* f;
-        uint64_t slow0;
-    } run{&f, slow0};
+    } run{&f};
     decomp::check_retry(e, d, [](Emu& e, void* p) {
         const Run& r = *(const Run*)p;
-        const uint64_t target0 = rc_target;
+        const uint64_t target0 = rc_target, slow0 = rc_slow, hw0 = e.mem.hw_reads + e.mem.hw_writes;
         rc_target = e.steps + 50000000;   // (a loop that waits for something else: inconclusive)
         const int st = r.f->fn(e, r.f->entry);
         rc_target = target0;
-        return st == RC_RET && rc_slow == r.slow0 && !e.halted && e.dev->irq_epoch == rc_ep;
+        return st == RC_RET && rc_slow == slow0 && e.mem.hw_reads + e.mem.hw_writes == hw0 && !e.halted &&
+               e.dev->irq_epoch == rc_ep;
     }, &run);
     return st;
 }
@@ -2268,10 +2270,15 @@ void rc_report() {
 
 #endif
 
+// A call from C++ in a decompiled function's check (ee_call without devices): it runs as the
+// recompiled original did, which takes no interrupt before it returns (one pending behind a
+// `di` waits until then), so none is delivered inside it either.
+static bool g_call_quiet = false;
+
 void ee_step(Emu& e) {
     Cpu& c = e.cpu;
     Memory& m = e.mem;
-    if (e.dev) e.dev->sync();
+    if (e.dev && !g_call_quiet) e.dev->sync();   // (a check's call: the devices stay where the game is)
     // (Only while the thread still runs: after the trap, with no other thread ready,
     // its context stays loaded and must idle below instead of trapping again forever.)
     // (Kernel entry/exit paths may change what is deliverable: they bump the epoch.)
@@ -2284,7 +2291,7 @@ void ee_step(Emu& e) {
     // unless a handler or a user syscall is already running.
     Kernel& k = *e.kernel;
     const bool kernel_idle = !k.in_irq() && k.syscall_frames.empty();
-    if (kernel_idle && (e.dev && e.iop && e.dev->irq_epoch == k.irq_seen && e.iop->to_ee.empty() ? k.irq_cache : k.irq_pending_cached())) {
+    if (kernel_idle && !g_call_quiet && (e.dev && e.iop && e.dev->irq_epoch == k.irq_seen && e.iop->to_ee.empty() ? k.irq_cache : k.irq_pending_cached())) {
         e.kernel->deliver_irq();
         bump();
         return;
@@ -2471,6 +2478,8 @@ bool ee_call(Emu& e, uint32_t target, uint64_t limit, bool devices) {
     const uint64_t rc_target0 = rc_target, rc_ep0 = rc_ep;
 #endif
     const uint64_t g_ep0 = g_ep;
+    const bool quiet0 = g_call_quiet;
+    if (!devices) g_call_quiet = true;
     c.set32s(31, magic);
     c.pc = target;
     c.branch_pending = false;
@@ -2501,6 +2510,7 @@ bool ee_call(Emu& e, uint32_t target, uint64_t limit, bool devices) {
     rc_ep = rc_ep0;
 #endif
     g_ep = g_ep0;
+    g_call_quiet = quiet0;
     return ok;
 }
 

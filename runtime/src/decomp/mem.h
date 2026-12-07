@@ -15,6 +15,8 @@ uint32_t Mem_Header(Ctx& ctx, uint32_t b);
 uint32_t Mem_Shrink(Ctx& ctx, uint32_t b, uint32_t size);
 // The largest block pool i could hand out. (0x00121728)
 uint32_t Mem_LargestFree(Ctx& ctx, uint32_t i);
+// The block is freed when its last reference goes (flag 0x40). Returns the header. (0x001215B8)
+uint32_t Mem_SetDeferFree(Ctx& ctx, uint32_t b);
 // The block's tag byte. Returns the header. (0x001217A0)
 uint32_t Mem_SetTag(Ctx& ctx, uint32_t b, uint8_t tag);
 

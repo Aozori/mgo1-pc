@@ -535,3 +535,65 @@
 00101CE0 Stage_EndLoad_maybe f             # (buffer): DeleteSema, frees the buffer and the work area, FlushCache
 00101DF8 Stage_SoundSector_maybe f         # (id): sector of sound section id (0x7F000010 entries), from the file's first
 00101F10 Stage_PlaySound_maybe f           # (id): Snd_Command 0x4C000002 at that section's sector
+002847B0 g_ResCache_maybe l                # resource cache: +0 node blocks, +4 free nodes, +8 16 tree roots, +0x48 handler count, +0x4C last handler, +0x50 16 handlers {kind, flags, fn}
+00122B00 Cache_Reset f
+00122B30 Cache_FreeAll f                   # node blocks back to the allocator, then Cache_Reset
+00122B70 Cache_NewNode f                   # (id, value): 16-byte node {left, right, id, value}, blocks of 64 (tag 3)
+00122C50 Cache_Insert f                    # (id, value): same id: the old entry moves below to the right; returns that node or 0
+00122D50 Cache_Find f                      # (id) -> node; bit 31 of ids ignored
+00122DC0 Cache_FreeNode f
+00122DD8 Cache_TakeMin f                   # (link): unlinks the smallest node below it
+00122E18 Cache_Remove f                    # (id, value) -> 1 when removed
+00122F18 Cache_Get f                       # (id) -> value or 0
+00122F48 Cache_Set f                       # (id, value) -> value, or 0 when the id was there
+00122F78 Cache_Delete_maybe f              # tail of Cache_Remove (no caller in the executable)
+00122F90 Cache_Swap f                      # (id, id): swaps the values
+00122FE8 Cache_AddHandler_maybe f          # (kind byte, fn, flags): handler for ids with that top byte; flags bit 31: region 3 too
+00123020 Cache_FindHandler_maybe f
+00123078 Cache_Load_maybe f                # (data, id, region, arg): the kind's handler, then cached unless it returns != 1 (region 0: never)
+00103110 Pack_Load_maybe f                 # (pack, region): {count, {id, offset}...}, data from the next 2 KiB; each entry to Cache_Load; new textures -> Tex_Relayout
+00103238 Pack_Unload_maybe f               # (pack, uncache): textures out of the registry (records freed), entries out of the cache
+00103380 Pack_Get_maybe f                  # (id) -> Cache_Get(id | 0x60000000)
+001033A0 Pack_Handler_maybe f              # cache handler, kind 0x60: region 3 loads the packs it lists
+00103418 Pack_Init_maybe f                 # registers Pack_Handler (also for region 3)
+0023A700 g_TexCount_maybe l                # texture records in g_TexList
+0023A708 g_TexVramCursor_maybe l           # next free word of the dynamic VRAM (starts at 0x80000)
+0023AFD0 g_TexFrame_maybe l                # which of a record's two upload sets is in use
+002CF6D8 g_TexLastId_maybe l
+002CF6E0 g_TexList_maybe l                 # 0x360-byte records: 2 upload sets of 0x190, +0x320 TEX0 base, +0x328 id, +0x32C/+0x330 VRAM blocks, +0x334 header, +0x338 images (0xA0), +0x33C pixels, +0x340 CLUT, +0x344 other CLUT
+00127710 Tex_Add_maybe f                   # (header, id, record): into g_TexList, then Tex_Place
+001277E8 Tex_LoadHandler_maybe f           # cache handler, kind 3: allocates the record (tag 0x10), Tex_Add
+00127850 Tex_Remove_maybe f                # (header) -> record taken out of the list, or 0
+001278E0 Tex_Relayout_maybe f              # every texture placed again from VRAM 0x80000
+00127958 Tex_SelectClut_maybe f            # (frame): the CLUT that set uploads (the other one unless header flag 4)
+001279C0 Tex_ResetClut_maybe f             # every record's other CLUT cleared
+00127A00 Tex_FindImageAny_maybe f          # (name) -> image: dynamic textures first; else the first texture's first image
+00127B28 Tex_FindImage_maybe f             # (texture id, name) -> image: that texture, then the dynamic ones
+00127C38 Tex_Uploads_maybe f               # (id) -> the record's upload set in use
+00127C98 Tex_Find_maybe f                  # (24-bit id) -> record
+00127CF8 Tex_Index_maybe f                 # (id) -> position from the newest (dynamic ones never match)
+00127D60 TexHdr_ClutBlocks_maybe f
+00127D68 TexHdr_Flags_maybe f              # header +0x14: 2 dynamic VRAM, 4 keeps its own CLUT
+00127D70 Gs_ImageUpload_maybe f            # (packet, psm, w|x<<16, h|y<<16, dbp, dbw, src): 0x80-byte host-to-VRAM transfer
+00127F00 Gs_VramCopy_maybe f               # (packet, dbp, dbw, dpsm, dx, dy, sbp, sbw, stack: spsm, sx, sy, w, h, dir): 0x60-byte VRAM-to-VRAM copy
+001287B8 Tex_PatchImage_maybe f            # (id, image, TEX0 base, dynamic): the image's TEX0 words and texture id
+00128828 Tex_Place_maybe f                 # (record): VRAM (dynamic: the cursor; else block 0x2000), images, both upload sets
+00128958 Tex_BuildUploads_maybe f          # (set, block, pixel blocks, pixels, CLUT blocks, CLUT): 3 transfers + DMA end
+00121158 Mem_InitBlock_maybe f
+00121170 Mem_InitPool_maybe f
+001211F0 Mem_Alloc_maybe f
+00121360 Mem_FreeToPool_maybe f
+00121468 Mem_Header_maybe f
+00121488 Mem_AddRef_maybe f
+001214B0 Mem_Release_maybe f
+00121528 Mem_Free_maybe f
+001215B8 Mem_SetDeferFree_maybe f
+001215E0 Mem_FlushDeferred_maybe f
+00121670 Mem_Shrink_maybe f
+00121728 Mem_LargestFree_maybe f
+00121770 Mem_PoolAvail_maybe f
+001217A0 Mem_SetTag_maybe f
+00140480 GifAd_Push_maybe f
+00150AD0 Pool_Count64_maybe f
+00179560 FlagBits_Test_maybe f
+001EFDA8 __sprint_maybe f

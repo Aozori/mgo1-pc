@@ -253,6 +253,12 @@ uint32_t Mem_LargestFree(Ctx& ctx, uint32_t i) {
 }
 
 
+uint32_t Mem_SetDeferFree(Ctx& ctx, uint32_t b) {
+    const uint32_t h = Mem_Header(ctx, b);
+    ctx.w8(h + B_FLAGS, ctx.u8(h + B_FLAGS) | 0x40);
+    return h;
+}
+
 uint32_t Mem_SetTag(Ctx& ctx, uint32_t b, uint8_t tag) {
     const uint32_t h = Mem_Header(ctx, b);
     ctx.w8(h + B_TAG, tag);
@@ -323,11 +329,7 @@ DECOMP(0x00121528, Mem_Free_maybe, RET_V0) {
     ctx.ret(Mem_Free(ctx, ctx.arg(0)));
 }
 
-DECOMP(0x001215B8, Mem_SetDeferFree_maybe, RET_V0) {
-    const uint32_t h = Mem_Header(ctx, ctx.arg(0));
-    ctx.w8(h + B_FLAGS, ctx.u8(h + B_FLAGS) | 0x40);
-    ctx.ret(h);
-}
+DECOMP(0x001215B8, Mem_SetDeferFree_maybe, RET_V0) { ctx.ret(Mem_SetDeferFree(ctx, ctx.arg(0))); }
 
 DECOMP(0x001215E0, Mem_FlushDeferred_maybe, RET_NONE) { Mem_FlushDeferred(ctx); }
 DECOMP(0x00121670, Mem_Shrink_maybe, RET_V0) { ctx.ret(Mem_Shrink(ctx, ctx.arg(0), ctx.arg(1))); }
