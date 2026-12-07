@@ -61,6 +61,33 @@ endforeach()
 target_compile_options(mgo1-run PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Static runtime so the exe runs without the toolchain's DLLs on PATH.
 target_link_options(mgo1-run PRIVATE -static)
+# Static recompiler (docs/RECOMP.md), opt-in: -DMGO_RECOMP=ON translates the game's code from
+# the user's own disc (disc/MGS3_N.unpacked.bin) to C++ in the build directory and builds it
+# in. The result contains code derived from the game: never commit or distribute such a build.
+option(MGO_RECOMP "Build in the statically recompiled game code (local builds only)" OFF)
+if(MGO_RECOMP)
+  set(RC_IMAGE ${CMAKE_CURRENT_SOURCE_DIR}/../disc/MGS3_N.unpacked.bin)
+  set(RC_GEN ${CMAKE_CURRENT_SOURCE_DIR}/../tools/ee_recomp.py)
+  set(RC_DIR ${CMAKE_CURRENT_BINARY_DIR}/recomp)
+  set(RC_SHARDS 16)
+  set(RC_OUT ${RC_DIR}/rc_table.cpp)
+  math(EXPR RC_LAST "${RC_SHARDS} - 1")
+  foreach(N RANGE 0 ${RC_LAST})
+    if(N LESS 10)
+      list(APPEND RC_OUT ${RC_DIR}/rc_0${N}.cpp)
+    else()
+      list(APPEND RC_OUT ${RC_DIR}/rc_${N}.cpp)
+    endif()
+  endforeach()
+  find_program(RC_PYTHON NAMES python python3 REQUIRED)
+  add_custom_command(OUTPUT ${RC_OUT}
+    COMMAND ${RC_PYTHON} -I ${RC_GEN} ${RC_IMAGE} ${RC_DIR} --shards ${RC_SHARDS}
+    DEPENDS ${RC_GEN} ${RC_IMAGE}
+    COMMENT "Recompiling the game's code (tools/ee_recomp.py)")
+  target_sources(mgo1-run PRIVATE ${RC_OUT})
+  set_source_files_properties(${RC_OUT} PROPERTIES COMPILE_OPTIONS "-g0;-Wno-unused-label;-Wno-unused-variable")
+  target_compile_definitions(mgo1-run PRIVATE MGO_RECOMP)
+endif()
 # Local experiments (git-ignored): src/dev_local.cpp, built in when present.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/dev_local.cpp)
   target_sources(mgo1-run PRIVATE src/dev_local.cpp)

@@ -19,6 +19,9 @@
 #include "iop.h"
 #include "kernel.h"
 #include "x64_asm.h"
+#ifdef MGO_RECOMP
+#include "recomp.h"
+#endif
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -2003,6 +2006,107 @@ void* compile(Block& b) {
 }
 }  // namespace
 
+#ifdef MGO_RECOMP
+// ---------------------------------------------------------------------------
+// Static recompiler (recomp.h, tools/ee_recomp.py): the runtime side.
+uint64_t rc_target = 0, rc_ep = 0;
+namespace {
+struct RcState {
+    bool init = false, on = false;
+    std::vector<uint32_t> index;   // image word -> block start's function + 1 (0: none)
+    uint64_t entered = 0, steps = 0, calls = 0, refused = 0, changed = 0, disabled = 0;
+};
+RcState g_rc;
+
+void rc_init() {
+    g_rc.init = true;
+    const char* v = std::getenv("MGO_RECOMP");
+    g_rc.on = !(v && v[0] == '0');
+    if (!g_rc.on) return;
+    g_rc.index.assign(rc_image_words, 0);
+    for (uint32_t i = 0; i < rc_nentries; i++) {
+        uint32_t w = (rc_entries[i].pc - rc_image_base) >> 2;
+        if (w < rc_image_words) g_rc.index[w] = rc_entries[i].fn + 1;
+    }
+}
+
+// The function with a block starting at pc (nullptr: none).
+inline RcFn* rc_find(uint32_t pc) {
+    uint32_t w = (pc - rc_image_base) >> 2;
+    if (w >= rc_image_words || (pc & 3)) return nullptr;
+    uint32_t k = g_rc.index[w];
+    return k ? &rc_fns[k - 1] : nullptr;
+}
+}  // namespace
+
+bool rc_hooked(Emu& e, uint32_t pc) { return e.hle && e.hle->hooked(pc); }
+
+// f's code in RAM is still the code it was made from. Checked by comparing its words with
+// the image, then kept by the code-watch versions of its pages (as blocks are: a write to
+// a page bumps its version). A function with an HLE hook inside is never used.
+bool rc_usable(Emu& e, RcFn& f) {
+    if (f.state == 2) return false;
+    if (f.state == 0) {
+        f.state = 1;
+        for (uint32_t i = 0; i < f.nspans && f.state == 1; i++)
+            for (uint32_t k = 0; k < f.spans[2 * i + 1]; k++)
+                if (rc_hooked(e, f.spans[2 * i] + k * 4)) { f.state = 2; g_rc.disabled++; break; }
+        if (f.state == 2) return false;
+    }
+    bool known = g_watch.on;
+    for (uint32_t i = 0; i < f.npages && known; i++) {
+        const uint32_t p = f.pages[i];
+        known = g_watch.state[p] == 1 && f.seen[i] == g_watch.ver[p];
+    }
+    if (known) return true;
+    const uint8_t* ram = e.mem.ram.data();
+    for (uint32_t i = 0; i < f.nspans; i++) {
+        const uint32_t a = f.spans[2 * i], n = f.spans[2 * i + 1];
+        if (!same_words(rc_image + ((a - rc_image_base) >> 2), ram + ee_phys(a), n)) { g_rc.changed++; return false; }
+    }
+    if (g_watch.on)
+        for (uint32_t i = 0; i < f.npages; i++) {
+            const uint32_t p = f.pages[i];
+            if (g_watch.state[p] == 2) continue;
+            if (g_watch.state[p] == 0) {
+                DWORD old;
+                if (!VirtualProtect(g_watch.base + ((size_t)p << 12), 4096, PAGE_READONLY, &old)) continue;
+                g_watch.state[p] = 1;
+                g_watch.protects++;
+            }
+            f.seen[i] = g_watch.ver[p];
+        }
+    return true;
+}
+
+// A call from recompiled code to target, expecting the callee to return to ret (0: a tail
+// call or jump, whose return is the caller's business). Nonzero: stop (cpu.pc is set).
+int rc_call(Emu& e, uint32_t target, uint32_t ret) {
+    Cpu& c = e.cpu;
+    RcFn* f = rc_find(target);
+    if (!f || rc_hooked(e, target) || !rc_usable(e, *f)) { c.pc = target; g_rc.refused++; return RC_BAIL; }
+    g_rc.calls++;
+    int st = f->fn(e, target);
+    if (!ret) return st;
+    return st == RC_RET && c.pc == ret ? 0 : RC_BAIL;
+}
+
+// One instruction through the interpreter (the recompiled code keeps no branch pending).
+// Nonzero: stop there (the interpreter goes on from cpu.pc).
+int rc_interp(Emu& e, uint32_t pc, uint32_t w) {
+    Cpu& c = e.cpu;
+    execute(e, c, e.mem, pc, w);
+    return e.halted || e.dev->irq_epoch != rc_ep || c.pc != pc + 4 || c.branch_pending;
+}
+
+void rc_report() {
+    if (!g_rc.on || !g_rc.entered) return;
+    std::printf("  recompiled code: %u functions, %llu entries from the interpreter, %llu calls, %llu instructions (%llu refused calls, %llu changed code, %llu with hooks)\n",
+                rc_nfns, (unsigned long long)g_rc.entered, (unsigned long long)g_rc.calls, (unsigned long long)g_rc.steps,
+                (unsigned long long)g_rc.refused, (unsigned long long)g_rc.changed, (unsigned long long)g_rc.disabled);
+}
+#endif
+
 void ee_step(Emu& e) {
     Cpu& c = e.cpu;
     Memory& m = e.mem;
@@ -2098,6 +2202,27 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
                 if (!base) break;   // (magic return addresses, bad fetches: ee_step)
                 page = pc & ~0xFFFu;
             }
+#ifdef MGO_RECOMP
+            if (!g_rc.init) rc_init();
+            if (g_rc.on && !c.branch_pending && !e.trace) {
+                if (RcFn* f = rc_find(pc)) {
+                    if (rc_usable(e, *f)) {
+                        rc_target = target;
+                        rc_ep = ep;
+                        const uint64_t s0 = e.steps;
+                        f->fn(e, pc);
+                        if (e.steps != s0) {   // (no progress: the budget ends inside its first block)
+                            g_rc.entered++;
+                            g_rc.steps += e.steps - s0;
+                            link = nullptr;
+                            if (e.halted || e.dev->irq_epoch != ep) break;
+                            continue;
+                        }
+                        c.pc = pc;
+                    }
+                }
+            }
+#endif
             if (blocks && !c.branch_pending && !e.trace) {
                 uint32_t k0 = 0;
                 if (Block* b = block_at(e, m, pc, k0)) {
@@ -2169,6 +2294,9 @@ void ee_code_release() {
 }
 
 void ee_block_report() {
+#ifdef MGO_RECOMP
+    rc_report();
+#endif
     if (!g_blocks.built) return;
     std::printf("  EE blocks: %llu built, %llu rebuilt, %llu compiled (%llu code resets, %.1f MB used), %llu runs from the dispatcher, %.1f ops per block\n",
                 (unsigned long long)g_blocks.built, (unsigned long long)g_blocks.rebuilt, (unsigned long long)g_blocks.compiled,
