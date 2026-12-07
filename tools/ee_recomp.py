@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Static recompiler for the EE (R5900) code of MGS3_N.ELF: game code -> C++ against the runtime.
 
-    python -I tools/ee_recomp.py disc/MGS3_N.unpacked.bin OUTDIR [--shards N]
+    python -I tools/ee_recomp.py disc/MGS3_N.unpacked.bin OUTDIR [--overlay NAME=FILE ...] [--shards N]
 
-Reads the unpacked executable image (tools/unpack_elf.py; loaded at 0x00100000), finds
-functions by recursive descent from the entry point, `jal` targets and code pointers in data,
-and writes OUTDIR/rc_NN.cpp (the functions) and OUTDIR/rc_table.cpp (tables and the image the
-code was made from). The output is derived from the user's own disc: it stays in the build
-directory and is never committed or distributed.
+Modules: the unpacked executable image (tools/unpack_elf.py; loaded at 0x00100000) and stage
+code overlays (tools/extract_overlays.py; loaded at 0x002DA680, one stage at a time). Functions
+are found by recursive descent from the entry points (the executable's; an overlay's header
+entries and command table), `jal` targets and code pointers in data. Writes OUTDIR/rc_<module>_NN.cpp
+(the functions) and OUTDIR/rc_table.cpp (the tables, with a hash of the code each function was
+made from). The output is derived from the user's own disc: it stays in the build directory and
+is never committed or distributed.
 
 Every function leaves exactly the state the interpreter would (runtime/src/recomp.h): what it
 doesn't translate runs through the interpreter one instruction at a time (rc_interp), and what
@@ -21,6 +23,7 @@ import sys
 
 BASE = 0x00100000
 ENTRY = 0x00100024
+OVERLAY_BASE = 0x002DA680
 MAX_FN_WORDS = 1 << 15
 
 
@@ -186,15 +189,24 @@ def is_ctl(k):
 
 
 class Image:
-    def __init__(self, data):
+    def __init__(self, data, base):
         self.data = data
-        self.end = BASE + len(data) // 4 * 4
+        self.base = base
+        self.end = base + len(data) // 4 * 4
 
     def has(self, a):
-        return BASE <= a < self.end and not a & 3
+        return self.base <= a < self.end and not a & 3
 
     def word(self, a):
-        return struct.unpack_from('<I', self.data, a - BASE)[0]
+        return struct.unpack_from('<I', self.data, a - self.base)[0]
+
+
+def code_hash(words):
+    """FNV-1a, a word at a time (as rc_hash in interp.cpp)."""
+    h = 0xCBF29CE484222325
+    for w in words:
+        h = ((h ^ w) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
 
 
 def explore(img, entry, entries):
@@ -203,6 +215,8 @@ def explore(img, entry, entries):
     while todo and len(body) < MAX_FN_WORDS:
         pc = todo.pop()
         while img.has(pc) and pc not in body:
+            if pc != entry and pc in entries:
+                break                             # (another function: reached by a tail call)
             ins = decode(pc, img.word(pc))
             body[pc] = ins
             if is_ctl(ins.kind):
@@ -212,7 +226,7 @@ def explore(img, entry, entries):
                     break
                 body[slot_pc] = decode(slot_pc, img.word(slot_pc))
                 if ins.kind == 'br':
-                    if img.has(ins.target):
+                    if img.has(ins.target) and (ins.target == entry or ins.target not in entries):
                         todo.append(ins.target)
                     pc += 8
                     continue
@@ -234,20 +248,49 @@ def explore(img, entry, entries):
     return body, calls
 
 
-def find_functions(img):
-    """Function entries: the entry point, jal targets (followed recursively) and code
-    pointers found in data that start right after a function's end."""
-    entries = {ENTRY}
+def text_end(img):
+    """Where the code ends: after the last 4 KB page with a few `jr ra` (data follows)."""
+    last = img.base
+    for pg in range(img.base & ~0xFFF, img.end, 0x1000):
+        a0, a1 = max(pg, img.base), min(pg + 0x1000, img.end)
+        if sum(1 for a in range(a0, a1, 4) if img.word(a) == 0x03E00008) >= 4:
+            last = a1
+    return last
+
+
+def find_functions(img, seeds, outside=None):
+    """Function entries: the seeds, jal targets (followed recursively) and code pointers
+    found in data that start right after a function's end. Calls that leave the image are
+    added to `outside` (an overlay's calls into the executable)."""
+    entries = {a for a in seeds if img.has(a)}
     # Code pointers: words in the image that point into it, at an address preceded by
-    # `jr ra` + delay slot or by padding (zero), and starting with a decodable instruction.
+    # `jr ra` + delay slot (and maybe a padding word) and starting with a decodable
+    # instruction, or by padding (two zero words: one is often a delay slot's nop) and
+    # starting with a stack frame (`addiu sp, sp, -n`): data holds many words that point at
+    # other data.
     for off in range(0, len(img.data) - 3, 4):
         v = struct.unpack_from('<I', img.data, off)[0]
-        if not img.has(v) or v < BASE + 8:
+        if not img.has(v) or v < img.base + 8:
             continue
         prev, prev2 = img.word(v - 4), img.word(v - 8)
-        if prev2 == 0x03E00008 or prev == 0:
-            if decode(v, img.word(v)).kind != 'bail':
-                entries.add(v)
+        first = img.word(v)
+        ret = prev2 == 0x03E00008 or (prev == 0 and v >= img.base + 12 and img.word(v - 12) == 0x03E00008)
+        if (ret and decode(v, first).kind != 'bail') or \
+                (prev == 0 and prev2 == 0 and first >> 16 == 0x27BD and first & 0x8000):
+            entries.add(v)
+    # Every `jal` in the code area (a linear sweep): whole call trees hang off functions that
+    # are only reached through pointers built at run time. (A wrong guess costs nothing but
+    # size: a function that is split becomes a tail call.)
+    te = text_end(img)
+    for a in range(img.base, te, 4):
+        w = img.word(a)
+        if w >> 26 == 3:
+            t = (a + 4) & 0xF0000000 | (w & 0x3FFFFFF) << 2
+            if img.has(t):
+                if t < te:
+                    entries.add(t)
+            elif outside is not None:
+                outside.add(t)
     # jal targets, by recursive descent.
     todo = sorted(entries)
     done = set()
@@ -261,10 +304,12 @@ def find_functions(img):
             if img.has(t) and t not in entries:
                 entries.add(t)
                 todo.append(t)
+            elif not img.has(t) and outside is not None:
+                outside.add(t)
     return sorted(e for e in entries if img.has(e))
 
 
-def emit_function(img, entry, entries, fidx):
+def emit_function(img, entry, entries, mod):
     body, _ = explore(img, entry, entries)
     if not body:
         return None, [], []
@@ -277,7 +322,7 @@ def emit_function(img, entry, entries, fidx):
             leaders.add(pc + 8)
     slots = {pc + 4 for pc, ins in body.items() if is_ctl(ins.kind)}
     order = sorted(body)
-    name = 'rc_%08X' % entry
+    name = 'rc_%s_%08X' % (mod, entry)
     out = []
     w = out.append
     w('static int %s(Emu& e, uint32_t at) {' % name)
@@ -287,6 +332,14 @@ def emit_function(img, entry, entries, fidx):
         w('        case 0x%08Xu: goto L_%08X;' % (l, l))
     w('        default: c.pc = at; return RC_BAIL;')
     w('    }')
+
+    def go(addr):
+        """Continue at addr: a block of this function, another function (a tail call), or a stop."""
+        if addr in body:
+            return 'goto L_%08X;' % addr
+        if addr in entries:
+            return 'return rc_call(e, 0x%08Xu, 0);' % addr
+        return '{ c.pc = 0x%08Xu; return RC_BAIL; }' % addr
 
     def bail(pc_expr, d):
         fix = ' e.steps -= %d;' % d if d else ''
@@ -308,7 +361,7 @@ def emit_function(img, entry, entries, fidx):
         elif ins.kind == 'mem':
             kind, bits, a, cv, r = ins.mem
             d = n - k
-            stop = 'if (slow_ && rc_ep_changed(e)) %s' % bail(next_pc, d_after)
+            stop = 'if (slow_) %s' % bail(next_pc, d_after)
             if kind == 'ld':   # (a load into r0 still reads: hardware registers can count reads)
                 dst = 'g[%d].lo = ' % r if r else '(void)'
                 s.append('{ bool slow_ = false; %s%s(rc_r%d(e, %s, %d, slow_)); %s }' % (dst, cv, bits, a, d, stop))
@@ -363,7 +416,7 @@ def emit_function(img, entry, entries, fidx):
             nxt = last.pc + 8
             if last.kind == 'br':
                 tgt = last.target
-                tgo = ('goto L_%08X;' % tgt) if tgt in body else ('{ c.pc = 0x%08Xu; return RC_BAIL; }' % tgt)
+                tgo = go(tgt)
                 if last.likely:
                     w(ind + 'if (%s) {' % last.cond)
                     for line in emit_ins(slot, k + 1, n, '0x%08Xu' % tgt, ind):
@@ -376,7 +429,7 @@ def emit_function(img, entry, entries, fidx):
                     for line in emit_ins(slot, k + 1, n, '(t_ ? 0x%08Xu : 0x%08Xu)' % (tgt, nxt), ind):
                         w(ind + '  ' + line)
                     w(ind + '  if (t_) %s }' % tgo)
-                w(ind + ('goto L_%08X;' % nxt if nxt in body else 'c.pc = 0x%08Xu; return RC_BAIL;' % nxt))
+                w(ind + go(nxt))
             elif last.kind in ('j', 'jal'):
                 tgt = last.target
                 if last.kind == 'jal':
@@ -389,7 +442,7 @@ def emit_function(img, entry, entries, fidx):
                     w(ind + 'return rc_call(e, 0x%08Xu, 0);' % tgt)   # tail call: returns where the callee does
                 else:
                     w(ind + 'if (rc_call(e, 0x%08Xu, 0x%08Xu)) return RC_BAIL;' % (tgt, nxt))
-                    w(ind + ('goto L_%08X;' % nxt if nxt in body else 'c.pc = 0x%08Xu; return RC_BAIL;' % nxt))
+                    w(ind + go(nxt))
             elif last.kind == 'jr':
                 w(ind + '{ const uint32_t t_ = (uint32_t)g[%d].lo;' % last.rs)
                 for line in emit_ins(slot, k + 1, n, 't_', ind):
@@ -404,10 +457,10 @@ def emit_function(img, entry, entries, fidx):
                 for line in emit_ins(slot, k + 1, n, 't_', ind):
                     w(ind + '  ' + line)
                 w(ind + '  if (rc_call(e, t_, 0x%08Xu)) return RC_BAIL; }' % nxt)
-                w(ind + ('goto L_%08X;' % nxt if nxt in body else 'c.pc = 0x%08Xu; return RC_BAIL;' % nxt))
+                w(ind + go(nxt))
         else:
             # Ran into the next block start (or the end of what was explored).
-            w(ind + ('goto L_%08X;' % p if p in body else 'c.pc = 0x%08Xu; return RC_BAIL;' % p))
+            w(ind + go(p))
     w('}')
     # Spans of code it was made from.
     spans = []
@@ -419,69 +472,99 @@ def emit_function(img, entry, entries, fidx):
     return '\n'.join(out), spans, sorted(leaders)
 
 
+def overlay_seeds(img):
+    """An overlay's header (docs/NOTES.md "Overlay header"): +0x10 entry, +0x14 another code
+    pointer, +0x0C the command table ({id, handler} pairs up to handler 0)."""
+    seeds = [img.word(img.base + 0x10), img.word(img.base + 0x14)]
+    t = img.word(img.base + 0x0C)
+    while img.has(t) and img.has(t + 4) and img.word(t + 4):
+        seeds.append(img.word(t + 4))
+        t += 8
+    return seeds
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('image')
     ap.add_argument('outdir')
+    ap.add_argument('--overlay', action='append', default=[], metavar='NAME=FILE')
     ap.add_argument('--shards', type=int, default=16)
+    ap.add_argument('--overlay-shards', type=int, default=8)
     a = ap.parse_args()
-    data = open(a.image, 'rb').read()
-    img = Image(data)
-    entries = find_functions(img)
-    entry_set = set(entries)
+    mods = [('elf', Image(open(a.image, 'rb').read(), BASE), [ENTRY], a.shards, False)]
+    for spec in a.overlay:
+        name, path = spec.split('=', 1)
+        img = Image(open(path, 'rb').read(), OVERLAY_BASE)
+        mods.append((name, img, overlay_seeds(img), a.overlay_shards, True))
     os.makedirs(a.outdir, exist_ok=True)
     head = '// Generated by tools/ee_recomp.py from the user\'s disc. Do not commit or distribute.\n#include "recomp.h"\n'
-    shards = [[] for _ in range(a.shards)]
-    fns = []          # (entry, spans, leaders, shard)
-    for n, entry in enumerate(entries):
-        code, spans, leaders = emit_function(img, entry, entry_set, n)
-        if code is None:
-            continue
-        s = len(fns) % a.shards
-        shards[s].append((entry, code))
-        fns.append((entry, spans, leaders, s))
-    for s in range(a.shards):
-        with open(os.path.join(a.outdir, 'rc_%02d.cpp' % s), 'w', newline='\n') as f:
-            f.write(head)
-            for entry, code in shards[s]:
-                f.write(code + '\n')
-            f.write('extern int (*const rc_shard_%02d[])(Emu&, uint32_t);\n' % s)   # (a const array is internal otherwise)
-            f.write('int (*const rc_shard_%02d[])(Emu&, uint32_t) = {%s};\n' % (
-                s, ', '.join('rc_%08X' % e for e, _ in shards[s]) or 'nullptr'))
-    with open(os.path.join(a.outdir, 'rc_table.cpp'), 'w', newline='\n') as f:
-        f.write(head)
-        for s in range(a.shards):
-            f.write('extern int (*const rc_shard_%02d[])(Emu&, uint32_t);\n' % s)
-        pos = [0] * a.shards
-        entries_out = []
-        for k, (entry, spans, leaders, s) in enumerate(fns):
-            f.write('static const uint32_t S%d[] = {%s};\n' % (k, ', '.join('0x%X, %d' % (p, c) for p, c in spans)))
-            pages = sorted({(p + 4 * j) >> 12 & 0x1FFF for p, c in spans for j in range(c)})
-            f.write('static const uint16_t P%d[] = {%s}; static uint32_t V%d[%d];\n' % (k, ', '.join(str(x) for x in pages), k, len(pages)))
-            for l in leaders:
-                entries_out.append((l, k))
-        f.write('RcFn rc_fns[] = {\n')
-        for k, (entry, spans, leaders, s) in enumerate(fns):
-            pages = sorted({(p + 4 * j) >> 12 & 0x1FFF for p, c in spans for j in range(c)})
-            f.write('    {0x%08Xu, rc_shard_%02d[%d], S%d, %d, P%d, %d, V%d, 0},\n' % (entry, s, pos[s], k, len(spans), k, len(pages), k))
-            pos[s] += 1
-        f.write('};\nconst uint32_t rc_nfns = %d;\n' % len(fns))
-        # Block starts: a function's own entry wins over the same pc inside another function.
+    table = [head]
+    T = table.append
+    T('namespace {\n')
+    mod_rows = []
+    total = [0, 0, 0]
+    # Overlays first: their calls into the executable are entries there too (the executable
+    # may reach those functions only through pointers).
+    found, into = {}, set()
+    for mod, img, seeds, nsh, is_ovl in mods[1:]:
+        found[mod] = find_functions(img, seeds, into)
+        into.update(x for x in seeds if not img.has(x))   # (command-table handlers in the executable)
+    found['elf'] = find_functions(mods[0][1], mods[0][2] + sorted(into))
+    for mi, (mod, img, seeds, nsh, is_ovl) in enumerate(mods):
+        entries = found[mod]
+        entry_set = set(entries)
+        shards = [[] for _ in range(nsh)]
+        fns = []          # (entry, spans, leaders, shard)
+        for entry in entries:
+            code, spans, leaders = emit_function(img, entry, entry_set, mod)
+            if code is None:
+                continue
+            sh = len(fns) % nsh
+            shards[sh].append((entry, code))
+            fns.append((entry, spans, leaders, sh))
+        for sh in range(nsh):
+            with open(os.path.join(a.outdir, 'rc_%s_%02d.cpp' % (mod, sh)), 'w', newline='\n') as f:
+                f.write(head)
+                for entry, code in shards[sh]:
+                    f.write(code + '\n')
+                arr = 'rc_%s_shard_%02d' % (mod, sh)
+                f.write('extern int (*const %s[])(Emu&, uint32_t);\n' % arr)   # (a const array is internal otherwise)
+                f.write('int (*const %s[])(Emu&, uint32_t) = {%s};\n' % (arr, ', '.join('rc_%s_%08X' % (mod, e) for e, _ in shards[sh]) or 'nullptr'))
+        T('}\n')
+        for sh in range(nsh):
+            T('extern int (*const rc_%s_shard_%02d[])(Emu&, uint32_t);\n' % (mod, sh))
+        T('namespace {\n')
+        pos = [0] * nsh
         best = {}
-        for l, k in entries_out:
-            if l not in best or fns[k][0] == l:
-                best[l] = k
-        f.write('const RcEntry rc_entries[] = {\n')
+        for k, (entry, spans, leaders, sh) in enumerate(fns):
+            T('const uint32_t %s_S%d[] = {%s};\n' % (mod, k, ', '.join('0x%X, %d' % (q, c) for q, c in spans)))
+            pages = sorted({(q + 4 * j) >> 12 & 0x1FFF for q, c in spans for j in range(c)})
+            T('const uint16_t %s_P%d[] = {%s}; uint32_t %s_V%d[%d];\n' % (mod, k, ', '.join(str(x) for x in pages), mod, k, len(pages)))
+            for l in leaders:   # (a function's own entry wins over the same pc inside another)
+                if l not in best or (entry == l and fns[best[l]][0] != l):
+                    best[l] = k
+        T('RcFn %s_fns[] = {\n' % mod)
+        for k, (entry, spans, leaders, sh) in enumerate(fns):
+            pages = sorted({(q + 4 * j) >> 12 & 0x1FFF for q, c in spans for j in range(c)})
+            h = code_hash(img.word(q + 4 * j) for q, c in spans for j in range(c))
+            T('    {0x%08Xu, rc_%s_shard_%02d[%d], %s_S%d, %d, %s_P%d, %d, %s_V%d, 0x%016Xull, %d, 0},\n'
+              % (entry, mod, sh, pos[sh], mod, k, len(spans), mod, k, len(pages), mod, k, h, mi))
+            pos[sh] += 1
+        T('};\nconst RcEntry %s_entries[] = {\n' % mod)
         for l in sorted(best):
-            f.write('    {0x%08Xu, %d},\n' % (l, best[l]))
-        f.write('};\nconst uint32_t rc_nentries = %d;\n' % len(best))
-        words = len(data) // 4
-        f.write('const uint32_t rc_image_base = 0x%08Xu, rc_image_words = %d;\nconst uint32_t rc_image[] = {\n' % (BASE, words))
-        for off in range(0, words, 8):
-            f.write(', '.join('0x%08X' % x for x in struct.unpack_from('<%dI' % min(8, words - off), data, off * 4)) + ',\n')
-        f.write('};\n')
-    n_ins = sum(sum(c for _, c in sp) for _, sp, _, _ in fns)
-    print('ee_recomp: %d functions, %d block starts, %d instructions' % (len(fns), len(best), n_ins))
+            T('    {0x%08Xu, %d},\n' % (l, best[l]))
+        T('};\n')
+        hdr = [img.word(img.base + 4 * j) for j in range(6)]
+        mod_rows.append('    {"%s", 0x%08Xu, %du, %s_fns, %du, %s_entries, %du, %s, {%s}},\n' % (
+            mod, img.base, (img.end - img.base) // 4, mod, len(fns), mod, len(best), 'true' if is_ovl else 'false',
+            ', '.join('0x%08Xu' % x for x in hdr)))
+        n_ins = sum(sum(c for _, c in sp) for _, sp, _, _ in fns)
+        total[0] += len(fns); total[1] += len(best); total[2] += n_ins
+        print('ee_recomp: %-8s %5d functions, %6d block starts, %7d instructions' % (mod, len(fns), len(best), n_ins))
+    T('}\nconst RcModule rc_modules[] = {\n%s};\nconst uint32_t rc_nmodules = %d;\n' % (''.join(mod_rows), len(mods)))
+    with open(os.path.join(a.outdir, 'rc_table.cpp'), 'w', newline='\n') as f:
+        f.write(''.join(table))
+    print('ee_recomp: %d modules, %d functions, %d block starts, %d instructions' % (len(mods), total[0], total[1], total[2]))
 
 
 if __name__ == '__main__':

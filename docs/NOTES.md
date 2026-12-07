@@ -372,7 +372,7 @@ set MGO_PROG=stage_ntmenu2.bin & ghidra\run_script.cmd ApplyOverlayHeader.java
 `ApplyOverlayHeader.java` labels the header, `Ovl_Entry` and every table handler (`Ovl_Ctor_<id>` unless already named), and writes `ghidra/out/<program>/overlay_header.txt`.
 
 ### What this means for the port
-- **All runtime code can be extracted statically from the disc.** The recompiler input is `MGS3_N.ELF` plus each stage's `0x7F010000` overlay at `0x002DA680`. Overlays are mutually exclusive (one stage at a time), so they can be recompiled as separate modules that share the same address range, switched by `Stage_LoadSectionAt`.
+- **All runtime code can be extracted statically from the disc.** The recompiler input is `MGS3_N.ELF` plus each stage's `0x7F010000` overlay at `0x002DA680`. Overlays are mutually exclusive (one stage at a time), so they can be recompiled as separate modules that share the same address range, switched by `Stage_LoadSectionAt`. Done: `tools/extract_overlays.py` writes every stage's overlay to `disc/overlays/`, and the static recompiler builds one module per stage (docs/RECOMP.md). Each overlay is the same engine linked separately (entry, sizes and every address shift by a few hundred bytes from stage to stage), so code can't be shared between stages by address.
 
 ### What this means for the port
 - **libeenet goes away.** Map the six UDP calls and the KMsg library's `send`/`recv`/`select` straight onto OS sockets. A port doesn't need DHCP, PPPoE, routing, the SMAP driver or DNAS.

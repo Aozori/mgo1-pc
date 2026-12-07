@@ -2013,7 +2013,9 @@ uint64_t rc_target = 0, rc_ep = 0;
 namespace {
 struct RcState {
     bool init = false, on = false;
-    std::vector<uint32_t> index;   // image word -> block start's function + 1 (0: none)
+    std::vector<std::vector<uint32_t>> index;   // per module: word -> block start's function + 1 (0: none)
+    uint32_t active = ~0u;                       // the overlay module last found in RAM
+    uint32_t nfns = 0;
     uint64_t entered = 0, steps = 0, calls = 0, refused = 0, changed = 0, disabled = 0;
 };
 RcState g_rc;
@@ -2023,26 +2025,55 @@ void rc_init() {
     const char* v = std::getenv("MGO_RECOMP");
     g_rc.on = !(v && v[0] == '0');
     if (!g_rc.on) return;
-    g_rc.index.assign(rc_image_words, 0);
-    for (uint32_t i = 0; i < rc_nentries; i++) {
-        uint32_t w = (rc_entries[i].pc - rc_image_base) >> 2;
-        if (w < rc_image_words) g_rc.index[w] = rc_entries[i].fn + 1;
+    g_rc.index.resize(rc_nmodules);
+    for (uint32_t mi = 0; mi < rc_nmodules; mi++) {
+        const RcModule& m = rc_modules[mi];
+        g_rc.index[mi].assign(m.words, 0);
+        for (uint32_t i = 0; i < m.nentries; i++) {
+            uint32_t w = (m.entries[i].pc - m.base) >> 2;
+            if (w < m.words) g_rc.index[mi][w] = m.entries[i].fn + 1;
+        }
+        g_rc.nfns += m.nfns;
     }
 }
 
-// The function with a block starting at pc (nullptr: none).
-inline RcFn* rc_find(uint32_t pc) {
-    uint32_t w = (pc - rc_image_base) >> 2;
-    if (w >= rc_image_words || (pc & 3)) return nullptr;
-    uint32_t k = g_rc.index[w];
-    return k ? &rc_fns[k - 1] : nullptr;
+inline RcFn* rc_look(uint32_t mi, uint32_t pc) {
+    const RcModule& m = rc_modules[mi];
+    uint32_t w = (pc - m.base) >> 2;
+    if (w >= m.words) return nullptr;
+    uint32_t k = g_rc.index[mi][w];
+    return k ? &m.fns[k - 1] : nullptr;
+}
+
+// An overlay module whose header words are in RAM (its stage is the one loaded).
+inline bool rc_loaded(Emu& e, const RcModule& m) {
+    return same_words(m.header, e.mem.ram.data() + ee_phys(m.base), 6);
+}
+
+// The function with a block starting at pc (nullptr: none): in the executable, or in the
+// overlay module of the stage that is loaded.
+RcFn* rc_find(Emu& e, uint32_t pc) {
+    if (pc & 3) return nullptr;
+    for (uint32_t mi = 0; mi < rc_nmodules; mi++)
+        if (!rc_modules[mi].overlay)
+            if (RcFn* f = rc_look(mi, pc)) return f;
+    const uint32_t a = g_rc.active;
+    if (a != ~0u && pc - rc_modules[a].base < rc_modules[a].words * 4u && rc_loaded(e, rc_modules[a])) return rc_look(a, pc);
+    for (uint32_t mi = 0; mi < rc_nmodules; mi++) {
+        const RcModule& m = rc_modules[mi];
+        if (m.overlay && mi != a && pc - m.base < m.words * 4u && rc_loaded(e, m)) {
+            g_rc.active = mi;
+            return rc_look(mi, pc);
+        }
+    }
+    return nullptr;
 }
 }  // namespace
 
 bool rc_hooked(Emu& e, uint32_t pc) { return e.hle && e.hle->hooked(pc); }
 
-// f's code in RAM is still the code it was made from. Checked by comparing its words with
-// the image, then kept by the code-watch versions of its pages (as blocks are: a write to
+// f's code in RAM is still the code it was made from. Checked by hashing its words in RAM,
+// then kept by the code-watch versions of its pages (as blocks are: a write to
 // a page bumps its version). A function with an HLE hook inside is never used.
 bool rc_usable(Emu& e, RcFn& f) {
     if (f.state == 2) return false;
@@ -2060,10 +2091,16 @@ bool rc_usable(Emu& e, RcFn& f) {
     }
     if (known) return true;
     const uint8_t* ram = e.mem.ram.data();
+    uint64_t h = 0xCBF29CE484222325ull;   // (FNV-1a a word at a time, as code_hash in tools/ee_recomp.py)
     for (uint32_t i = 0; i < f.nspans; i++) {
-        const uint32_t a = f.spans[2 * i], n = f.spans[2 * i + 1];
-        if (!same_words(rc_image + ((a - rc_image_base) >> 2), ram + ee_phys(a), n)) { g_rc.changed++; return false; }
+        const uint8_t* q = ram + ee_phys(f.spans[2 * i]);
+        for (uint32_t k = 0; k < f.spans[2 * i + 1]; k++) {
+            uint32_t w;
+            std::memcpy(&w, q + k * 4, 4);
+            h = (h ^ w) * 0x100000001B3ull;
+        }
     }
+    if (h != f.hash) { g_rc.changed++; return false; }
     if (g_watch.on)
         for (uint32_t i = 0; i < f.npages; i++) {
             const uint32_t p = f.pages[i];
@@ -2083,13 +2120,43 @@ bool rc_usable(Emu& e, RcFn& f) {
 // call or jump, whose return is the caller's business). Nonzero: stop (cpu.pc is set).
 int rc_call(Emu& e, uint32_t target, uint32_t ret) {
     Cpu& c = e.cpu;
-    RcFn* f = rc_find(target);
+    RcFn* f = rc_find(e, target);
     if (!f || rc_hooked(e, target) || !rc_usable(e, *f)) { c.pc = target; g_rc.refused++; return RC_BAIL; }
     g_rc.calls++;
     int st = f->fn(e, target);
     if (!ret) return st;
     return st == RC_RET && c.pc == ret ? 0 : RC_BAIL;
 }
+
+// Loads and stores that aren't plain RAM or the scratchpad (recomp.h).
+static inline uint8_t* rc_ptr(Memory& m, uint32_t a) {
+    if (a - SPR_BASE < SPR_SIZE) return &m.spr[a - SPR_BASE];
+    uint32_t p = ee_phys(a);
+    if (p < 0x10000000u) return &m.ram[p & (RAM_SIZE - 1)];
+    return nullptr;
+}
+#define RC_RW(bits, T)                                                        \
+    T rc_r##bits##_x(Emu& e, uint32_t a, uint32_t d, bool& stop) {            \
+        T v;                                                                  \
+        if (uint8_t* p = rc_ptr(e.mem, a)) { std::memcpy(&v, p, sizeof v); return v; } \
+        e.steps -= d;                                                         \
+        v = e.mem.read##bits(a);                                              \
+        e.steps += d;                                                         \
+        if (e.dev->irq_epoch != rc_ep) stop = true;                           \
+        return v;                                                             \
+    }                                                                         \
+    void rc_w##bits##_x(Emu& e, uint32_t a, T v, uint32_t d, bool& stop) {    \
+        if (uint8_t* p = rc_ptr(e.mem, a)) { std::memcpy(p, &v, sizeof v); return; } \
+        e.steps -= d;                                                         \
+        e.mem.write##bits(a, v);                                              \
+        e.steps += d;                                                         \
+        if (e.dev->irq_epoch != rc_ep) stop = true;                           \
+    }
+RC_RW(8, uint8_t)
+RC_RW(16, uint16_t)
+RC_RW(32, uint32_t)
+RC_RW(64, uint64_t)
+#undef RC_RW
 
 // One instruction through the interpreter (the recompiled code keeps no branch pending).
 // Nonzero: stop there (the interpreter goes on from cpu.pc).
@@ -2102,7 +2169,7 @@ int rc_interp(Emu& e, uint32_t pc, uint32_t w) {
 void rc_report() {
     if (!g_rc.on || !g_rc.entered) return;
     std::printf("  recompiled code: %u functions, %llu entries from the interpreter, %llu calls, %llu instructions (%llu refused calls, %llu changed code, %llu with hooks)\n",
-                rc_nfns, (unsigned long long)g_rc.entered, (unsigned long long)g_rc.calls, (unsigned long long)g_rc.steps,
+                g_rc.nfns, (unsigned long long)g_rc.entered, (unsigned long long)g_rc.calls, (unsigned long long)g_rc.steps,
                 (unsigned long long)g_rc.refused, (unsigned long long)g_rc.changed, (unsigned long long)g_rc.disabled);
 }
 #endif
@@ -2202,10 +2269,12 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
                 if (!base) break;   // (magic return addresses, bad fetches: ee_step)
                 page = pc & ~0xFFFu;
             }
+            bool rc_here = false;   // (a recompiled function starts a block here: never link a block to it)
 #ifdef MGO_RECOMP
             if (!g_rc.init) rc_init();
             if (g_rc.on && !c.branch_pending && !e.trace) {
-                if (RcFn* f = rc_find(pc)) {
+                if (RcFn* f = rc_find(e, pc)) {
+                    rc_here = true;
                     if (rc_usable(e, *f)) {
                         rc_target = target;
                         rc_ep = ep;
@@ -2242,7 +2311,7 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
                     g_blocks.runs++;
                     g_blocks.run_ops += b->ops.size() - k0;
                     if (jit && b->fn && target - e.steps >= b->ops.size() - k0) {   // (else the block runner stops at the budget)
-                        if (link && k0 == 0 && b->chain && link_gen == g_code.generation) {   // the previous block goes straight here next time
+                        if (link && k0 == 0 && b->chain && link_gen == g_code.generation && !rc_here) {   // the previous block goes straight here next time
                             *link = b->chain;
                             g_blocks.links++;
                         }
