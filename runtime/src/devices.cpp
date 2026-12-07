@@ -7,6 +7,7 @@
 
 #include "emu.h"
 #include "gs.h"
+#include "gs_gpu.h"   // (g_seg_vblank)
 #include "hle.h"
 #include "iop.h"
 
@@ -202,6 +203,7 @@ void Devices::advance(uint64_t n) {
     while (cycles >= next_vblank_start) {
         raise(CAUSE_VBLANK_START);
         vblanks++;
+        g_seg_vblank.store(vblanks, std::memory_order_relaxed);
         if (emu.iop) emu.iop->vblank();   // IOP-side drivers that run per frame (sound)
         if (emu.gs) emu.gs->vblank();     // GS VSync event, FIELD
         if (emu.hle) emu.hle->vblank(emu);

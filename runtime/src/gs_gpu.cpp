@@ -105,7 +105,7 @@ struct GsGpu {
     // per kind of segment in the report (seg_report).
     static constexpr uint32_t SEGQ = 64;
     VkQueryPool seg_q = VK_NULL_HANDLE;
-    struct SegInfo { uint32_t prims, tiles; bool snap; uint32_t desc[4]; };
+    struct SegInfo { uint32_t prims, tiles; bool snap; uint32_t desc[4]; uint64_t vb; uint32_t entries; };
     std::FILE* seg_log = nullptr;   // MGO_GPU_SEGLOG=file (with MGO_GPU_SEGTIME): one line per timed segment
     std::vector<SegInfo> seg_info[RINGS];
     struct SegBucket { uint64_t n = 0, ns = 0, prims = 0, tiles = 0; };
@@ -124,7 +124,7 @@ struct GsGpu {
                 uint64_t ns = t[k] > prev ? (uint64_t)((double)(t[k] - prev) * ts_period_ns) : 0;
                 sb.ns += ns;
                 if (seg_log)
-                    std::fprintf(seg_log, "%llu ns %u prims %u tiles%s kind %X fbp %X/%X tbp %X/%X\n", (unsigned long long)ns, p, v[k].tiles,
+                    std::fprintf(seg_log, "vb %llu %llu ns %u prims %u tiles %u entries%s kind %X fbp %X/%X tbp %X/%X\n", (unsigned long long)v[k].vb, (unsigned long long)ns, p, v[k].tiles, v[k].entries,
                                  v[k].snap ? " snap" : "", v[k].desc[0], v[k].desc[1] & 0xFFFF, v[k].desc[1] >> 16, v[k].desc[2], v[k].desc[3]);
                 prev = std::max(prev, t[k]);
             }
@@ -359,7 +359,7 @@ struct GsGpu {
 
     // ---- work queued since the last submit ----
     struct Region { uint32_t first, count; };   // 64-byte columns
-    struct Seg { uint32_t tiles_off = 0, ntiles = 0, nlean = 0 /* (its first tiles) */, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; uint32_t desc[4] = {}; std::vector<Decode> decodes; };
+    struct Seg { uint32_t tiles_off = 0, ntiles = 0, nlean = 0 /* (its first tiles) */, prims_off = 0, idx_off = 0, nprims = 0; bool snap = false; std::vector<Region> regions; uint32_t desc[4] = {}; uint64_t vb = 0; uint32_t entries = 0; std::vector<Decode> decodes; };
     std::vector<Seg> segs;
     size_t up_used = 0;
 
@@ -848,6 +848,8 @@ void GsGpu::close_segment() {
     s.nlean = (uint32_t)(std::partition(touched.begin(), touched.end(), [&](uint32_t t) { return !tile_full[t]; }) - touched.begin());
     for (uint32_t i = s.nlean; i < s.ntiles; i++) tile_full[touched[i]] = 0;
     s.nprims = (uint32_t)rects.size();
+    s.vb = g_seg_vblank.load(std::memory_order_relaxed);
+    s.entries = (uint32_t)entries;
     if (seg_log && !prims.empty()) {   // (first primitive: kind word, frame base / format, texture base, format)
         s.desc[0] = prims[0];
         if ((prims[0] & 0xFF) <= 2 && !seg_ctx.empty()) {
@@ -1364,7 +1366,7 @@ void GsGpu::submit(uint32_t* vram_out, const uint32_t* vram_in, uint32_t first_p
         if (seg_q) {
             if (seg_info[cur].size() < SEGQ) {
                 vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, seg_q, (uint32_t)(cur * SEGQ + seg_info[cur].size()));
-                seg_info[cur].push_back({s.nprims, s.ntiles, s.snap, {s.desc[0], s.desc[1], s.desc[2], s.desc[3]}});
+                seg_info[cur].push_back({s.nprims, s.ntiles, s.snap, {s.desc[0], s.desc[1], s.desc[2], s.desc[3]}, s.vb, s.entries});
             } else {
                 seg_b[6].n++; seg_b[6].prims += s.nprims; seg_b[6].tiles += s.ntiles;
             }
@@ -1796,6 +1798,7 @@ GsGpuStats gs_gpu_stats(const GsGpu& g) {
     s.tc_hits = g.tc_hits; s.tc_direct = g.tc_direct; s.tc_decodes = g.tc_decodes; s.tc_texels = g.tc_texels;
     return s;
 }
+std::atomic<uint64_t> g_seg_vblank{0};
 void gs_gpu_seg_report(const GsGpu& g) {
     if (!g.seg_q) return;
     static const char* names[7] = {"1 primitive", "2-8", "9-64", "65-512", "513+", "snapshot", "untimed"};

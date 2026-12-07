@@ -17,8 +17,9 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(std430, binding = 0) coherent buffer Vram { uint vram[]; };
-layout(std430, binding = 1) readonly buffer Snap { uint snap[]; };   // sources of whole-primitive commands
+// (restrict: no two bindings are the same memory, except Up / Up4, both read-only)
+layout(std430, binding = 0) coherent restrict buffer Vram { uint vram[]; };
+layout(std430, binding = 1) readonly restrict buffer Snap { uint snap[]; };   // sources of whole-primitive commands
 layout(std430, binding = 2) readonly buffer Up { uint up[]; };       // primitives, contexts, tile lists, IMAGE data
 // The same buffer as 16-byte vectors: primitive records and contexts start at multiples of
 // four words (the CPU aligns every allocation), so they're read four words per load (load
@@ -26,7 +27,7 @@ layout(std430, binding = 2) readonly buffer Up { uint up[]; };       // primitiv
 layout(std430, binding = 2) readonly buffer Up4 { uvec4 up4[]; };
 // Decoded texture regions (linear RGBA; gs_gpu.cpp's texture cache), written by decode
 // dispatches (mode 2) and read by the primitives that carry one (words 26, 27).
-layout(std430, binding = 3) buffer TCache { uint tcache[]; };
+layout(std430, binding = 3) restrict buffer TCache { uint tcache[]; };
 
 layout(push_constant) uniform PC {
     uint tiles;     // word offset of the tile records (tile id, first, count)
@@ -53,9 +54,41 @@ layout(constant_id = 0) const bool LEAN = false;
 
 uint mem_word(uint a, bool from_snap) { return from_snap ? snap[g_base + a] : vram[g_base + a]; }
 
+// LEAN: an invocation's pixel is fixed, so the frame and depth words it reads and writes depend
+// only on the buffer (base, width). They stay in registers through the tile's list (slot 0: frame,
+// 1: depth), keyed by base | width << 14, and are written back when another buffer takes the slot
+// and after the list (lean_flush). No other invocation of the dispatch reads them: other pixels,
+// and textures read in the same segment are never pages written in it (the CPU's hazard barriers).
+// (-4% GPU time in the explosion at 4x, with the blend and texel changes below; frames identical.)
+uint g_k0 = ~0u, g_a0 = 0u, g_v0 = 0u, g_k1 = ~0u, g_a1 = 0u, g_v1 = 0u;
+bool g_d0 = false, g_d1 = false;
+
+uint lean_slot(uint bp, uint bw, uint psm, uint x, uint y) {
+    uint k = bp | (bw << 14);
+    if (k == g_k0) return 0u;
+    if (k == g_k1) return 1u;
+    uint a = g_base + addr32(bp, bw, x, y);
+    // (another buffer's word in the other slot: that slot serves it, and the key isn't kept)
+    if (g_k1 != ~0u && a == g_a1) return 1u;
+    if (g_k0 != ~0u && a == g_a0) return 0u;
+    if ((psm & 0x30u) != 0x30u) {   // (PSMCT32 / 24)
+        if (g_d0) vram[g_a0] = g_v0;
+        g_k0 = k; g_a0 = a; g_v0 = vram[a]; g_d0 = false;
+        return 0u;
+    }
+    if (g_d1) vram[g_a1] = g_v1;
+    g_k1 = k; g_a1 = a; g_v1 = vram[a]; g_d1 = false;
+    return 1u;
+}
+
+void lean_flush() {
+    if (g_d0) vram[g_a0] = g_v0;
+    if (g_d1) vram[g_a1] = g_v1;
+}
+
 uint read_pixel(uint bp, uint bw, uint psm, uint x, uint y, bool from_snap) {
     if (LEAN) {   // (PSMCT32, PSMZ32; odd: PSMCT24, PSMZ24)
-        uint v = vram[g_base + addr32(bp, bw, x, y)];
+        uint v = lean_slot(bp, bw, psm, x, y) == 0u ? g_v0 : g_v1;
         return (psm & 1u) != 0u ? v & 0xFFFFFFu : v;
     }
     switch (psm) {
@@ -81,8 +114,8 @@ void write_bits(uint w, uint shift, uint mask, uint v) {
 
 void write_pixel(uint bp, uint bw, uint psm, uint x, uint y, uint v) {
     if (LEAN) {
-        uint a = g_base + addr32(bp, bw, x, y);
-        vram[a] = (psm & 1u) != 0u ? (vram[a] & 0xFF000000u) | (v & 0xFFFFFFu) : v;
+        if (lean_slot(bp, bw, psm, x, y) == 0u) { g_v0 = (psm & 1u) != 0u ? (g_v0 & 0xFF000000u) | (v & 0xFFFFFFu) : v; g_d0 = true; }
+        else { g_v1 = (psm & 1u) != 0u ? (g_v1 & 0xFF000000u) | (v & 0xFFFFFFu) : v; g_d1 = true; }
         return;
     }
     switch (psm) {
@@ -154,9 +187,10 @@ uint expand16(uint texa, uint c) {
 bool g_snap = false;   // the primitive being drawn reads its texture / CLUT from the snapshot (kind bit 8)
 uint g_toff = 0u;      // its texture region's place in the cache + 1 (word 26), 0: none
 uint g_torg = 0u;      // the region's first texel and width (x | y << 10 | width << 20, word 27)
+uint g_tbase = 0u, g_tw = 0u;   // (from them: texel (x, y) is tcache[g_tbase + y * g_tw + x])
 
 uint texel(Ctx d, uint x, uint y) {   // (as Gs::texel)
-    if (LEAN || g_toff != 0u) return tcache[g_toff - 1u + (y - ((g_torg >> 10) & 1023u)) * (g_torg >> 20) + (x - (g_torg & 1023u))];
+    if (LEAN || g_toff != 0u) return tcache[g_tbase + y * g_tw + x];
     bool sn = g_snap;
     uint t = read_pixel(d.tbp, d.tbw, d.tpsm, x, y, sn);
     if (d.tpsm == PSMCT32) return t;
@@ -258,10 +292,15 @@ void put_pixel(Ctx d, int x, int y, uint r, uint g, uint b, uint a, uint zin) {
         ivec3 cs = ivec3(int(r), int(g), int(b));
         ivec3 cd = ivec3(int(dst & 0xFFu), int((dst >> 8) & 0xFFu), int((dst >> 16) & 0xFFu));
         int alpha = d.sc == 0u ? int(a) : d.sc == 1u ? int(dst >> 24) : int(d.fix);
-        ivec3 A = d.sa == 0u ? cs : d.sa == 1u ? cd : ivec3(0);
-        ivec3 B = d.sb == 0u ? cs : d.sb == 1u ? cd : ivec3(0);
-        ivec3 D = d.sd == 0u ? cs : d.sd == 1u ? cd : ivec3(0);
-        ivec3 o = clamp(((A - B) * alpha >> 7) + D, ivec3(0), ivec3(255));
+        ivec3 o;
+        // (the usual one, Cs over Cd, without selects per channel)
+        if (d.sa == 0u && d.sb == 1u && d.sd == 1u) o = clamp(((cs - cd) * alpha >> 7) + cd, ivec3(0), ivec3(255));
+        else {
+            ivec3 A = d.sa == 0u ? cs : d.sa == 1u ? cd : ivec3(0);
+            ivec3 B = d.sb == 0u ? cs : d.sb == 1u ? cd : ivec3(0);
+            ivec3 D = d.sd == 0u ? cs : d.sd == 1u ? cd : ivec3(0);
+            o = clamp(((A - B) * alpha >> 7) + D, ivec3(0), ivec3(255));
+        }
         r = uint(o.x); g = uint(o.y); b = uint(o.z);
     }
     uint col = r | (g << 8) | (b << 16) | (min(a, 255u) << 24);
@@ -410,6 +449,8 @@ void run_prim(uint o, int x, int y) {
     load_rest(d);
     uvec4 r6 = up4[(o >> 2) + 6u];
     g_toff = r6.z; g_torg = r6.w;
+    g_tw = g_torg >> 20;
+    g_tbase = g_toff - 1u - ((g_torg >> 10) & 1023u) * g_tw - (g_torg & 1023u);
     precise float u, v, f = float(r6.y);
     precise vec4 c;
     bool rt = (r0.x & 0x200u) != 0u;   // (a rendered texture: no plane offset on its coordinates)
@@ -477,4 +518,5 @@ void main() {
         g_inside = (e & 0x80000000u) != 0u;
         run_prim(pc.prims + (e & 0x7FFFFFFFu) * PRIM_WORDS, x, y);
     }
+    if (LEAN) lean_flush();
 }

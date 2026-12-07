@@ -12,6 +12,7 @@
 // Vulkan is loaded at run time (vulkan-1.dll): without a driver the software
 // renderer is used.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -36,6 +37,7 @@ struct GsGpuStats {
 };
 GsGpuStats gs_gpu_stats(const GsGpu& g);
 void gs_gpu_seg_report(const GsGpu& g);   // MGO_GPU_SEGTIME=1: GPU time by kind of segment
+extern std::atomic<uint64_t> g_seg_vblank;   // (the VBlank count, for MGO_GPU_SEGLOG lines)
 void gs_gpu_take_counts(GsGpu& g, Gs& gs);   // primitives / transfers counted on the worker -> gs (after a drain)
 
 // Shows the displayed frame (disp: fbp, fbw, psm, dbx, dby, width, height) in the

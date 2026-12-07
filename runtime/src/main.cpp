@@ -58,6 +58,7 @@
 //   --vram-png PATH  write all 4 MB of GS memory as a 1024x1024 PNG at the end
 //   --dump-ram PATH  write EE RAM (32 MB) to PATH at the end
 //   --peek HEX[:N]   at the end, print N (default 4) words of EE memory at HEX
+#include <chrono>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -463,8 +464,28 @@ int main(int argc, char** argv) {
     // MGO_BATCH=16 runs one tick per batch (as before).
     const uint64_t batch_len = [] { const char* v = std::getenv("MGO_BATCH"); uint64_t t = v ? std::strtoull(v, nullptr, 10) : 1024; return t >= 16 ? t & ~15ull : 16; }();
     dev.tick_steps = emu.steps & ~15ull;
+    // MGO_SECONDS=1 (measuring): the speed of every 60 VBlanks, so a scene's worst second shows.
+    const bool seconds = std::getenv("MGO_SECONDS") != nullptr;
+    uint64_t sec_vb = dev.vblanks;
+    auto sec_t = std::chrono::steady_clock::now();
+    GsGpuStats sec_g{};
     while (!emu.halted && emu.steps < max_steps) {
         if (max_vblanks && dev.vblanks >= max_vblanks) { stop_reason = "VBlank limit reached"; break; }
+        if (seconds && dev.vblanks >= sec_vb + 60) {
+            auto now = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[second] VBlank %llu: %.1f VBlanks/s", (unsigned long long)dev.vblanks,
+                         (dev.vblanks - sec_vb) / std::chrono::duration<double>(now - sec_t).count());
+            if (gs.gpu) {   // (read while the GS worker runs: approximate)
+                GsGpuStats g = gs_gpu_stats(*gs.gpu);
+                std::fprintf(stderr, ", GPU %.0f ms, waited %.0f ms, %llu flushes, %llu submits, %llu segments",
+                             (g.gpu_ns - sec_g.gpu_ns) / 1e6, (g.fence_wait_ns - sec_g.fence_wait_ns) / 1e6,
+                             (unsigned long long)(g.flushes - sec_g.flushes), (unsigned long long)(g.submits - sec_g.submits),
+                             (unsigned long long)(g.segments - sec_g.segments));
+                sec_g = g;
+            }
+            std::fputc(10, stderr);
+            sec_vb = dev.vblanks; sec_t = now;
+        }
         if (widescreen) {
             // 16:9 (PCSX2's widescreen patch for this disc, at MGO's address): the projection's
             // horizontal scale (MGS3_N 0x0026D1DC, 1.0, read by the camera setup at 0x00129080)
