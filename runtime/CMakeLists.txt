@@ -38,6 +38,8 @@ add_executable(mgo1-run
   src/hud.cpp
   src/mc.cpp
   src/dbc.cpp
+  src/decomp/decomp.cpp
+  src/decomp/exe.cpp
   src/netcnf.cpp
   src/window.cpp
   src/ds3.cpp
@@ -87,10 +89,11 @@ if(MGO_RECOMP)
       list(APPEND RC_OUT ${RC_DIR}/rc_${STAGE}_0${N}.cpp)
     endforeach()
   endforeach()
+  set(RC_SYMBOLS ${CMAKE_CURRENT_SOURCE_DIR}/../ghidra/symbols.txt)   # (names in the generated code)
   find_program(RC_PYTHON NAMES python python3 REQUIRED)
   add_custom_command(OUTPUT ${RC_OUT}
-    COMMAND ${RC_PYTHON} -I ${RC_GEN} ${RC_IMAGE} ${RC_DIR} ${RC_ARGS} --shards 16 --overlay-shards 8
-    DEPENDS ${RC_GEN} ${RC_IMAGE} ${RC_OVERLAYS}
+    COMMAND ${RC_PYTHON} -I ${RC_GEN} ${RC_IMAGE} ${RC_DIR} ${RC_ARGS} --shards 16 --overlay-shards 8 --symbols ${RC_SYMBOLS}
+    DEPENDS ${RC_GEN} ${RC_IMAGE} ${RC_OVERLAYS} ${RC_SYMBOLS}
     COMMENT "Recompiling the game's code (tools/ee_recomp.py)")
   target_sources(mgo1-run PRIVATE ${RC_OUT})
   set_source_files_properties(${RC_OUT} PROPERTIES COMPILE_OPTIONS "-g0;-Wno-unused-label;-Wno-unused-variable")

@@ -21,6 +21,7 @@
 #include "x64_asm.h"
 #ifdef MGO_RECOMP
 #include "recomp.h"
+#include "decomp/decomp.h"
 #endif
 
 #define WIN32_LEAN_AND_MEAN
@@ -2010,6 +2011,7 @@ void* compile(Block& b) {
 // ---------------------------------------------------------------------------
 // Static recompiler (recomp.h, tools/ee_recomp.py): the runtime side.
 uint64_t rc_target = 0, rc_ep = 0;
+static uint64_t rc_slow = 0;   // hardware accesses from recompiled code (check mode: the original touched hardware)
 namespace {
 struct RcState {
     bool init = false, on = false;
@@ -2040,7 +2042,22 @@ void rc_init() {
             if (w < m.words) g_rc.index[mi][w] = m.entries[i].fn + 1;
         }
         g_rc.nfns += m.nfns;
+        if (decomp::check_calls() && !m.overlay)   // (decompiled functions: the executable's, for now)
+            for (uint32_t i = 0; i < m.nfns; i++) m.fns[i].decomp = decomp::find_mut(m.fns[i].entry);
     }
+}
+
+// A function with a decompiled version, entered at its entry (MGO_DECOMP_CHECK): some calls
+// run both and compare (decomp.cpp); the game always goes on with the original's results.
+// Not when the original stopped, touched hardware or raised an interrupt: that call is
+// inconclusive (and ours isn't run, so nothing happens twice).
+int rc_checked(Emu& e, RcFn& f) {
+    decomp::Decomp& d = *f.decomp;
+    if (!decomp::check_begin(e, d)) return f.fn(e, f.entry);
+    const uint64_t slow0 = rc_slow;
+    const int st = f.fn(e, f.entry);
+    decomp::check_end(e, d, st == RC_RET && rc_slow == slow0 && !e.halted && e.dev->irq_epoch == rc_ep);
+    return st;
 }
 
 inline RcFn* rc_look(uint32_t mi, uint32_t pc) {
@@ -2134,7 +2151,7 @@ int rc_call(Emu& e, uint32_t target, uint32_t ret) {
         return RC_BAIL;
     }
     g_rc.calls++;
-    int st = f->fn(e, target);
+    int st = f->decomp && target == f->entry ? rc_checked(e, *f) : f->fn(e, target);
     if (!ret) return st;
     return st == RC_RET && c.pc == ret ? 0 : RC_BAIL;
 }
@@ -2149,6 +2166,7 @@ int rc_tail(Emu& e, uint32_t target) {
         return RC_BAIL;
     }
     g_rc.calls++;
+    if (f->decomp && target == f->entry) return rc_checked(e, *f);
 #if defined(__clang__)
     [[clang::musttail]]
 #endif
@@ -2167,6 +2185,7 @@ static inline uint8_t* rc_ptr(Memory& m, uint32_t a) {
         T v;                                                                  \
         if (uint8_t* p = rc_ptr(e.mem, a)) { std::memcpy(&v, p, sizeof v); return v; } \
         e.steps -= d;                                                         \
+        rc_slow++;                                                            \
         v = e.mem.read##bits(a);                                              \
         e.steps += d;                                                         \
         if (e.dev->irq_epoch != rc_ep) stop = true;                           \
@@ -2175,6 +2194,7 @@ static inline uint8_t* rc_ptr(Memory& m, uint32_t a) {
     void rc_w##bits##_x(Emu& e, uint32_t a, T v, uint32_t d, bool& stop) {    \
         if (uint8_t* p = rc_ptr(e.mem, a)) { std::memcpy(p, &v, sizeof v); return; } \
         e.steps -= d;                                                         \
+        rc_slow++;                                                            \
         e.mem.write##bits(a, v);                                              \
         e.steps += d;                                                         \
         if (e.dev->irq_epoch != rc_ep) stop = true;                           \
@@ -2194,6 +2214,7 @@ int rc_interp(Emu& e, uint32_t pc, uint32_t w) {
 }
 
 void rc_report() {
+    decomp_report();
     if (!g_rc.on || !g_rc.entered) return;
     std::printf("  recompiled code: %u functions, %llu entries from the interpreter, %llu calls, %llu instructions (%llu refused calls, %llu changed code, %llu with hooks)\n",
                 g_rc.nfns, (unsigned long long)g_rc.entered, (unsigned long long)g_rc.calls, (unsigned long long)g_rc.steps,
@@ -2330,7 +2351,7 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
                         rc_target = target;
                         rc_ep = ep;
                         const uint64_t s0 = e.steps;
-                        const int st = f->fn(e, pc);
+                        const int st = f->decomp && pc == f->entry ? rc_checked(e, *f) : f->fn(e, pc);
                         if (e.steps != s0) {   // (no progress: the budget ends inside its first block)
                             g_rc.entered++;
                             g_rc.steps += e.steps - s0;

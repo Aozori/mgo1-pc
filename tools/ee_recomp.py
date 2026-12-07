@@ -440,7 +440,27 @@ def slots_of(body):
     return {pc + 4 for pc, ins in body.items() if is_ctl(ins.kind)}
 
 
-def emit_function(img, entry, entries, mod, ranges, pointed=frozenset()):
+def fn_name(mod, entry, names):
+    """The C++ name: rc_<module>_<address>, then the Ghidra name when there is one."""
+    n = names.get(entry) if mod == 'elf' else None
+    return 'rc_%s_%08X' % (mod, entry) + ('_' + n if n else '')
+
+
+def read_symbols(path):
+    """ghidra/symbols.txt: `<hex address> <name> f` lines (functions) -> {address: name}."""
+    names = {}
+    if path and os.path.exists(path):
+        for line in open(path, encoding='utf-8', errors='replace'):
+            p = line.split('#', 1)[0].split()
+            if len(p) >= 3 and p[2] == 'f' and all(ch.isalnum() or ch == '_' for ch in p[1]):
+                try:
+                    names[int(p[0], 16)] = p[1]
+                except ValueError:
+                    pass
+    return names
+
+
+def emit_function(img, entry, entries, mod, ranges, pointed=frozenset(), names={}):
     body, _ = explore(img, entry, entries, ranges)
     if not body:
         return None, [], []
@@ -483,7 +503,7 @@ def emit_function(img, entry, entries, mod, ranges, pointed=frozenset()):
         elif dest_reg(w) is not None:
             hw.discard(dest_reg(w))
     order = sorted(body)
-    name = 'rc_%s_%08X' % (mod, entry)
+    name = fn_name(mod, entry, names)
     out = []
     w = out.append
     w('static int %s(Emu& e, uint32_t at) {' % name)
@@ -657,7 +677,9 @@ def main():
     ap.add_argument('--overlay', action='append', default=[], metavar='NAME=FILE')
     ap.add_argument('--shards', type=int, default=16)
     ap.add_argument('--overlay-shards', type=int, default=8)
+    ap.add_argument('--symbols', help='ghidra/symbols.txt: function names for the executable')
     a = ap.parse_args()
+    names = read_symbols(a.symbols)
     mods = [('elf', Image(open(a.image, 'rb').read(), BASE), [ENTRY], a.shards, False)]
     for spec in a.overlay:
         name, path = spec.split('=', 1)
@@ -688,7 +710,7 @@ def main():
         shards = [[] for _ in range(nsh)]
         fns = []          # (entry, spans, leaders, shard)
         for entry in entries:
-            code, spans, leaders = emit_function(img, entry, entry_set, mod, ranges[mod], pointed)
+            code, spans, leaders = emit_function(img, entry, entry_set, mod, ranges[mod], pointed, names)
             if code is None:
                 continue
             sh = len(fns) % nsh
@@ -701,7 +723,7 @@ def main():
                     f.write(code + '\n')
                 arr = 'rc_%s_shard_%02d' % (mod, sh)
                 f.write('extern int (*const %s[])(Emu&, uint32_t);\n' % arr)   # (a const array is internal otherwise)
-                f.write('int (*const %s[])(Emu&, uint32_t) = {%s};\n' % (arr, ', '.join('rc_%s_%08X' % (mod, e) for e, _ in shards[sh]) or 'nullptr'))
+                f.write('int (*const %s[])(Emu&, uint32_t) = {%s};\n' % (arr, ', '.join(fn_name(mod, e, names) for e, _ in shards[sh]) or 'nullptr'))
         T('}\n')
         for sh in range(nsh):
             T('extern int (*const rc_%s_shard_%02d[])(Emu&, uint32_t);\n' % (mod, sh))

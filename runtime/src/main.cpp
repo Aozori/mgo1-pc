@@ -58,6 +58,8 @@
 //   --vram-png PATH  write all 4 MB of GS memory as a 1024x1024 PNG at the end
 //   --dump-ram PATH  write EE RAM (32 MB) to PATH at the end
 //   --peek HEX[:N]   at the end, print N (default 4) words of EE memory at HEX
+//   --decomp         run the decompiled functions (src/decomp/) instead of the game's code (also
+//                    MGO_DECOMP=1); MGO_DECOMP_CHECK=N checks them instead (docs/DECOMP.md)
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
@@ -79,6 +81,7 @@
 #include "vu_jit.h"
 #include "gs_gpu.h"
 #include "hle.h"
+#include "decomp/decomp.h"
 #ifdef MGO_DEV_LOCAL
 void dev_local_install(Emu& e, Hle& h);
 #endif
@@ -186,6 +189,7 @@ int main(int argc, char** argv) {
     bool widescreen_hud = false;   // --widescreen-hud
     bool widescreen_edges = false; // --widescreen-edges
     bool max_steps_given = false, use_window = false, no_sound = false, overlay = false, resolve_given = false;
+    bool decomp_run = false;   // --decomp
     int overlay_mode = -1;      // --overlay-mode (-1: --overlay / F9 decide)
     Window::Options wopt;       // --public, --keyboard, --fullscreen, --monitor, --no-rumble, --title
     std::string renderer, scale_arg, log_path, crash_dir;
@@ -221,6 +225,7 @@ int main(int argc, char** argv) {
         else if (a == "--widescreen-hud") widescreen = widescreen_hud = true;
         else if (a == "--widescreen-edges") widescreen = widescreen_hud = widescreen_edges = true;
         else if (a == "--overlay") overlay = true;
+        else if (a == "--decomp") decomp_run = true;
         else if (a == "--overlay-mode" && i + 1 < argc) {
             std::string m = argv[++i];
             overlay_mode = m == "fps" ? 1 : m == "ping" ? 2 : m == "both" ? 3 : m == "off" ? 0 : -2;
@@ -368,6 +373,11 @@ int main(int argc, char** argv) {
     Hle hle;
     emu.hle = &hle;
     install_net_hooks(emu, hle);
+    if (const char* v = std::getenv("MGO_DECOMP")) decomp_run = decomp_run || (*v && *v != '0');
+    if (decomp_run && decomp::check_calls())
+        std::printf("decomp: MGO_DECOMP_CHECK is set: the decompiled functions are checked, not run instead\n");
+    else if (decomp_run)
+        decomp_install(hle);
 #ifdef MGO_DEV_LOCAL
     dev_local_install(emu, hle);   // (src/dev_local.cpp: local, git-ignored experiments)
 #endif

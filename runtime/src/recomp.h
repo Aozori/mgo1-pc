@@ -18,6 +18,8 @@
 
 enum : int { RC_RET = 0, RC_BAIL = 1 };
 
+namespace decomp { struct Decomp; }
+
 // A function: its entry, code (entered at `at`, the entry or any block start in it), and
 // the code it was made from (word spans and their hash), checked before it runs.
 struct RcFn {
@@ -31,6 +33,7 @@ struct RcFn {
     uint64_t hash;           // of the span words (rc_hash)
     uint16_t module;
     uint8_t state;           // 0 unchecked, 1 usable, 2 disabled (an HLE hook inside)
+    decomp::Decomp* decomp;  // MGO_DECOMP_CHECK: its decompiled version, checked against it (set at run time)
 };
 struct RcEntry { uint32_t pc; uint32_t fn; };   // a block start -> its function (index into the module's fns)
 

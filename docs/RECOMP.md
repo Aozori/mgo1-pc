@@ -150,6 +150,7 @@ python -I tools/match_stages.py      # disc/overlays/*.bin -> disc/overlays/stag
    helpers), so `rc_interp` becomes rare.
 3. **One copy of the stage code**: done for the analysis (below); the recompiler still
    builds each stage on its own.
-4. **Toward decompilation**: names from `ghidra/symbols.txt` in the generated code; a way to
-   override a function with a hand-written one, and a differential test that runs both from
-   the same savestates.
+4. **Decompilation**: started ([DECOMP.md](DECOMP.md)): generated functions are named from
+   `ghidra/symbols.txt` (`rc_elf_00123150_Stage_NameHash_maybe`), hand-written functions
+   replace the game's (`--decomp`) and are checked against the recompiled ones as the game
+   runs (`MGO_DECOMP_CHECK`).
