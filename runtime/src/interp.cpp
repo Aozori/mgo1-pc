@@ -2017,6 +2017,11 @@ struct RcState {
     uint32_t active = ~0u;                       // the overlay module last found in RAM
     uint32_t nfns = 0;
     uint64_t entered = 0, steps = 0, calls = 0, refused = 0, changed = 0, disabled = 0;
+    // MGO_RECOMP_LOG=file: where the recompiled code falls short, written at the end of the run.
+    std::string log;
+    std::unordered_map<uint32_t, uint64_t> refused_at;   // call target -> refusals
+    std::unordered_map<uint32_t, uint64_t> stopped_at;   // pc a function stopped at -> times
+    std::unordered_map<uint32_t, uint64_t> outside;      // dispatcher pc -> instructions run by the JIT / interpreter
 };
 RcState g_rc;
 
@@ -2025,6 +2030,7 @@ void rc_init() {
     const char* v = std::getenv("MGO_RECOMP");
     g_rc.on = !(v && v[0] == '0');
     if (!g_rc.on) return;
+    if (const char* l = std::getenv("MGO_RECOMP_LOG")) g_rc.log = l;
     g_rc.index.resize(rc_nmodules);
     for (uint32_t mi = 0; mi < rc_nmodules; mi++) {
         const RcModule& m = rc_modules[mi];
@@ -2121,11 +2127,32 @@ bool rc_usable(Emu& e, RcFn& f) {
 int rc_call(Emu& e, uint32_t target, uint32_t ret) {
     Cpu& c = e.cpu;
     RcFn* f = rc_find(e, target);
-    if (!f || rc_hooked(e, target) || !rc_usable(e, *f)) { c.pc = target; g_rc.refused++; return RC_BAIL; }
+    if (!f || rc_hooked(e, target) || !rc_usable(e, *f)) {
+        c.pc = target;
+        g_rc.refused++;
+        if (!g_rc.log.empty()) g_rc.refused_at[target]++;
+        return RC_BAIL;
+    }
     g_rc.calls++;
     int st = f->fn(e, target);
     if (!ret) return st;
     return st == RC_RET && c.pc == ret ? 0 : RC_BAIL;
+}
+
+int rc_tail(Emu& e, uint32_t target) {
+    Cpu& c = e.cpu;
+    RcFn* f = rc_find(e, target);
+    if (!f || rc_hooked(e, target) || !rc_usable(e, *f)) {
+        c.pc = target;
+        g_rc.refused++;
+        if (!g_rc.log.empty()) g_rc.refused_at[target]++;
+        return RC_BAIL;
+    }
+    g_rc.calls++;
+#if defined(__clang__)
+    [[clang::musttail]]
+#endif
+    return f->fn(e, target);
 }
 
 // Loads and stores that aren't plain RAM or the scratchpad (recomp.h).
@@ -2171,7 +2198,30 @@ void rc_report() {
     std::printf("  recompiled code: %u functions, %llu entries from the interpreter, %llu calls, %llu instructions (%llu refused calls, %llu changed code, %llu with hooks)\n",
                 g_rc.nfns, (unsigned long long)g_rc.entered, (unsigned long long)g_rc.calls, (unsigned long long)g_rc.steps,
                 (unsigned long long)g_rc.refused, (unsigned long long)g_rc.changed, (unsigned long long)g_rc.disabled);
+    if (g_rc.log.empty()) return;
+    FILE* f = std::fopen(g_rc.log.c_str(), "w");
+    if (!f) return;
+    // Each line: kind, pc, count, then the module and function with a block starting at pc
+    // ("-": none). Kinds: refused (a call target), stopped (where a function stopped and
+    // handed back), outside (instructions run from that dispatcher pc without recompiled code).
+    auto dump = [&](const char* kind, const std::unordered_map<uint32_t, uint64_t>& m) {
+        std::vector<std::pair<uint32_t, uint64_t>> v(m.begin(), m.end());
+        std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+        for (const auto& [pc, n] : v) {
+            const RcFn* fn = nullptr;
+            for (uint32_t mi = 0; mi < rc_nmodules && !fn; mi++)
+                if (!rc_modules[mi].overlay || mi == g_rc.active) fn = rc_look(mi, pc);
+            if (fn) std::fprintf(f, "%s %08X %llu %s %08X\n", kind, pc, (unsigned long long)n, rc_modules[fn->module].name, fn->entry);
+            else std::fprintf(f, "%s %08X %llu - -\n", kind, pc, (unsigned long long)n);
+        }
+    };
+    dump("refused", g_rc.refused_at);
+    dump("stopped", g_rc.stopped_at);
+    dump("outside", g_rc.outside);
+    std::fclose(f);
+    std::printf("  recompiled code: fallbacks written to %s\n", g_rc.log.c_str());
 }
+
 #endif
 
 void ee_step(Emu& e) {
@@ -2273,16 +2323,18 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
 #ifdef MGO_RECOMP
             if (!g_rc.init) rc_init();
             if (g_rc.on && !c.branch_pending && !e.trace) {
+                rc_here = !g_rc.log.empty();   // (logging: no block links, so every block start is counted)
                 if (RcFn* f = rc_find(e, pc)) {
                     rc_here = true;
                     if (rc_usable(e, *f)) {
                         rc_target = target;
                         rc_ep = ep;
                         const uint64_t s0 = e.steps;
-                        f->fn(e, pc);
+                        const int st = f->fn(e, pc);
                         if (e.steps != s0) {   // (no progress: the budget ends inside its first block)
                             g_rc.entered++;
                             g_rc.steps += e.steps - s0;
+                            if (st == RC_BAIL && !g_rc.log.empty()) g_rc.stopped_at[c.pc]++;
                             link = nullptr;
                             if (e.halted || e.dev->irq_epoch != ep) break;
                             continue;
@@ -2291,6 +2343,7 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
                     }
                 }
             }
+            const uint64_t s_out = e.steps;
 #endif
             if (blocks && !c.branch_pending && !e.trace) {
                 uint32_t k0 = 0;
@@ -2325,6 +2378,9 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
                         link = nullptr;
                         run_block(e, c, m, *b, k0, target, ep);
                     }
+#ifdef MGO_RECOMP
+                    if (!g_rc.log.empty()) g_rc.outside[pc] += e.steps - s_out;
+#endif
                     if (e.halted || e.dev->irq_epoch != ep) break;
                     continue;
                 }
@@ -2333,6 +2389,9 @@ void ee_run(Emu& e, uint64_t budget, bool to_tick) {
             uint32_t iw;
             std::memcpy(&iw, base + (pc & 0xFFF), 4);
             execute(e, c, m, pc, iw);
+#ifdef MGO_RECOMP
+            if (!g_rc.log.empty()) g_rc.outside[pc] += e.steps - s_out;
+#endif
             if (e.halted || e.dev->irq_epoch != ep) break;
         }
     }

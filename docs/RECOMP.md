@@ -25,10 +25,16 @@ cmake --build <dir> --target mgo1-run
 ```
 
 The overlays present in `disc/overlays/` when CMake configures are the ones built in (delete
-some to build faster). The build runs the generator (about a minute; with all 14 stages
-about 1 GB of C++ in 130 files) and compiles it (about 6 minutes on 20 threads; the exe is
-then about 540 MB). `MGO_RECOMP=0` in the environment turns it off at run time. The report
+some to build faster). The build runs the generator (about two minutes; with all 14 stages
+about 1.1 GB of C++ in 130 files) and compiles it (7-10 minutes on 20 threads; the exe is
+then about 630 MB). `MGO_RECOMP=0` in the environment turns it off at run time. The report
 at the end of a run adds a `recompiled code:` line (functions, entries, instructions).
+
+**`MGO_RECOMP_LOG=file`** writes where recompiled code falls short, at the end of the run:
+`refused` (call targets with no recompiled function), `stopped` (where functions stopped and
+handed back) and `outside` (instructions run by the JIT / interpreter from each dispatcher
+pc; block linking is off while logging, so every block start is counted). Each line names
+the module and function with a block starting at that pc, or `-`.
 
 ## How it works
 
@@ -36,20 +42,28 @@ at the end of a run adds a `recompiled code:` line (functions, entries, instruct
   all load at `0x002DA680` (one stage at a time), so the same address is different code in
   every stage: each module keeps its first six words (the overlay header), and `rc_find`
   looks a pc up in the executable, then in the overlay whose header is in RAM.
+- **Code ranges** (`code_ranges`): runs of 4 KB pages with `jr ra` in them. The executable's
+  code is `0x00100000-0x00202000` and `0x00243000-0x00245000`; an overlay starts with its data
+  (`0x002DA680` up to about `0x002FC000`). Nothing outside them is treated as code.
 - **Functions** (`find_functions`): the entry points (the executable's; an overlay's header
-  entries and command-table handlers), every `jal` target in the code area (a linear sweep:
-  whole call trees hang off functions only reached through pointers built at run time; the
-  code area ends at the last 4 KB page with a few `jr ra`), overlays' calls into the
-  executable, `jal` targets followed recursively, and words in the
-  image that point into it at a place where a function can start (after `jr ra` and its delay
-  slot, or after padding when it starts with a stack frame, `addiu sp, sp, -n`: data is full
-  of pointers to data). Where the boundaries are doesn't affect correctness: a function is
-  the code reachable from its entry, translated exactly.
+  entries and command-table handlers); every `jal` target in the code (a linear sweep: whole
+  call trees hang off functions only reached through pointers built at run time); `lui` +
+  `addiu` / `ori` constants that point into the code (how the overlays' rendering routines
+  are reached); overlays' calls into the executable; and words in data that point into the
+  code where a function starts (after `jr ra` and its delay slot, maybe a padding word, or
+  at a stack frame, `addiu sp, sp, -n`). Where the boundaries are doesn't affect
+  correctness: a function is the code reachable from its entry, translated exactly.
 - **Body** (`explore`): instructions reachable through branches and jumps, up to another
-  function's entry: falling or branching into one, or `j` to one, is a tail call (so no code
-  is translated twice). Blocks start at the entry, branch and jump targets and after
-  every branch / call (with its delay slot), and a function can be entered at any block start
-  (a `switch` at the top), so the interpreter can come back into it after a stop.
+  function's entry: falling or branching into one, or `j` to one, is a tail call. Switch
+  tables (`jr` through GCC's `sltiu` / `lui` / `addiu` / `addu` / `lw` pattern) are read and
+  their cases are part of the body. After an instruction left to the interpreter it goes on
+  where the code would: both ways of a BC0x / BC2x branch (wait loops on DMA), after a
+  syscall.
+- **Block starts**: the entry, branch / jump / switch targets, after every branch / call (with
+  its delay slot), where the code goes on after an instruction left to the interpreter, after
+  a load / store through a hardware register's address (a `lui` of `0x1000`-`0x1FFF`: it may
+  stop there), and addresses in data that point into the body. A function can be entered at
+  any block start (a `switch` at the top), so the dispatcher comes back into it after a stop.
 - **State**: the interpreter's own (`Cpu`, `Memory`, `Emu::steps`): `g[n].lo` is GPR n. Loads
   and stores to plain RAM (the first 32 MB) and the scratchpad are inline; anything else
   (mirrors, hardware registers through `Memory`) is one out-of-line function per size.
@@ -59,7 +73,9 @@ at the end of a run adds a `recompiled code:` line (functions, entries, instruct
   arithmetic, VU0 macro, COP0, unaligned loads / stores, traps.
 - **Calls**: `jal` to a recompiled function is a C call; it must come back through `jr ra` to
   the expected address, or the caller stops too. `jalr` and `jr` to other registers look the
-  target up at run time.
+  target up at run time (a switch table's `jr` first goes to its cases with a `switch` on the
+  actual target, so a misread table can't matter). Tail calls go through `rc_tail` with
+  `[[clang::musttail]]`: a jump, so a loop through several functions doesn't grow the stack.
 
 ### Exactly the interpreter's results
 
@@ -81,16 +97,16 @@ otherwise could differ:
 
 **Checked** (all 14 stages built in): savestates after 300 VBlanks byte-identical with and
 without it on seven match states (four stages), and EE RAM after a 1,500-VBlank cold boot
-(`--iso`, through `init_n` and `ntmenu2`; 86% of its 856M instructions recompiled).
+(`--iso`, through `init_n` and `ntmenu2`; 92% of its 856M instructions recompiled).
 
 ## Status (December 2026)
 
-- 15 modules (the executable and 14 stages: `init_n`, `ntmenu2`, the `n0xxa` maps), 78,269
-  functions, 1.24M block starts, 7.33M instructions. The executable's code area is covered
-  completely (262,952 instructions, none translated twice).
-- They run **about 94% of the EE's instructions** in matches (258.7M of 274.2M over 300
-  VBlanks); the rest is mostly interpreter fallbacks (pointer calls to code the discovery
-  misses, functions entered mid-block, stops).
+- 15 modules (the executable and 14 stages: `init_n`, `ntmenu2`, the `n0xxa` maps), 100,073
+  functions, 1.53M block starts, 8.73M instructions.
+- They run **about 98% of the EE's instructions** in matches (268.6M of 274.2M and 751.5M of
+  769.6M over 300 VBlanks on two states) and 92% of a cold boot; the rest is mostly the
+  dispatcher coming back in at a pc that isn't a block start (after a stop) or a block that
+  doesn't fit in what's left of the budget, both of which the JIT runs.
 - Speed: the same as the block JIT (a 3% difference over 1,500 VBlanks that is the same with
   `MGO_RECOMP=0`: the bigger binary). Speed isn't the aim of this stage.
 - The JIT never links a block to a pc where a recompiled function starts (a block that ran
@@ -99,10 +115,9 @@ without it on seven match states (four stages), and EE RAM after a 1,500-VBlank 
 
 ## Next
 
-1. **Fewer fallbacks**: calls through pointers to functions the discovery misses (log refused
-   targets and add them: data tables of code pointers, `lui`/`addiu` pairs); jump tables (`jr`
-   through a table: resolve it, emit a `switch`); calls into HLE-hooked functions (call the
-   hook from recompiled code instead of stopping).
+1. **Fewer fallbacks** (`MGO_RECOMP_LOG`): calls into HLE-hooked functions (call the hook
+   from recompiled code instead of stopping); a first block that doesn't fit in the budget
+   could run up to the budget instead of being left to the JIT.
 2. **Inline the rest**: MMI, COP1 and VU0 macro instructions as C (from the interpreter's own
    helpers), so `rc_interp` becomes rare.
 3. **One copy of the stage code**: the 14 overlays are the same engine linked 14 times at

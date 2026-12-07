@@ -32,7 +32,7 @@ def sx16(v):
 
 
 class Ins:
-    __slots__ = ('pc', 'w', 'kind', 'c', 'target', 'cond', 'likely', 'rs', 'rd', 'wr0', 'mem')
+    __slots__ = ('pc', 'w', 'kind', 'c', 'target', 'cond', 'likely', 'rs', 'rd', 'wr0', 'mem', 'table')
 
     def __init__(self, pc, w):
         self.pc, self.w = pc, w
@@ -44,6 +44,7 @@ class Ins:
         self.rs = self.rd = 0
         self.wr0 = False        # writes r0 (reset it afterwards)
         self.mem = None         # (load/store, bits, C address, register expression / dest)
+        self.table = None       # jr through a switch table: its targets
 
 
 def decode(pc, w):
@@ -209,7 +210,21 @@ def code_hash(words):
     return h
 
 
-def explore(img, entry, entries):
+def bail_next(pc, w):
+    """Where code goes on after an instruction left to the interpreter: both ways of a
+    branch it can't evaluate (BC0x / BC2x, BLTZAL and the like, after their delay slot), the
+    next instruction after SYSCALL / BREAK (the handler returns there)."""
+    op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+    if op in (0x10, 0x12) and rs == 0x08:
+        return [(pc + 4 + (sx16(w & 0xFFFF) << 2)) & 0xFFFFFFFF, pc + 8]
+    if op == 0x01 and 0x10 <= rt <= 0x13:
+        return [pc + 8]
+    if op == 0 and w & 63 in (0x0C, 0x0D):
+        return [pc + 4]
+    return []
+
+
+def explore(img, entry, entries, ranges):
     """Instructions reachable from entry inside one function: {pc: Ins}, and its calls."""
     body, todo, calls = {}, [entry], set()
     while todo and len(body) < MAX_FN_WORDS:
@@ -241,56 +256,168 @@ def explore(img, entry, entries):
                         calls.add(ins.target)
                     pc += 8
                     continue
+                if ins.rs != 31:                  # jr through a switch table: the cases are this function's
+                    ins.table = jump_table(img, ranges, pc, ins.rs)
+                    for t in ins.table or ():
+                        if t != entry and t in entries:
+                            calls.add(t)
+                        elif img.has(t):
+                            todo.append(t)
                 break                             # jr
             if ins.kind == 'bail':
+                for t in bail_next(pc, ins.w):    # (block starts: the dispatcher comes back in there)
+                    if img.has(t) and (t == entry or t not in entries):
+                        todo.append(t)
                 break
             pc += 4
     return body, calls
 
 
-def text_end(img):
-    """Where the code ends: after the last 4 KB page with a few `jr ra` (data follows)."""
-    last = img.base
+def code_ranges(img):
+    """Where the code is: runs of 4 KB pages with `jr ra` in them (gaps of up to two pages
+    without one inside a run, for big functions), with at least 8 in all. Overlays start with
+    their data; the executable's data follows its code."""
+    runs, gap = [], 99
     for pg in range(img.base & ~0xFFF, img.end, 0x1000):
         a0, a1 = max(pg, img.base), min(pg + 0x1000, img.end)
-        if sum(1 for a in range(a0, a1, 4) if img.word(a) == 0x03E00008) >= 4:
-            last = a1
-    return last
+        n = sum(1 for a in range(a0, a1, 4) if img.word(a) == 0x03E00008)
+        if n:
+            if runs and gap <= 2:
+                runs[-1][1] = a1
+                runs[-1][2] += n
+            else:
+                runs.append([a0, a1, n])
+            gap = 0
+        else:
+            gap += 1
+    return [(a0, a1) for a0, a1, n in runs if n >= 8]
 
 
-def find_functions(img, seeds, outside=None):
+def in_code(ranges, a):
+    return not a & 3 and any(a0 <= a < a1 for a0, a1 in ranges)
+
+
+def dest_reg(w):
+    """The GPR an instruction writes, for the common ones (None: none, or not known)."""
+    op = w >> 26
+    if op == 0:
+        return (w >> 11) & 31 if w & 63 not in (0x08, 0x0C, 0x0D, 0x0F, 0x11, 0x13, 0x18, 0x19, 0x1A, 0x1B) else None
+    if op in (0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x18, 0x19) or 0x1A <= op <= 0x27 or op in (0x1E, 0x37):
+        return (w >> 16) & 31
+    if op == 0x1C:
+        return (w >> 11) & 31
+    if op == 3:
+        return 31
+    return None
+
+
+def jump_table(img, ranges, pc, rs):
+    """Targets of `jr rs` at pc when it goes through a switch table (GCC's: sltiu t, i, n;
+    beqz t, default; ... lui b, %hi(T); addiu b, b, %lo(T); addu b, b, i*4; lw rs, off(b);
+    jr rs). None if it doesn't look like one. (Only an optimisation: the code switches on the
+    actual target and calls anything else.)"""
+    lw = None
+    for k in range(1, 5):
+        w = img.word(pc - 4 * k)
+        if w >> 26 == 0x23 and (w >> 16) & 31 == rs:
+            lw = (pc - 4 * k, (w >> 21) & 31, sx16(w & 0xFFFF))
+            break
+        if dest_reg(w) == rs:
+            return None
+    if not lw:
+        return None
+    at, rb, off = lw
+    add = None
+    for a in range(at - 4, at - 4 * 8, -4):
+        w = img.word(a)
+        if w >> 26 == 0 and w & 63 in (0x21, 0x2D) and (w >> 11) & 31 == rb:
+            add = (a, ((w >> 21) & 31, (w >> 16) & 31))
+            break
+    if not add:
+        return None
+    base = None
+    for reg in add[1]:
+        lo = 0
+        for a in range(add[0] - 4, add[0] - 4 * 12, -4):
+            w = img.word(a)
+            op = w >> 26
+            if op == 0x0F and (w >> 16) & 31 == reg:
+                base = ((w & 0xFFFF) << 16) + lo
+                break
+            if op == 0x09 and (w >> 16) & 31 == reg and (w >> 21) & 31 == reg:
+                lo = sx16(w & 0xFFFF)
+                continue
+            if dest_reg(w) == reg:
+                break
+        if base is not None:
+            break
+    if base is None:
+        return None
+    n = None
+    for a in range(pc - 4, pc - 4 * 16, -4):
+        w = img.word(a)
+        if w >> 26 == 0x0B:
+            n = w & 0xFFFF
+            break
+    if not n or n > 1024:
+        return None
+    table = (base + off) & 0xFFFFFFFF
+    if not (img.has(table) and img.has(table + 4 * (n - 1))):
+        return None
+    targets = [img.word(table + 4 * k) for k in range(n)]
+    if not all(in_code(ranges, t) for t in targets):
+        return None
+    return targets
+
+
+def find_functions(img, seeds, outside=None, ranges=None):
     """Function entries: the seeds, jal targets (followed recursively) and code pointers
     found in data that start right after a function's end. Calls that leave the image are
     added to `outside` (an overlay's calls into the executable)."""
+    ranges = ranges or code_ranges(img)
     entries = {a for a in seeds if img.has(a)}
     # Code pointers: words in the image that point into it, at an address preceded by
     # `jr ra` + delay slot (and maybe a padding word) and starting with a decodable
-    # instruction, or by padding (two zero words: one is often a delay slot's nop) and
-    # starting with a stack frame (`addiu sp, sp, -n`): data holds many words that point at
-    # other data.
+    # instruction, or starting with a stack frame (`addiu sp, sp, -n`; a function after one
+    # that ends in a call that doesn't return follows no `jr ra`).
     for off in range(0, len(img.data) - 3, 4):
         v = struct.unpack_from('<I', img.data, off)[0]
-        if not img.has(v) or v < img.base + 8:
+        if not in_code(ranges, v) or v < img.base + 12:
             continue
         prev, prev2 = img.word(v - 4), img.word(v - 8)
         first = img.word(v)
-        ret = prev2 == 0x03E00008 or (prev == 0 and v >= img.base + 12 and img.word(v - 12) == 0x03E00008)
+        ret = prev2 == 0x03E00008 or (prev == 0 and img.word(v - 12) == 0x03E00008)
         if (ret and decode(v, first).kind != 'bail') or \
-                (prev == 0 and prev2 == 0 and first >> 16 == 0x27BD and first & 0x8000):
+                (first >> 16 == 0x27BD and first & 0x8000):
             entries.add(v)
-    # Every `jal` in the code area (a linear sweep): whole call trees hang off functions that
-    # are only reached through pointers built at run time. (A wrong guess costs nothing but
-    # size: a function that is split becomes a tail call.)
-    te = text_end(img)
-    for a in range(img.base, te, 4):
-        w = img.word(a)
-        if w >> 26 == 3:
-            t = (a + 4) & 0xF0000000 | (w & 0x3FFFFFF) << 2
-            if img.has(t):
-                if t < te:
+    # Every `jal` in the code (a linear sweep): whole call trees hang off functions that are
+    # only reached through pointers built at run time. And those pointers: `lui` + `addiu` /
+    # `ori` constants that point into the code. (A wrong guess costs nothing but size: a
+    # function that is split becomes a tail call.)
+    for a0, a1 in ranges:
+        for a in range(a0, a1, 4):
+            w = img.word(a)
+            op = w >> 26
+            if op == 3:
+                t = (a + 4) & 0xF0000000 | (w & 0x3FFFFFF) << 2
+                if in_code(ranges, t):
                     entries.add(t)
-            elif outside is not None:
-                outside.add(t)
+                elif not img.has(t) and outside is not None:
+                    outside.add(t)
+            elif op == 0x0F:
+                rt = (w >> 16) & 31
+                for b in range(a + 4, min(a + 36, a1), 4):
+                    x = img.word(b)
+                    if x >> 26 in (0x09, 0x0D) and (x >> 21) & 31 == rt:
+                        t = ((w & 0xFFFF) << 16) + (sx16(x & 0xFFFF) if x >> 26 == 0x09 else x & 0xFFFF)
+                        t &= 0xFFFFFFFF
+                        if in_code(ranges, t) and decode(t, img.word(t)).kind != 'bail':
+                            entries.add(t)
+                        elif not img.has(t) and outside is not None and BASE <= t < OVERLAY_BASE:
+                            outside.add(t)
+                        break
+                    if dest_reg(x) == rt:
+                        break
     # jal targets, by recursive descent.
     todo = sorted(entries)
     done = set()
@@ -299,7 +426,7 @@ def find_functions(img, seeds, outside=None):
         if e in done:
             continue
         done.add(e)
-        _, calls = explore(img, e, entries)
+        _, calls = explore(img, e, entries, ranges)
         for t in calls:
             if img.has(t) and t not in entries:
                 entries.add(t)
@@ -309,18 +436,52 @@ def find_functions(img, seeds, outside=None):
     return sorted(e for e in entries if img.has(e))
 
 
-def emit_function(img, entry, entries, mod):
-    body, _ = explore(img, entry, entries)
+def slots_of(body):
+    return {pc + 4 for pc, ins in body.items() if is_ctl(ins.kind)}
+
+
+def emit_function(img, entry, entries, mod, ranges, pointed=frozenset()):
+    body, _ = explore(img, entry, entries, ranges)
     if not body:
         return None, [], []
     # Block starts: the entry, branch targets, the instruction after a branch / call + delay slot.
     leaders = {entry}
+    slots = slots_of(body)
+    # Addresses in data that point into the body (switch tables the analysis can't read, labels
+    # stored as pointers): block starts, so calls and jumps through them come straight in.
+    leaders.update(a for a in body if a in pointed and a not in slots)
     for pc, ins in body.items():
         if ins.kind in ('br', 'j') and ins.target in body:
             leaders.add(ins.target)
         if is_ctl(ins.kind) and pc + 8 in body:
             leaders.add(pc + 8)
-    slots = {pc + 4 for pc, ins in body.items() if is_ctl(ins.kind)}
+        for t in ins.table or ():
+            if t in body:
+                leaders.add(t)
+        if ins.kind == 'bail':
+            leaders.update(t for t in bail_next(pc, ins.w) if t in body)
+    # After a load / store through a hardware register's address (a `lui` of 0x1000-0x1FFF in
+    # the same straight run): such an access can make the function stop right after it, and
+    # the dispatcher can only come back in at a block start.
+    sl = slots_of(body)
+    hw = set()
+    for pc in sorted(body):
+        if pc - 4 not in body:
+            hw = set()
+        ins = body[pc]
+        w = ins.w
+        if ins.kind == 'mem' and (w >> 21) & 31 in hw and pc + 4 in body and pc not in sl:
+            leaders.add(pc + 4)
+        op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+        if op == 0x0F:
+            if 0x1000 <= (w & 0xFFFF) < 0x2000:
+                hw.add(rt)
+            else:
+                hw.discard(rt)
+        elif op in (0x09, 0x0D) and rs == rt:
+            pass                                  # (addiu / ori: still the same register block)
+        elif dest_reg(w) is not None:
+            hw.discard(dest_reg(w))
     order = sorted(body)
     name = 'rc_%s_%08X' % (mod, entry)
     out = []
@@ -338,7 +499,7 @@ def emit_function(img, entry, entries, mod):
         if addr in body:
             return 'goto L_%08X;' % addr
         if addr in entries:
-            return 'return rc_call(e, 0x%08Xu, 0);' % addr
+            return 'RC_TAIL(0x%08Xu);' % addr
         return '{ c.pc = 0x%08Xu; return RC_BAIL; }' % addr
 
     def bail(pc_expr, d):
@@ -439,7 +600,7 @@ def emit_function(img, entry, entries, mod):
                 if last.kind == 'j' and tgt in body and not (tgt != entry and tgt in entries):
                     w(ind + 'goto L_%08X;' % tgt)
                 elif last.kind == 'j':
-                    w(ind + 'return rc_call(e, 0x%08Xu, 0);' % tgt)   # tail call: returns where the callee does
+                    w(ind + 'RC_TAIL(0x%08Xu);' % tgt)   # tail call: returns where the callee does
                 else:
                     w(ind + 'if (rc_call(e, 0x%08Xu, 0x%08Xu)) return RC_BAIL;' % (tgt, nxt))
                     w(ind + go(nxt))
@@ -450,7 +611,13 @@ def emit_function(img, entry, entries, mod):
                 if last.rs == 31:
                     w(ind + '  c.pc = t_; return RC_RET; }')
                 else:
-                    w(ind + '  return rc_call(e, t_, 0); }')
+                    cases = sorted({t for t in last.table or () if t in body})
+                    if cases:
+                        w(ind + '  switch (t_) {')
+                        for t in cases:
+                            w(ind + '    case 0x%08Xu: goto L_%08X;' % (t, t))
+                        w(ind + '  }')
+                    w(ind + '  RC_TAIL(t_); }')
             elif last.kind == 'jalr':
                 w(ind + '{ const uint32_t t_ = (uint32_t)g[%d].lo; g[%d].lo = 0x%08Xu;%s' % (
                     last.rs, last.rd, nxt, ' g[0].lo = 0; g[0].hi = 0;' if last.rd == 0 else ''))
@@ -505,18 +672,23 @@ def main():
     total = [0, 0, 0]
     # Overlays first: their calls into the executable are entries there too (the executable
     # may reach those functions only through pointers).
-    found, into = {}, set()
+    found, into, ranges = {}, set(), {}
+    for mod, img, seeds, nsh, is_ovl in mods:
+        ranges[mod] = code_ranges(img)
     for mod, img, seeds, nsh, is_ovl in mods[1:]:
-        found[mod] = find_functions(img, seeds, into)
+        found[mod] = find_functions(img, seeds, into, ranges[mod])
         into.update(x for x in seeds if not img.has(x))   # (command-table handlers in the executable)
-    found['elf'] = find_functions(mods[0][1], mods[0][2] + sorted(into))
+    found['elf'] = find_functions(mods[0][1], mods[0][2] + sorted(t for t in into if in_code(ranges['elf'], t)), None, ranges['elf'])
     for mi, (mod, img, seeds, nsh, is_ovl) in enumerate(mods):
         entries = found[mod]
         entry_set = set(entries)
+        rg = ranges[mod]
+        pointed = {v for k, v in enumerate(struct.unpack('<%dI' % (len(img.data) // 4), img.data[:len(img.data) // 4 * 4]))
+                   if in_code(rg, v) and not in_code(rg, img.base + 4 * k)}
         shards = [[] for _ in range(nsh)]
         fns = []          # (entry, spans, leaders, shard)
         for entry in entries:
-            code, spans, leaders = emit_function(img, entry, entry_set, mod)
+            code, spans, leaders = emit_function(img, entry, entry_set, mod, ranges[mod], pointed)
             if code is None:
                 continue
             sh = len(fns) % nsh

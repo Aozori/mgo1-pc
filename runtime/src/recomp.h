@@ -56,8 +56,17 @@ extern uint64_t rc_target;   // run while e.steps < rc_target (the interpreter's
 extern uint64_t rc_ep;       // Devices::irq_epoch when entered: a change means stop
 bool rc_usable(Emu& e, RcFn& f);                            // the code in RAM is still what f was made from
 int rc_call(Emu& e, uint32_t target, uint32_t ret);         // call target (a function entry), expecting a return to ret
+int rc_tail(Emu& e, uint32_t target);                       // go on at target, returning what it returns
 int rc_interp(Emu& e, uint32_t pc, uint32_t w);             // one instruction through the interpreter; nonzero: stop
 bool rc_hooked(Emu& e, uint32_t pc);                        // an HLE hook there (the interpreter runs it)
+
+// A tail call (`j` to another function, falling into one, `jr` to an address in a register):
+// a jump, so a loop through several functions doesn't grow the C stack.
+#if defined(__clang__)
+#define RC_TAIL(t) [[clang::musttail]] return rc_tail(e, t)
+#else
+#define RC_TAIL(t) return rc_tail(e, t)
+#endif
 
 inline int64_t rc_sx32(uint32_t v) { return (int64_t)(int32_t)v; }
 inline int64_t rc_sx16(uint32_t v) { return (int64_t)(int16_t)(uint16_t)v; }
