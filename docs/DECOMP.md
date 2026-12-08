@@ -11,7 +11,7 @@ the starting point); no game data goes in them, and they are committed like any 
 Functions live in `runtime/src/decomp/`, a file per subsystem as one becomes clear
 (`mem.cpp`: the block allocator and the top heap; `stage.cpp`: the stage loader;
 `cache.cpp`: the resource cache; `tex.cpp`: the texture registry; `pack.cpp`: resource packs;
-`exe.cpp`: the rest of the executable's, by address). Each
+`gcl.cpp`: the script interpreter; `exe.cpp`: the rest of the executable's, by address). Each
 is registered at its entry address with `DECOMP(address, name, returns)` (`decomp.h`):
 
 ```cpp
@@ -70,9 +70,12 @@ of its own and is checked through its callers.
 ## Calling the game's other functions
 
 ```cpp
-// 0x00124D20 with the current entry (0x00124F00).
-DECOMP(0x00124F38, FUN_00124F38, RET_V0V1) {
-    ctx.tail(0x00124D20, {ctx.call(0x00124F00)});
+// Clears a 40-byte structure and sets it up (exe.cpp; abridged).
+DECOMP(0x00146868, FUN_00146868, RET_V0) {
+    const uint32_t p = ctx.arg(0);
+    ctx.call(0x001EE358, {p, 0, 0x28});   // memset; v0 (p) stays as the result
+    ctx.w16(p + 0x12, (uint16_t)-9999);
+    ...
 }
 ```
 
@@ -234,13 +237,28 @@ a temporary counter in each branch shows which ones a run reaches.)
   (then lays the textures out again), `Pack_Unload_maybe` takes them out of the texture
   registry and the cache; packs are a resource kind of their own (0x60, `Pack_Handler_maybe`,
   `Pack_Init_maybe`) that lists other packs.
-- **Others** (`exe.cpp`): `Stage_NameHash` (0x00123150, 826 callers), `FUN_00124F00`,
-  `FUN_00124F38` / `FUN_00124F58` (`FUN_00124F58` isn't called in the test runs: not checked),
-  `GifAd_Push_maybe` (0x00140480, GS A+D pairs into a list in the scratchpad), `FUN_00146868`,
+- **The script interpreter** (`gcl.cpp`, 0x00124750-0x00126938): the game's scripts
+  (resource kind 2, `Gcl_LoadHandler_maybe`) are bytecode with numbered procedures, a main
+  block and a string table, decrypted on load (`Gcl_Decrypt_maybe`: a linear congruential
+  generator, `Gcl_Rand_maybe`). The code is commands (a 24-bit id looked up in tables of
+  {id, function} the game registers: `Gcl_AddCommands_maybe`, `Gcl_FindCommand_maybe`,
+  `Gcl_RunCommand_maybe`), expressions (operands and operators on a small stack,
+  `Gcl_Eval_maybe` and `Gcl_Op_maybe`, exact to the 64-bit registers) and procedure calls
+  (`Gcl_ProcAddr_maybe`, `Gcl_RunProc_maybe`, a stack of frames for their parameters and
+  locals). Commands read their arguments through a cursor (`Gcl_GetNextInt_maybe` and
+  friends, `Gcl_GetOption_maybe` for the options: a letter, then values); variables live in
+  three areas, two with a saved copy (`Gcl_ReadVar_maybe`, `Gcl_WriteVar_maybe`,
+  `Gcl_SaveVars_maybe`...). The built-in commands are done too: if, switch, return, eval,
+  print and call. 90 entries, the hidden ones (reached only by a jump) included; outputs the
+  original passes by stack address stay in the game's stack at its offsets, since some
+  callers read them when nothing was written. Not yet: 0x001262B8 (VU0 conversions) and
+  0x00126938 (VIF1 DMA).
+- **Others** (`exe.cpp`): `Stage_NameHash` (0x00123150, 826 callers), `GifAd_Push_maybe` (0x00140480, GS A+D pairs into a list in the scratchpad), `FUN_00146868`,
   `Pool_Count64_maybe`, `FlagBits_Test_maybe` (0x00179560) and newlib's `__sprint_maybe`.
 - Checked with `MGO_DECOMP_CHECK=100` on the 7 test states (300 VBlanks each) and a cold boot
-  (1,500 VBlanks): about 12,800 compared calls (about 1,000 of them run again past the
-  budget), **none differ** and none inconclusive; the savestates and the boot's RAM and memory card are
+  (1,500 VBlanks): about 13,200 compared calls (about 1,100 of them run again past the
+  budget), **none differ**; 7 are inconclusive, all script commands the check couldn't finish
+  comparing (through syscalls) and the main blocks that ran them. The savestates and the boot's RAM and memory card are
   byte-identical to a build without the recompiler. On the boot every allocator call was
   checked as well (`MGO_DECOMP_ONLY`): 2,425 allocations (11 of them aligned, the stage
   loader's 64- and 128-byte alignment), 1,366 deferred-free flushes, the three pools' setup,
@@ -270,6 +288,15 @@ a temporary counter in each branch shows which ones a run reaches.)
   lookups the boot doesn't make (`Tex_FindImageAny_maybe`, `Tex_Index_maybe`). Not called in
   either: `Tex_Remove_maybe`, `Tex_Relayout_maybe`, `Tex_Uploads_maybe` and the packs but
   `Pack_Init_maybe` (stage overlays load and unload them).
+- The scripts, on the boot with every call checked: the 3 scripts loaded and decrypted
+  (about 200,000 random numbers, 100,000 of them checked), 96 lengths, 37 decodes, 69
+  expressions, 89 integer arguments, 21 variable writes; RAM and memory card identical. On
+  their own, without their callers: 452 decodes, 143 values, 103 + 93 raw variable reads and
+  writes, 88 + 74 variable reads and writes, 35 command lookups, 7 procedure lookups, 6
+  procedure runs, 17 frames, 5 if branches, 3 decrypts. None differ. The test states add 97
+  calls from the stages' scripts. Not called, among others: the vector arguments, the saved-variable
+  functions and `Gcl_RestoreScript_maybe`; return, eval and call aren't used by the boot's
+  scripts.
 - The check was tested by breaking functions on purpose: a wrong hash (`v0` differs on every
   call), a wrong bit in a stored register number (the byte in the scratchpad differs) and a
   wrong flag bit in `Mem_Free` (the block header's byte differs) were all caught, and so was
@@ -277,13 +304,15 @@ a temporary counter in each branch shows which ones a run reaches.)
   the rerun past the budget), and a wrong flag stored by `Stage_InitWorker` (all 3
   `Stage_BeginLoad` calls, compared up to the I/O thread's start), and region 1 entries
   cached with bit 31 set by `Cache_Load_maybe` (all 152 such calls of a boot), and an
-  end-of-packet bit `Tex_BuildUploads_maybe` didn't clear (all 257 calls). A bug the
-  runs never trigger isn't (`arg` instead of `arg64` for a value whose upper half is always
-  zero here).
+  end-of-packet bit `Tex_BuildUploads_maybe` didn't clear (all 257 calls), and a small number
+  1 that `Gcl_Decode_maybe` decoded as 2 (24 of 452 calls, the value in the caller's stack).
+  A bug the runs never trigger isn't: `arg` instead of `arg64` for a value whose upper half is
+  always zero here, or the same decode bug for the number 4, which the boot's scripts don't
+  contain.
 - `--decomp` runs the game with all of them replaced (600 VBlanks on three states and a cold
   boot: thousands of allocations and frees through the C++ allocator; the boot loads its
   stages through the C++ loader, its resources into the C++ cache and its textures into the
-  C++ registry with C++-built GS uploads, and reaches the
+  C++ registry with C++-built GS uploads, runs its scripts in the C++ interpreter, and reaches the
   online mode's menus with the memory card byte-identical). The recompiler doesn't
   call into hooked functions, so their callers run in the JIT then: slower, not a way to play
   yet.
@@ -291,8 +320,9 @@ a temporary counter in each branch shows which ones a run reaches.)
 ## Next
 
 - Whole subsystems, bottom up: the other resource handlers the cache calls (14 kinds,
-  registered at boot: 0x00143E98 registers five, 0x00162840 three; textures and packs are
-  done), the rest of the texture code (0x00128020, 0x00128A98) and the graphics functions
+  registered at boot: 0x00143E98 registers five, 0x00162840 three; textures, packs and scripts
+  are done), the script commands the game registers with the interpreter, the rest of the
+  texture code (0x00128020, 0x00128A98) and the graphics functions
   that use the registry, and the other subsystems the boot runs through.
 - Functions that block (a thread waiting on a semaphore): as C++ they'd need a thread of
   their own on the host (a fiber per game thread), so the I/O thread and `Archive_LoadToc`

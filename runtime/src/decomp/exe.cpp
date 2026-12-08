@@ -9,28 +9,6 @@ DECOMP(0x00123150, Stage_NameHash, RET_V0) {
     ctx.ret(h ? h : 1);
 }
 
-// The current entry at the pointer in 0x002CF5B0, unless there is none, it's empty (first byte
-// 0) or its first byte is 0x5_.
-DECOMP(0x00124F00, FUN_00124F00, RET_V0) {
-    const uint32_t p = ctx.u32(0x002CF5B0);
-    if (!p) return ctx.ret(0);
-    const uint8_t b = ctx.u8(p);
-    ctx.ret(b == 0 || (b & 0xF0) == 0x50 ? 0 : p);
-}
-
-// 0x00124D20 with that entry.
-DECOMP(0x00124F38, FUN_00124F38, RET_V0V1) {
-    ctx.tail(0x00124D20, {ctx.call(0x00124F00)});
-}
-
-// 0x00124D50 with that entry and the argument. (Not checked yet: no test run calls it.)
-DECOMP(0x00124F58, FUN_00124F58, RET_V0V1) {
-    const uint64_t a = ctx.arg64(0);
-    ctx.set_arg(0, ctx.call(0x00124F00));
-    ctx.set_arg64(1, a);
-    ctx.tail(0x00124D50);
-}
-
 // GifAd_Push(reg, data): appends a 16-byte (data, register) pair to the list whose base is in
 // 0x00288A10 (count in 0x00288A08, entries from +0x20): a GS A+D packet. The registers seen
 // are GS registers (FRAME_2, SCISSOR_2, XYOFFSET_2, TEX0_2, TEX1_2...); the list is in the

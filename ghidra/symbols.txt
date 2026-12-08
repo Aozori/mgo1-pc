@@ -597,3 +597,108 @@
 00150AD0 Pool_Count64_maybe f
 00179560 FlagBits_Test_maybe f
 001EFDA8 __sprint_maybe f
+
+# --- script interpreter (runtime/src/decomp/gcl.cpp, docs/DECOMP.md)
+00124750 Gcl_SkipLen_maybe f               # (p, &len) -> what follows: a block length, the low nibble or the 1-3 bytes after it
+001247E0 Gcl_CmdLen_maybe f
+00124820 Gcl_Decode_maybe f                # (p, &type, &value) -> next: one value of the bytecode (number, string, variable, expression...)
+00124AE8 Gcl_ResetFrames_maybe f
+00124B00 Gcl_PushFrame_maybe f
+00124B38 Gcl_PopFrame_maybe f
+00124B50 Gcl_Param_maybe f
+00124B80 Gcl_Local_maybe f
+00124B98 Gcl_SetLocal_maybe f
+00124BB0 Gcl_ResetArgStack_maybe f
+00124BC8 Gcl_PushArgs_maybe f
+00124BE8 Gcl_PopArgs_maybe f
+00124C00 Gcl_SetCursor_maybe f
+00124C10 Gcl_GetOption_maybe f             # (letter) -> the option values or 0; the cursor moves there
+00124CA0 Gcl_NextOption_maybe f
+00124D20 Gcl_ReadValue_maybe f
+00124D50 Gcl_ReadVec3_maybe f
+00124DB0 Gcl_ReadVec3s_maybe f
+00124E10 Gcl_ReadString_maybe f
+00124E50 Gcl_ReadString2_maybe f
+00124E68 Gcl_ReadS16_maybe f
+00124E90 Gcl_GetNextVarDesc_maybe f
+00124EC8 Gcl_SkipArgs_maybe f
+00124F00 Gcl_GetArgs_maybe f               # the argument cursor
+00124F38 Gcl_GetNextInt_maybe f            # Gcl_ReadValue at the cursor
+00124F58 Gcl_GetNextVec3_maybe f
+00124F88 Gcl_GetNextVec3s_maybe f
+00124FB8 Gcl_GetNextString_maybe f
+00124FD8 Gcl_GetNextString2_maybe f
+00124FF8 Gcl_GetNextS16_maybe f
+00125018 Gcl_GetOptionInt_maybe f
+00125070 Gcl_ResetStacks_maybe f
+00125090 Gcl_ResetCommands_maybe f
+001250A0 Gcl_AddCommands_maybe f
+001250B8 Gcl_RemoveCommands_maybe f
+00125108 Gcl_FindCommand_maybe f           # (24-bit id) -> {id, function} entry, in the registered tables
+00125158 Gcl_RunCommand_maybe f            # (p): runs the command at p with the cursor on its arguments; g_CurrentActorFunc around the call
+00125200 Gcl_SetProcSel_maybe f
+00125210 Gcl_CountWords_maybe f
+00125250 Gcl_ProcAddr_maybe f              # (id, &type) -> procedure's code (g_GclProcSel picks the variant)
+001252D0 Gcl_CallProc_maybe f
+00125318 Gcl_CallInline_maybe f
+001253A8 Gcl_Search_maybe f
+00125408 Gcl_String_maybe f
+00125460 Gcl_SetSeed_maybe f
+00125470 Gcl_Rand_maybe f                  # x = x * 0x7D2B89DD + 0xCF9; returns x >> 15
+001254A8 Gcl_Decrypt_maybe f               # (key, p, n): bytes XORed with Gcl_Rand
+00125500 Gcl_Load_maybe f                  # (script): procedure table, header; strings decrypted with its key
+001256E8 Gcl_StringsEnd_maybe f
+001256F8 Gcl_SaveScript_maybe f
+00125750 Gcl_RestoreScript_maybe f
+001257A8 Gcl_Exec_maybe f
+001257F8 Gcl_RunWith_maybe f
+00125838 Gcl_RunProc_maybe f
+00125888 Gcl_RunMain_maybe f               # the script's main block
+001258C0 Gcl_RunBlock_maybe f              # runs a block of commands, expressions and calls
+001259E0 Gcl_ClearVars_maybe f
+00125A18 Gcl_ResetVars_maybe f
+00125A58 Gcl_SaveVars_maybe f
+00125A98 Gcl_RestoreVars_maybe f
+00125AD8 Gcl_SaveVarBytes_maybe f
+00125B10 Gcl_SavedVarAddr_maybe f
+00125B30 Gcl_ClearLocalVars_maybe f
+00125B58 Gcl_ReadRaw_maybe f
+00125C50 Gcl_ReadVar_maybe f               # (desc) -> value of a variable (3 areas)
+00125D50 Gcl_WriteRaw_maybe f
+00125E28 Gcl_WriteVar_maybe f              # (desc, value)
+00125F20 Gcl_ReadVarDesc_maybe f
+00125FB8 Gcl_WriteByDesc_maybe f
+00126060 Gcl_ReadByDesc_maybe f
+00126110 Gcl_SaveVar_maybe f
+001261C8 Gcl_ReadSavedVar_maybe f
+00126268 Gcl_SavedVars_maybe f
+00126278 Gcl_SavedVars2_maybe f
+00126288 Gcl_GetNextVec3b_maybe f
+001262A0 Gcl_GetNextVec3sb_maybe f
+001262F0 Gcl_LoadHandler_maybe f           # cache handler, kind 2: loads the script g_GclScriptId names
+00126330 Gcl_SetScriptId_maybe f
+00126340 Gcl_Init_maybe f                  # stacks, variables, the built-in commands, Gcl_LoadHandler
+00126390 Gcl_ClearLocalVars2_maybe f
+001263A8 Gcl_Op_maybe f                    # (op, a, b): unary/binary operators 1-21, 23
+001264C0 Gcl_Eval_maybe f                  # (p) -> value: operands then operators on a stack of 8-byte pairs; op 0x16 assigns
+00126600 Gcl_IfBranch_maybe f
+00126690 Gcl_CmdIf_maybe f                 # built-in: if / elseif ('i') / else ('e')
+001266C8 Gcl_CmdSwitch_maybe f             # built-in: switch, cases ('c'), default ('d')
+00126778 Gcl_CmdReturn_maybe f
+001267A8 Gcl_CmdEval_maybe f
+001267F0 Gcl_CmdPrint_maybe f
+00126890 Gcl_CmdCall_maybe f
+00126918 Gcl_AddBuiltins_maybe f
+002873B0 g_GclProcs_maybe l                # the loaded script: procedure table; +4 count, +8 code, +0xC main block
+002873C0 g_GclHeader_maybe l               # +4 string offsets, +8 strings, +0xC their end
+002873D0 g_GclCommands_maybe l             # the registered tables of commands
+002873D8 g_GclLocalVars_maybe l            # 0x400 bytes
+002877D8 g_GclScriptId_maybe l             # the script the handler loads
+0023A670 g_GclSeed_maybe l                 # Gcl_Rand's state
+0023A678 g_GclVars_maybe l                 # +4 saved copy; +8 second area, +0xC its saved copy
+0023A6B8 g_GclBuiltins_maybe l             # the built-in command table
+002CF5B0 g_GclArgs_maybe l                 # the argument cursor
+002CF5B4 g_GclResult_maybe l               # the last result
+002CF5B8 g_GclProcSel_maybe l              # which variant of a procedure
+002CF5BC g_GclArgSp_maybe l                # stack of argument ends (base 0x002CF5C0)
+002CF620 g_GclFrameSp_maybe l              # stack of procedure frames (base 0x002CF624)
