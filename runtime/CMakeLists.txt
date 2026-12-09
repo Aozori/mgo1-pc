@@ -42,6 +42,7 @@ add_executable(mgo1-run
   src/decomp/decomp.cpp
   src/decomp/exe.cpp
   src/decomp/gcl.cpp
+  src/decomp/res.cpp
   src/decomp/mem.cpp
   src/decomp/pack.cpp
   src/decomp/stage.cpp

@@ -702,3 +702,41 @@
 002CF5B8 g_GclProcSel_maybe l              # which variant of a procedure
 002CF5BC g_GclArgSp_maybe l                # stack of argument ends (base 0x002CF5C0)
 002CF620 g_GclFrameSp_maybe l              # stack of procedure frames (base 0x002CF624)
+
+# --- other resource kinds' load handlers (runtime/src/decomp/res.cpp, docs/DECOMP.md)
+00138890 Model_RemapUvs_maybe f            # a mesh group's texture coordinates into their images' place (c*scale + offset*4096)
+00138A90 Model_RemapUvs2_maybe f           # the same for the second vertex layout (stride 0x30)
+00138C98 Model_MdcUvs_maybe f              # an MDC model's groups: RemapUvs or RemapUvs2 by kind
+00138D40 Model_RemapUvsB_maybe f           # RemapUvs with the other scale constant
+00138F40 Model_MdbUvs_maybe f              # an MDB model's groups
+00147AB8 Res6_Relocate_maybe f             # kind 6: offsets to addresses, flag 0x8000 sets 0x4000
+00147C20 Model_RelocateMdc_maybe f
+00147D38 Model_RelocateMdb_maybe f
+00147DE0 Cvd_Relocate_maybe f
+00147EE8 Model_LoadHandler_maybe f         # kind 0xD: "MDC ", "MDCl", "MDB "
+00147FD8 Cvd_LoadHandler_maybe f           # kind 0x10: "CVD "
+00148018 Res6_LoadHandler_maybe f          # kind 6
+00157F50 ResC_Reset_maybe f
+00157F90 ResC_LoadHandler_maybe f          # kind 0xC: adds to the list of what was loaded
+00157FD0 ResC_Init_maybe f
+00158000 ResC_Reset2_maybe f
+00162678 Mtar_LoadHandler_maybe f          # kind 8: "Mtar"
+00162748 Res9_LoadHandler_maybe f          # kind 9
+00162790 ResA_LoadHandler_maybe f          # kind 0xA (in no MGO stage)
+00162840 Res89A_Init_maybe f               # registers kinds 8, 9 and 0xA
+00162D30 ResF_Relocate_maybe f             # kind 0xF: groups of tables, then lists flagged by what they reference
+00163168 ResF_LoadHandler_maybe f          # kind 0xF
+00163338 ResF_Free_maybe f                 # frees kind 0xF's four blocks
+001633D0 ResF_Init_maybe f
+0016CA20 Res12_Relocate_maybe f            # kind 0x12 (in no MGO stage)
+0016CA98 Res12_LoadHandler_maybe f
+0016CB38 Res12_Reset_maybe f
+0016CB48 Res12_Init_maybe f
+0023BDB8 g_ResCCount_maybe l               # kind 0xC: entries in the list
+0023BF48 g_ResFState_maybe l               # kind 0xF: state (then its four blocks)
+0023BF4C g_ResFBlock1_maybe l
+0023BF50 g_ResFBlock2_maybe l
+0023BF64 g_Res12State_maybe l              # kind 0x12: state
+002891E0 g_ResCList_maybe l                # kind 0xC: the list, {data, 24-bit id} each
+002D5810 g_ResFBlock4_maybe l
+002D5818 g_ResFBlock3_maybe l

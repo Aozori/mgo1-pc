@@ -187,8 +187,12 @@ uint32_t check_calls() {
     return chk().every_first;
 }
 
+bool g_feed_pending = false;   // MGO_DECOMP_FEED: run at the next entry (decomp_feed)
+void run_feed(Emu& e);
+
 bool check_begin(Emu& e, Decomp& d) {
     Check& k = chk();
+    if (g_feed_pending && !k.active) run_feed(e);
     d.calls++;
     if (k.active || !k.every_first || d.skip) return false;   // (calls inside another check don't use up the first N)
     if (d.checked + d.inconclusive >= k.every_first && d.calls % 1000) return false;
@@ -491,6 +495,73 @@ void decomp_install(Hle& h) {
     }
     std::printf("decomp: %u functions run as decompiled code\n", n);
 }
+
+// MGO_DECOMP_FEED=FN:ID:FILE[;FN:ID:FILE...] (hex FN and ID; check mode, after --load-state):
+// for resources the runs never load (a match stage's, say), each file is copied into RAM at
+// 0x01800000 and FN called with (that address, ID), as the cache calls a resource kind's load
+// handler, so a check compares the decompiled handler with the original on it. RAM, the
+// scratchpad, the registers and the instruction count go back after each: the run goes on as
+// if nothing had happened. The files are the user's (extracted from their disc), not the
+// repository's. The calls are made at the first entry of a decompiled function after the
+// state is loaded (check_begin), so that a thread is running: in a saved state every thread
+// may be waiting, and a call with the devices stopped would idle forever.
+void decomp_feed(Emu&) {
+    const char* spec = std::getenv("MGO_DECOMP_FEED");
+    if (!spec || !*spec) return;
+    if (!decomp::check_calls()) {
+        std::printf("decomp feed: needs MGO_DECOMP_CHECK\n");
+        return;
+    }
+    decomp::g_feed_pending = true;
+}
+
+namespace decomp {
+void run_feed(Emu& e) {
+    g_feed_pending = false;
+    const char* spec = std::getenv("MGO_DECOMP_FEED");
+    constexpr uint32_t AT = 0x01800000;
+    std::string s = spec;
+    for (size_t pos = 0; pos <= s.size();) {
+        size_t end = s.find(';', pos);
+        if (end == std::string::npos) end = s.size();
+        const std::string item = s.substr(pos, end - pos);
+        pos = end + 1;
+        const size_t c1 = item.find(':'), c2 = c1 == std::string::npos ? c1 : item.find(':', c1 + 1);
+        if (c2 == std::string::npos) continue;
+        const uint32_t fn = (uint32_t)std::strtoul(item.substr(0, c1).c_str(), nullptr, 16);
+        const uint32_t id = (uint32_t)std::strtoul(item.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 16);
+        const std::string path = item.substr(c2 + 1);
+        std::vector<uint8_t> data;
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            uint8_t buf[65536];
+            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
+            std::fclose(f);
+        }
+        if (data.empty() || AT + data.size() > RAM_SIZE) {
+            std::printf("decomp feed: can't use %s\n", path.c_str());
+            continue;
+        }
+        const std::vector<uint8_t> ram(e.mem.ram.begin(), e.mem.ram.end()), spr(e.mem.spr, e.mem.spr + SPR_SIZE);
+        const Cpu cpu = e.cpu;
+        const uint64_t steps = e.steps;
+        decomp::restore(e.mem.ram.data() + AT, data.data(), data.size());
+        // Through `j fn; nop` just below: ee_run interprets the first instruction it's given,
+        // and the check hooks the recompiled function's entry, reached by the jump.
+        const uint32_t stub[2] = {0x08000000u | (fn >> 2 & 0x03FFFFFFu), 0};
+        decomp::restore(e.mem.ram.data() + AT - 16, reinterpret_cast<const uint8_t*>(stub), sizeof stub);
+        e.cpu.set32s(4, AT);
+        e.cpu.set32s(5, id);
+        const bool ok = ee_call(e, AT - 16, UINT64_MAX, false);
+        std::printf("decomp feed: 0x%08X(%08X, %s): %s, v0 %08X\n", fn, id, path.c_str(), ok ? "returned" : "didn't return",
+                    (uint32_t)e.cpu.gpr[2].lo);
+        decomp::restore(e.mem.ram.data(), ram.data(), RAM_SIZE);
+        std::memcpy(e.mem.spr, spr.data(), SPR_SIZE);
+        e.cpu = cpu;
+        e.steps = steps;
+    }
+    std::fflush(stdout);
+}
+}  // namespace decomp
 
 void decomp_report() {
     uint32_t n = 0;

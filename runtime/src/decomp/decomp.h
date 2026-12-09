@@ -180,3 +180,5 @@ bool syscall_hook(Emu& e);            // Kernel::syscall: true when it was repla
 struct Hle;
 void decomp_install(Hle& h);   // --decomp: every registered function runs instead of the original
 void decomp_report();          // counters at the end of a run (check mode)
+struct Emu;
+void decomp_feed(Emu& e);      // MGO_DECOMP_FEED (check mode, after --load-state): see decomp.cpp

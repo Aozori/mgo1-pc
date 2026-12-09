@@ -421,6 +421,7 @@ int main(int argc, char** argv) {
         if (!load_state(emu, load_state_path, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         std::printf("state loaded: %s (VBlank %llu, %llu instructions)\n", load_state_path.c_str(), (unsigned long long)dev.vblanks,
                     (unsigned long long)emu.steps);
+        decomp_feed(emu);
     }
     auto print_peeks = [&] {
         for (auto& [addr, cnt] : peeks) {

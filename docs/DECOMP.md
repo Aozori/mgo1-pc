@@ -11,7 +11,7 @@ the starting point); no game data goes in them, and they are committed like any 
 Functions live in `runtime/src/decomp/`, a file per subsystem as one becomes clear
 (`mem.cpp`: the block allocator and the top heap; `stage.cpp`: the stage loader;
 `cache.cpp`: the resource cache; `tex.cpp`: the texture registry; `pack.cpp`: resource packs;
-`gcl.cpp`: the script interpreter; `exe.cpp`: the rest of the executable's, by address). Each
+`gcl.cpp`: the script interpreter; `res.cpp`: the other resource kinds' load handlers; `exe.cpp`: the rest of the executable's, by address). Each
 is registered at its entry address with `DECOMP(address, name, returns)` (`decomp.h`):
 
 ```cpp
@@ -173,6 +173,17 @@ functions, so `MGO_DECOMP_CHECK=100000 MGO_DECOMP_ONLY=Mem_Alloc_maybe` checks e
 allocation of a run. (A decompiled function's code paths a run never takes aren't checked:
 a temporary counter in each branch shows which ones a run reaches.)
 
+Code the test runs never reach (a match stage's resources: the boot loads only the menus')
+can be given input: `MGO_DECOMP_FEED=FN:ID:FILE;...` (hex; check mode, with `--load-state`)
+copies each file into RAM at 0x01800000 and calls FN with (that address, ID), the way the
+cache calls a resource kind's load handler, at the first decompiled function's entry after
+the state is loaded (when a thread is running). It goes through a two-instruction stub
+(`j FN; nop`), so the call reaches the recompiled function's entry where the check hooks in.
+RAM, the scratchpad, the registers and the instruction count are put back after each call,
+and the run goes on as if nothing had happened. The files are the user's: extracted from
+their disc (a stage's files are `{id, offset}` entries of its header, `tools/stage_extract.py`
+decodes the sections), kept outside the repository.
+
 ## Status (December 2026)
 
 - **The block allocator, whole** (`mem.cpp`, 0x00121158-0x001217A0): pools of blocks with
@@ -253,10 +264,20 @@ a temporary counter in each branch shows which ones a run reaches.)
   original passes by stack address stay in the game's stack at its offsets, since some
   callers read them when nothing was written. Not yet: 0x001262B8 (VU0 conversions) and
   0x00126938 (VIF1 DMA).
+- **The other resource kinds' load handlers** (`res.cpp`): resources come off the disc with
+  offsets from their own start, and each kind's handler turns them into addresses. Models
+  (kind 0xD, "MDC " / "MDCl" and "MDB ": `Model_LoadHandler_maybe`, `Model_RelocateMdc_maybe`,
+  `Model_RelocateMdb_maybe`), which also remap their meshes' texture coordinates into their
+  images' place (`Model_RemapUvs_maybe` and two variants: each coordinate `c * scale +
+  offset * 4096`, truncated, with the EE FPU's arithmetic: MULA then MADD, each rounded
+  toward zero on its own, operands with an all-ones exponent read as the largest float, the
+  saturating CVT.W.S), "Mtar" (kind 8), kinds 9 and 0xA, "CVD " (0x10), kind 6, a list of
+  what was loaded (kind 0xC), kind 0xF (groups of tables, then lists flagged by what their
+  items reference) and kind 0x12; their setup and reset functions. 28 entries.
 - **Others** (`exe.cpp`): `Stage_NameHash` (0x00123150, 826 callers), `GifAd_Push_maybe` (0x00140480, GS A+D pairs into a list in the scratchpad), `FUN_00146868`,
   `Pool_Count64_maybe`, `FlagBits_Test_maybe` (0x00179560) and newlib's `__sprint_maybe`.
 - Checked with `MGO_DECOMP_CHECK=100` on the 7 test states (300 VBlanks each) and a cold boot
-  (1,500 VBlanks): about 13,200 compared calls (about 1,100 of them run again past the
+  (1,500 VBlanks): about 13,500 compared calls (about 1,300 of them run again past the
   budget), **none differ**; 7 are inconclusive, all script commands the check couldn't finish
   comparing (through syscalls) and the main blocks that ran them. The savestates and the boot's RAM and memory card are
   byte-identical to a build without the recompiler. On the boot every allocator call was
@@ -297,6 +318,14 @@ a temporary counter in each branch shows which ones a run reaches.)
   calls from the stages' scripts. Not called, among others: the vector arguments, the saved-variable
   functions and `Gcl_RestoreScript_maybe`; return, eval and call aren't used by the boot's
   scripts.
+- The load handlers, on the boot with every call checked: 241 models (each with its
+  relocation and texture coordinates; on their own, 170 + 30 + 1 remaps), 19 Mtar, 19 kind
+  9, 2 CVD, the setup and reset functions. RAM and memory card identical. The boot loads only
+  the menus' resources, so a match stage's were fed to the handlers (`MGO_DECOMP_FEED`, from
+  three match stages): 8 kind 6, 3 kind 0xC and 3 kind 0xF loads (and their relocations on
+  their own), 47 more models (118 remaps), 4 Mtar, 4 kind 9, 2 CVD. None differ. No MGO
+  stage has resources of kinds 0xA or 0x12, nor kind 0xF lists (the flagging pass): those
+  are written from the disassembly, not checked.
 - The check was tested by breaking functions on purpose: a wrong hash (`v0` differs on every
   call), a wrong bit in a stored register number (the byte in the scratchpad differs) and a
   wrong flag bit in `Mem_Free` (the block header's byte differs) were all caught, and so was
@@ -305,25 +334,29 @@ a temporary counter in each branch shows which ones a run reaches.)
   `Stage_BeginLoad` calls, compared up to the I/O thread's start), and region 1 entries
   cached with bit 31 set by `Cache_Load_maybe` (all 152 such calls of a boot), and an
   end-of-packet bit `Tex_BuildUploads_maybe` didn't clear (all 257 calls), and a small number
-  1 that `Gcl_Decode_maybe` decoded as 2 (24 of 452 calls, the value in the caller's stack).
-  A bug the runs never trigger isn't: `arg` instead of `arg64` for a value whose upper half is
-  always zero here, or the same decode bug for the number 4, which the boot's scripts don't
-  contain.
+  1 that `Gcl_Decode_maybe` decoded as 2 (24 of 452 calls, the value in the caller's stack),
+  and texture coordinates rounded to nearest instead of truncated (5 of 23 remaps: a
+  coordinate 1 off). A bug the runs never trigger isn't: `arg` instead of `arg64` for a
+  value whose upper half is always zero here, the same decode bug for the number 4, which
+  the boot's scripts don't contain, or the coordinates' MADD done in double precision (the
+  games' coordinates and scales are exact in single precision: the rounding of each step
+  never shows).
 - `--decomp` runs the game with all of them replaced (600 VBlanks on three states and a cold
   boot: thousands of allocations and frees through the C++ allocator; the boot loads its
   stages through the C++ loader, its resources into the C++ cache and its textures into the
-  C++ registry with C++-built GS uploads, runs its scripts in the C++ interpreter, and reaches the
+  C++ registry with C++-built GS uploads, runs its scripts in the C++ interpreter, relocates
+  its models (240) and other resources in C++, and reaches the
   online mode's menus with the memory card byte-identical). The recompiler doesn't
   call into hooked functions, so their callers run in the JIT then: slower, not a way to play
   yet.
 
 ## Next
 
-- Whole subsystems, bottom up: the other resource handlers the cache calls (14 kinds,
-  registered at boot: 0x00143E98 registers five, 0x00162840 three; textures, packs and scripts
-  are done), the script commands the game registers with the interpreter, the rest of the
-  texture code (0x00128020, 0x00128A98) and the graphics functions
-  that use the registry, and the other subsystems the boot runs through.
+- Whole subsystems, bottom up: the script commands the game registers with the interpreter,
+  the rest of the texture code (0x00128020, 0x00128A98) and the graphics functions that use
+  the registry and the models, and the other subsystems the boot runs through. (The
+  executable's resource handlers are all done; the stage overlays register their own for
+  kinds 0x11, 0x5F, 0x68, 0x69, 0x6C and 0x6E.)
 - Functions that block (a thread waiting on a semaphore): as C++ they'd need a thread of
   their own on the host (a fiber per game thread), so the I/O thread and `Archive_LoadToc`
   can run decompiled.
