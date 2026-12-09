@@ -11,7 +11,7 @@ the starting point); no game data goes in them, and they are committed like any 
 Functions live in `runtime/src/decomp/`, a file per subsystem as one becomes clear
 (`mem.cpp`: the block allocator and the top heap; `stage.cpp`: the stage loader;
 `cache.cpp`: the resource cache; `tex.cpp`: the texture registry; `pack.cpp`: resource packs;
-`gcl.cpp`: the script interpreter; `res.cpp`: the other resource kinds' load handlers; `exe.cpp`: the rest of the executable's, by address). Each
+`gcl.cpp`: the script interpreter; `cmd.cpp`: the executable's script commands; `res.cpp`: the other resource kinds' load handlers; `exe.cpp`: the rest of the executable's, by address). Each
 is registered at its entry address with `DECOMP(address, name, returns)` (`decomp.h`):
 
 ```cpp
@@ -180,9 +180,17 @@ cache calls a resource kind's load handler, at the first decompiled function's e
 the state is loaded (when a thread is running). It goes through a two-instruction stub
 (`j FN; nop`), so the call reaches the recompiled function's entry where the check hooks in.
 RAM, the scratchpad, the registers and the instruction count are put back after each call,
-and the run goes on as if nothing had happened. The files are the user's: extracted from
-their disc (a stage's files are `{id, offset}` entries of its header, `tools/stage_extract.py`
-decodes the sections), kept outside the repository.
+and the run goes on as if nothing had happened. A call gets 300 million instructions (a
+function waiting for an interrupt never returns while the devices are stopped); a check it
+leaves open is dropped. The files are the user's: extracted from their disc (a stage's files
+are `{id, offset}` entries of its header, `tools/stage_extract.py` decodes the sections),
+kept outside the repository.
+
+Script commands are fed the same way: a command record (its id, its length, its arguments)
+taken from a stage's script, given to `Gcl_RunCommand_maybe` (0x00125158), runs the command
+as a script would. Records whose arguments use a procedure's parameters (`$1`...) don't
+belong in a feed: outside their procedure the parameter list is the menu's stale stack,
+which the original's helpers and ours leave differently.
 
 ## Status (December 2026)
 
@@ -264,6 +272,17 @@ decodes the sections), kept outside the repository.
   original passes by stack address stay in the game's stack at its offsets, since some
   callers read them when nothing was written. Not yet: 0x001262B8 (VU0 conversions) and
   0x00126938 (VIF1 DMA).
+- **The executable's script commands** (`cmd.cpp`): the table of 7 it registers
+  (`Cmd_Init_maybe`, 0x0011B3D0), named by their ids, the 24-bit hashes of `load`,
+  `chara`, `command`, `restart`, `trap` and `mesg` (one, 0xCCBDE3, a `mesg` into the
+  message queue's current bank, has no name found and no use in the scripts). `chara` and
+  `command` run a function of the stage overlay by id (`Overlay_FindFunc_maybe`); `trap`
+  makes an object from its options; `load` and `restart` set the game's flags. With them,
+  their small helpers (`Game_Busy_maybe`, the two name setters). Some overlay functions read
+  registers the original never set on purpose (v0 holds the function's address when
+  `command` calls it, a0-a2 what the search left), so the C++ leaves them the same. 13
+  entries. The built-ins' names were swapped: the one that ends a block with a value is
+  `return` (0x001267A8), the one that evaluates an expression is `eval` (0x00126778).
 - **The other resource kinds' load handlers** (`res.cpp`): resources come off the disc with
   offsets from their own start, and each kind's handler turns them into addresses. Models
   (kind 0xD, "MDC " / "MDCl" and "MDB ": `Model_LoadHandler_maybe`, `Model_RelocateMdc_maybe`,
@@ -277,7 +296,7 @@ decodes the sections), kept outside the repository.
 - **Others** (`exe.cpp`): `Stage_NameHash` (0x00123150, 826 callers), `GifAd_Push_maybe` (0x00140480, GS A+D pairs into a list in the scratchpad), `FUN_00146868`,
   `Pool_Count64_maybe`, `FlagBits_Test_maybe` (0x00179560) and newlib's `__sprint_maybe`.
 - Checked with `MGO_DECOMP_CHECK=100` on the 7 test states (300 VBlanks each) and a cold boot
-  (1,500 VBlanks): about 13,500 compared calls (about 1,300 of them run again past the
+  (1,500 VBlanks): about 14,300 compared calls (about 1,300 of them run again past the
   budget), **none differ**; 7 are inconclusive, all script commands the check couldn't finish
   comparing (through syscalls) and the main blocks that ran them. The savestates and the boot's RAM and memory card are
   byte-identical to a build without the recompiler. On the boot every allocator call was
@@ -326,6 +345,12 @@ decodes the sections), kept outside the repository.
   their own), 47 more models (118 remaps), 4 Mtar, 4 kind 9, 2 CVD. None differ. No MGO
   stage has resources of kinds 0xA or 0x12, nor kind 0xF lists (the flagging pass): those
   are written from the disassembly, not checked.
+- The script commands, on the boot with every call checked: `load`, `chara` (2), `command`
+  (16), the registration and 1,351 `Game_Busy_maybe` calls. The menus' scripts use no other,
+  so command records from the twelve match stages' scripts were fed to `Gcl_RunCommand_maybe`:
+  146 `trap`, 32 `mesg`, 1 `restart`, and 277 `command` and 164 `chara` records without
+  procedure parameters (241 and 153 calls checked; the rest inconclusive, overlay functions
+  that touch the hardware). None differ. Not checked: the 0xCCBDE3 command (no script uses it).
 - The check was tested by breaking functions on purpose: a wrong hash (`v0` differs on every
   call), a wrong bit in a stored register number (the byte in the scratchpad differs) and a
   wrong flag bit in `Mem_Free` (the block header's byte differs) were all caught, and so was
@@ -336,7 +361,8 @@ decodes the sections), kept outside the repository.
   end-of-packet bit `Tex_BuildUploads_maybe` didn't clear (all 257 calls), and a small number
   1 that `Gcl_Decode_maybe` decoded as 2 (24 of 452 calls, the value in the caller's stack),
   and texture coordinates rounded to nearest instead of truncated (5 of 23 remaps: a
-  coordinate 1 off). A bug the runs never trigger isn't: `arg` instead of `arg64` for a
+  coordinate 1 off), and `trap`'s "no value" marker 0x8001 instead of 0x8000 (28 of the 146
+  fed records). A bug the runs never trigger isn't: `arg` instead of `arg64` for a
   value whose upper half is always zero here, the same decode bug for the number 4, which
   the boot's scripts don't contain, or the coordinates' MADD done in double precision (the
   games' coordinates and scales are exact in single precision: the rounding of each step
@@ -344,7 +370,7 @@ decodes the sections), kept outside the repository.
 - `--decomp` runs the game with all of them replaced (600 VBlanks on three states and a cold
   boot: thousands of allocations and frees through the C++ allocator; the boot loads its
   stages through the C++ loader, its resources into the C++ cache and its textures into the
-  C++ registry with C++-built GS uploads, runs its scripts in the C++ interpreter, relocates
+  C++ registry with C++-built GS uploads, runs its scripts and their commands in the C++ interpreter, relocates
   its models (240) and other resources in C++, and reaches the
   online mode's menus with the memory card byte-identical). The recompiler doesn't
   call into hooked functions, so their callers run in the JIT then: slower, not a way to play
@@ -352,11 +378,13 @@ decodes the sections), kept outside the repository.
 
 ## Next
 
-- Whole subsystems, bottom up: the script commands the game registers with the interpreter,
-  the rest of the texture code (0x00128020, 0x00128A98) and the graphics functions that use
-  the registry and the models, and the other subsystems the boot runs through. (The
-  executable's resource handlers are all done; the stage overlays register their own for
-  kinds 0x11, 0x5F, 0x68, 0x69, 0x6C and 0x6E.)
+- Whole subsystems, bottom up: the message queue `mesg` posts to (0x00124288-0x00124410),
+  the objects (`Actor_New_maybe`, 0x00161838, and the trap's update, 0x0011E8A8), the rest
+  of the texture code (0x00128020, 0x00128A98) and the graphics functions that use the
+  registry and the models, and the other subsystems the boot runs through. (The
+  executable's resource handlers and script commands are all done; the stage overlays
+  register their own resource kinds 0x11, 0x5F, 0x68, 0x69, 0x6C and 0x6E, and most of the
+  scripts' functions, which `chara` and `command` run: overlay code comes later, by stage.)
 - Functions that block (a thread waiting on a semaphore): as C++ they'd need a thread of
   their own on the host (a fiber per game thread), so the I/O thread and `Archive_LoadToc`
   can run decompiled.

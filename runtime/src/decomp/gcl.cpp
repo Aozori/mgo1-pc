@@ -10,6 +10,7 @@
 // read them even when nothing was written (the end of the arguments): those outputs stay in the
 // game's stack here, at the original's offsets, so a stale value reads back the same.
 #include "cache.h"
+#include "gcl.h"
 
 namespace decomp {
 namespace {
@@ -821,13 +822,13 @@ uint32_t Gcl_CmdSwitch(Ctx& ctx, uint32_t p) {
     Gcl_Decode(ctx, Gcl_GetArgs(ctx), f.at(0), f.at(8));
     return Gcl_Exec(ctx, sx(ctx.u32(f.at(8))), 0, 0);
 }
-uint32_t Gcl_CmdReturn(Ctx& ctx, uint32_t p) {
+uint32_t Gcl_CmdEval(Ctx& ctx, uint32_t p) {
     Frame f(ctx, 0x20);
     Gcl_Decode(ctx, p, f.at(0), f.at(4));
     ctx.w32(RESULT, ctx.u32(f.at(4)));
     return 0;
 }
-uint32_t Gcl_CmdEval(Ctx& ctx) {
+uint32_t Gcl_CmdReturn(Ctx& ctx) {
     Frame f(ctx, 0x10);
     ctx.w32(RESULT, Gcl_GetArgs(ctx) ? Gcl_GetNextInt(ctx) : 0);
     return 1;
@@ -994,8 +995,8 @@ DECOMP(0x001264C0, Gcl_Eval_maybe, RET_V0) { ctx.ret(Gcl_Eval(ctx, ctx.arg(0)));
 DECOMP(0x00126600, Gcl_IfBranch_maybe, RET_V0) { ctx.ret(Gcl_IfBranch(ctx, ctx.arg(0))); }
 DECOMP(0x00126690, Gcl_CmdIf_maybe, RET_V0) { ctx.ret(Gcl_CmdIf(ctx, ctx.arg(0))); }
 DECOMP(0x001266C8, Gcl_CmdSwitch_maybe, RET_V0) { ctx.ret(Gcl_CmdSwitch(ctx, ctx.arg(0))); }
-DECOMP(0x00126778, Gcl_CmdReturn_maybe, RET_V0) { ctx.ret(Gcl_CmdReturn(ctx, ctx.arg(0))); }
-DECOMP(0x001267A8, Gcl_CmdEval_maybe, RET_V0) { ctx.ret(Gcl_CmdEval(ctx)); }
+DECOMP(0x00126778, Gcl_CmdEval_maybe, RET_V0) { ctx.ret(Gcl_CmdEval(ctx, ctx.arg(0))); }
+DECOMP(0x001267A8, Gcl_CmdReturn_maybe, RET_V0) { ctx.ret(Gcl_CmdReturn(ctx)); }
 DECOMP(0x001267F0, Gcl_CmdPrint_maybe, RET_V0) { ctx.ret(Gcl_CmdPrint(ctx, ctx.arg(0))); }
 DECOMP(0x00126890, Gcl_CmdCall_maybe, RET_V0) { ctx.ret(Gcl_CmdCall(ctx)); }
 DECOMP(0x00126918, Gcl_AddBuiltins_maybe, RET_V0) { ctx.ret(Gcl_AddCommands(ctx, BUILTINS)); }

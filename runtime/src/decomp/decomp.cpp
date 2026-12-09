@@ -381,6 +381,14 @@ void check_defer(Emu& e, Decomp& d) {
     g_deferred = true;   // (chk().active stays set: no other check meanwhile)
 }
 
+// A check left open by a call that was cut short (MGO_DECOMP_FEED): dropped.
+void check_drop() {
+    Check& k = chk();
+    g_deferred = false;
+    k.active = false;
+    k.ours = false;
+}
+
 void deferred_step(Emu& e) {
     Deferred& df = dfr();
     Check& k = chk();
@@ -551,9 +559,12 @@ void run_feed(Emu& e) {
         decomp::restore(e.mem.ram.data() + AT - 16, reinterpret_cast<const uint8_t*>(stub), sizeof stub);
         e.cpu.set32s(4, AT);
         e.cpu.set32s(5, id);
-        const bool ok = ee_call(e, AT - 16, UINT64_MAX, false);
-        std::printf("decomp feed: 0x%08X(%08X, %s): %s, v0 %08X\n", fn, id, path.c_str(), ok ? "returned" : "didn't return",
-                    (uint32_t)e.cpu.gpr[2].lo);
+        // (A budget: a function that waits for an interrupt never returns with the devices
+        // stopped. A check cut short is dropped, not counted.)
+        const bool ok = ee_call(e, AT - 16, e.steps + 300000000, false);
+        if (!ok) check_drop();
+        std::printf("decomp feed: 0x%08X(%08X, %s): %s, v0 %08X, sp %08X\n", fn, id, path.c_str(), ok ? "returned" : "didn't return",
+                    (uint32_t)e.cpu.gpr[2].lo, (uint32_t)e.cpu.gpr[29].lo);
         decomp::restore(e.mem.ram.data(), ram.data(), RAM_SIZE);
         std::memcpy(e.mem.spr, spr.data(), SPR_SIZE);
         e.cpu = cpu;

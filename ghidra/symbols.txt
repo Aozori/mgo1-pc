@@ -684,8 +684,8 @@
 00126600 Gcl_IfBranch_maybe f
 00126690 Gcl_CmdIf_maybe f                 # built-in: if / elseif ('i') / else ('e')
 001266C8 Gcl_CmdSwitch_maybe f             # built-in: switch, cases ('c'), default ('d')
-00126778 Gcl_CmdReturn_maybe f
-001267A8 Gcl_CmdEval_maybe f
+00126778 Gcl_CmdEval_maybe f
+001267A8 Gcl_CmdReturn_maybe f
 001267F0 Gcl_CmdPrint_maybe f
 00126890 Gcl_CmdCall_maybe f
 00126918 Gcl_AddBuiltins_maybe f
@@ -740,3 +740,30 @@
 002891E0 g_ResCList_maybe l                # kind 0xC: the list, {data, 24-bit id} each
 002D5810 g_ResFBlock4_maybe l
 002D5818 g_ResFBlock3_maybe l
+
+# --- the executable's script commands (runtime/src/decomp/cmd.cpp, docs/DECOMP.md)
+00104B38 Overlay_FindFunc_maybe f          # (id) -> the stage overlay's function (g_OverlayCmdTable), or 0
+00106C40 Vars_SetName14_maybe f            # strcpy to vars+0x14; 0x002C5298 = 1 when it changes
+00106CA0 Vars_SetName24_maybe f            # strcpy to vars+0x24 (the string is the second argument)
+00117AD8 Game_Busy_maybe f                 # 1: no new load now (g_Game +0x10/+0x14 negative, or +0x3C)
+0011B088 Cmd_Load_maybe f                  # script command load (name hash 0x37C884)
+0011B168 Cmd_Chara_maybe f                 # script command chara: runs an overlay function with an argument
+0011B1D8 Cmd_Command_maybe f               # script command command: runs an overlay function, its result the script's
+0011B288 Cmd_Restart_maybe f               # script command restart
+0011B2D8 Cmd_Mesg_maybe f                  # script command mesg: posts a message
+0011B350 Cmd_CCBDE3_maybe f                # script command 0xCCBDE3 (name unknown): mesg into the current bank
+0011B3C8 FUN_0011B3C8 f                    # empty
+0011B3D0 Cmd_Init_maybe f                  # registers the executable's command table (0x0023A538)
+0011E8A8 Trap_Update_maybe f               # a trap object's update
+0011ECD0 Trap_Cleanup_maybe f
+0011EDD8 Cmd_Trap_maybe f                  # script command trap: an object set up from its options
+00124288 Mesg_Post_maybe f                 # a message {id, ?, values, count} into the queue's next bank
+001243C8 Mesg_PostNow_maybe f              # the same into the current bank
+00161838 Actor_New_maybe f                 # (?, update, cleanup, size) -> object, or 0
+0023A4F0 g_CmdMode_maybe l                 # 1 while `command` runs an overlay function
+0023A4F4 g_CharaArg_maybe l                # chara's argument for the function it runs
+0023A538 g_CmdTable_maybe l                # {next, 7, entries at 0x0023A500}
+0023A5D4 g_CmdState_maybe l                # 5 while `command` runs an overlay function
+002873A0 g_MesgBank_maybe l                # which bank of the message queue is current (0/1)
+002C5238 g_Game_maybe l                    # the game's state: +0 flags (1 load, 0x10, 0x40 restart)
+002C5298 g_NameChanged_maybe l
